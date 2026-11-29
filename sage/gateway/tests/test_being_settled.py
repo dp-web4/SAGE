@@ -1071,7 +1071,7 @@ def test_a_full_list_names_a_file_many_questions_name_with_its_count(tmp_path):
     assert not ok and "4 of your 30 entries name build_widget.py" in msg, msg
     assert "While that work is going on, reopen the notes a later note has superseded" in msg
     assert "words='build_widget.py' with preview='true'" in msg and "settled= those ids" in msg
-    assert "Not being about your current work is no reason to reopen one" in msg
+    assert "not being about your current work is no reason to reopen one" in msg
     assert "no longer needs holding" not in msg
 
 
@@ -1123,3 +1123,22 @@ def test_the_retire_the_subject_note_names_lists_those_entries_in_its_preview(tm
     ok, msg, _ = bt.retire_thread(tmp_path, {"words": "build_widget.py", "settled": "s1,s2,s3",
                                              "reason": "the widget build is finished"})
     assert ok and [e["id"] for e in st.read(tmp_path)[0]] == ["s4", "s5", "s6", "s7"], msg
+
+
+def test_a_subject_is_counted_case_blind_and_shown_as_first_written():
+    es = [{"id": f"s{i}", "question": f"Why does {n} fail at line {i}?"}
+          for i, n in enumerate(("Widget_Tool.py", "widget_tool.py", "WIDGET_TOOL.PY"))]
+    assert st._file_subjects(es) == [("Widget_Tool.py", 3)]
+
+
+def test_the_beings_own_journal_and_notes_are_no_subject():
+    es = [{"id": f"s{i}", "question": f"What did I write in {n} at {i}?"}
+          for i, n in enumerate(("journal.md", "journal.md", "journal.md", "notes.md", "notes.md", "notes.md"))]
+    assert st._file_subjects(es) == []
+
+
+def test_the_full_list_says_age_is_no_reason(tmp_path):
+    for q in DISTINCT[:st.MAX_ENTRIES]:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="one more", answer="a")
+    assert not ok and "keeps its place however old it is" in msg

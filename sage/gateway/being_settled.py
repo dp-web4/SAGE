@@ -881,8 +881,9 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
         subjects = _file_subjects(entries)
         return False, (f"you have {len(entries)} settled entries, the most this list holds, so a new one was "
                        "not added. Nothing was changed. To make room, reopen one whose answer no longer holds, "
-                       "or one another entry already says (its id and reopen='true'). Not being about your "
-                       "current work is no reason to reopen one."
+                       "or one another entry already says (its id and reopen='true'). A conclusion that still "
+                       "holds keeps its place however old it is, and not being about your current work is no "
+                       "reason to reopen one."
                        + (f" These read like one question settled more than once (their answers may agree or "
                           f"not): {shown}{more}. Where two say the same, one can go without giving up a "
                           "conclusion." if groups else "")
@@ -1085,7 +1086,9 @@ CAP_GROUPS_SHOWN = 4
 SUBJECT_AT = 3
 CAP_SUBJECTS_SHOWN = 2
 HARNESS_FILES = frozenset({SETTLED_FILE, SETTLED_LOG, "todo.md", "heartbeats.jsonl", "heartbeat.log",
-                           "output_stream.jsonl", "chat_history.jsonl", "daemon_state.json"})
+                           "output_stream.jsonl", "chat_history.jsonl", "daemon_state.json", "journal.md",
+                           "notes.md", "instance.json", "identity.json", "run_log.jsonl", "spoken.jsonl",
+                           "perception.json"})
 
 
 def _file_subjects(entries: List[dict]) -> List[Tuple[str, int]]:
@@ -1093,13 +1096,17 @@ def _file_subjects(entries: List[dict]) -> List[Tuple[str, int]]:
     SUBJECT_AT, most first and then by name (never by age), at most CAP_SUBJECTS_SHOWN."""
     from sage.gateway.relevance import _IDS, PSEUDO_DEVICES
     count: Dict[str, int] = {}
+    spelled: Dict[str, str] = {}   # counted case-blind, shown as first written (mcnugget's nit on #862)
     for e in entries:
-        names = {m.group(0).lower() for m in _IDS.finditer(e.get("question") or "")}
-        for n in names - PSEUDO_DEVICES - HARNESS_FILES:
+        names: Dict[str, str] = {}
+        for m in _IDS.finditer(e.get("question") or ""):
+            names.setdefault(m.group(0).lower(), m.group(0))
+        for n in set(names) - PSEUDO_DEVICES - HARNESS_FILES:
             if not n.startswith("scope-"):
                 count[n] = count.get(n, 0) + 1
+                spelled.setdefault(n, names[n])
     ranked = sorted(((n, c) for n, c in count.items() if c >= SUBJECT_AT), key=lambda nc: (-nc[1], nc[0]))
-    return ranked[:CAP_SUBJECTS_SHOWN]
+    return [(spelled[n], c) for n, c in ranked[:CAP_SUBJECTS_SHOWN]]
 
 
 def _subject_note(subjects: List[Tuple[str, int]], total: int) -> str:
