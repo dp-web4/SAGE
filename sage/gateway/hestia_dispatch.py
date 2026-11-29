@@ -6092,6 +6092,10 @@ def _module_note(name: str) -> str:
 
 #: Python's own open() failure, as the traceback's last line prints it; the name is the path it was given.
 _MISSING_FILE = re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'")
+#: numpy's loadtxt/genfromtxt open a file through numpy/lib/_datasource.py, which raises in its own words
+#: ("FileNotFoundError: eigenvalues_7.0.txt not found."), so _MISSING_FILE never saw it. Read only when
+#: that frame is in the traceback, so another library's "... not found." is not taken for a path.
+_MISSING_FILE_NUMPY = re.compile(r"FileNotFoundError: (\S+) not found\.")
 
 
 def _missing_file(stderr: str) -> str:
@@ -6104,6 +6108,8 @@ def _missing_file(stderr: str) -> str:
     /work/... IS NOT A GRANT: it is the sandbox's own working directory, so a miss there is as much a fact
     about the run as a relative miss is (_missing_file_note says what /work held)."""
     found = _MISSING_FILE.findall(stderr)
+    if not found and "_datasource.py" in stderr:
+        found = _MISSING_FILE_NUMPY.findall(stderr)
     if not found or "subprocess.py" in stderr:
         return ""
     if found[-1].startswith("/") and not found[-1].startswith(_RUN_WORK):
@@ -6153,6 +6159,20 @@ def _missing_file_note(path: str, files: list = ()) -> str:
                 f"names it in 'data', and it arrives under its base name: if it is data/{rest} in your home, "
                 f"data=[\"data/{rest}\"] puts it at /work/{rest}. This says nothing about your disk; "
                 f"memory_read answers where it is.")
+    if "/" not in path:
+        # A BARE FILE NAME IS WHAT 'data' MAKES. cbp-being, 2026-11-29 08:37Z: its script read
+        # np.loadtxt("eigenvalues_7.0.txt"), scratch/eigenvalues_7.0.txt was in its home, and the run had
+        # no data=. It then wrote a copy script four times, ran it six times, and sent request_run for it;
+        # data=["scratch/eigenvalues_7.0.txt"] was never tried. The branch below named only request_run for
+        # this case, and its "copying cannot make a path resolve" is true only for a path with a directory.
+        # Measured on its heartbeats 2026-10-19..11-29: 70 runs stopped on a bare relative name (68 in
+        # open()'s words, 2 in numpy's), and a later run in the same beat named data for 2 of them.
+        held = ", ".join(files) or "nothing"
+        return (f"'{path}' is a bare file name, so it was looked up in the sandbox's /work, which held only "
+                f"what this run named: {held}. A file from your home reaches /work only when the run call "
+                f"names it in 'data', and it arrives under its base name: if it is scratch/{path} in your "
+                f"home, data=[\"scratch/{path}\"] puts it at /work/{path}, where this open finds it. This "
+                f"says nothing about your disk; memory_read answers where it is.")
     return (f"'{path}' is a relative path, so it was looked up inside the sandbox's /work. /work holds only "
             f"the files this run named, and your home is not there, so this miss answers for the sandbox and "
             f"says nothing about your disk (memory_read answers whether '{path}' exists there). A file passed "
