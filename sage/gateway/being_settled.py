@@ -874,12 +874,19 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
                           for g in groups[:CAP_GROUPS_SHOWN])
         extra = len(groups) - CAP_GROUPS_SHOWN
         more = f" (+{extra} more group{'s' if extra > 1 else ''})" if extra > 0 else ""
+        # "NO LONGER NEEDS HOLDING" WAS READ AS "NOT ABOUT MY CURRENT WORK" (#860, legion's review). 11-28..29,
+        # sprout-being at the cap with 8 entries naming one script and 1 close pair among them: no group to offer,
+        # so this line was the whole advice, and it reopened entries for not being current. Being about other work
+        # is not a reason a conclusion stops holding.
+        subjects = _file_subjects(entries)
         return False, (f"you have {len(entries)} settled entries, the most this list holds, so a new one was "
-                       "not added. Nothing was changed. To make room, reopen one that no longer needs holding (its "
-                       "id and reopen='true')."
+                       "not added. Nothing was changed. To make room, reopen one whose answer no longer holds, "
+                       "or one another entry already says (its id and reopen='true'). Not being about your "
+                       "current work is no reason to reopen one."
                        + (f" These read like one question settled more than once (their answers may agree or "
                           f"not): {shown}{more}. Where two say the same, one can go without giving up a "
                           "conclusion." if groups else "")
+                       + _subject_note(subjects, len(entries))
                        + " Settle with no arguments to see every entry with its answer. Do not put this answer "
                        "under a different question: every beat reads a settled answer as the answer to its question."
                        # "THE ANSWER THAT HOLDS", AS IN THE RECEIPT (legion on #661): followed literally at the cap,
@@ -1068,6 +1075,47 @@ def _named(q: str) -> set:
 
 #: How many groups of close questions the full-list refusal names.
 CAP_GROUPS_SHOWN = 4
+
+#: A FILE MANY ENTRIES NAME IS A LINE OF WORK (#860). sprout-being, 11-28..29: 8 of its 30 entries were notes on
+#: one script, their questions differing by a line number, so `_close_groups` found 1 pair and the full-list
+#: refusal named nothing they had in common. The refusal names such a file and its count. FILE NAMES AND DEVICE
+#: NODES ONLY (mcnugget's review): `_named` also takes every number, and a shared line number, port or year is
+#: not a subject; three entries citing one scope id are usually one ask. The home's own files would read as a
+#: subject of nearly everything the being notes about its list.
+SUBJECT_AT = 3
+CAP_SUBJECTS_SHOWN = 2
+HARNESS_FILES = frozenset({SETTLED_FILE, SETTLED_LOG, "todo.md", "heartbeats.jsonl", "heartbeat.log",
+                           "output_stream.jsonl", "chat_history.jsonl", "daemon_state.json"})
+
+
+def _file_subjects(entries: List[dict]) -> List[Tuple[str, int]]:
+    """[(file or device a question names, how many entries' questions name it)] for those named by at least
+    SUBJECT_AT, most first and then by name (never by age), at most CAP_SUBJECTS_SHOWN."""
+    from sage.gateway.relevance import _IDS, PSEUDO_DEVICES
+    count: Dict[str, int] = {}
+    for e in entries:
+        names = {m.group(0).lower() for m in _IDS.finditer(e.get("question") or "")}
+        for n in names - PSEUDO_DEVICES - HARNESS_FILES:
+            if not n.startswith("scope-"):
+                count[n] = count.get(n, 0) + 1
+    ranked = sorted(((n, c) for n, c in count.items() if c >= SUBJECT_AT), key=lambda nc: (-nc[1], nc[0]))
+    return ranked[:CAP_SUBJECTS_SHOWN]
+
+
+def _subject_note(subjects: List[Tuple[str, int]], total: int) -> str:
+    """The full-list refusal's sentence on files many entries name; empty when none does.
+
+    THE CONDITION FIRST, NOT A SLOT TO TAKE (mcnugget's review): such a cluster is usually work still going on,
+    and "retire this" at the cap would press it to close unfinished work the way "oldest first" did. HOW
+    retire_thread TAKES SETTLED ENTRIES: words alone move none (they leave only when `settled` names them), so
+    the sentence says preview first, then settled= with the ids the preview lists."""
+    if not subjects:
+        return ""
+    each = " and ".join(f"{c} of your {total} entries name {n}" for n, c in subjects)
+    first = subjects[0][0]
+    return (f" {each}. While that work is going on, reopen the notes a later note has "
+            f"superseded. Once it is done, retire_thread can close it: words='{first}' with preview='true' lists "
+            "the settled entries it names, then retire with settled= those ids and a reason.")
 
 
 def _close_groups(entries: List[dict]) -> List[List[dict]]:
