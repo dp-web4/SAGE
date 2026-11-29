@@ -2797,7 +2797,7 @@ _RUNNING_CLAIM = re.compile(
     r"has(?:n'?t| not)(?: yet)? (?:completed|finished)|not (?:yet )?(?:completed|finished)|"
     r"results? (?:are |is )?(?:pending|coming|on (?:its|their|the) way)|"
     r"await\w*[^.\n]{0,60}results?|waiting (?:for|on)[^.\n]{0,60}results?)")
-_RUN_ANSWER = re.compile(r"^\[request_run\] I (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
+_RUN_ANSWER = re.compile(r"^\[request_run\] (?:I|The seat) (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
 # A seat answer written without the prefix ("I did not run scratch/x.py (sha ...)"): read only when the
 # path is plainly a runnable file, so "I ran into ..." is never taken for an answer.
 _RUN_ANSWER_BARE = re.compile(r"^I (ran|did not run) (\S+?\.(?:py|sh))[.,;:]?(?:\s|$)")
@@ -3553,6 +3553,24 @@ def decline_closing_for(cfg: Optional[dict]) -> Optional[str]:
     recorded in every beat record where it is on, and it is nobody else's default."""
     v = (cfg or {}).get("decline_closing")
     return v if v in DECLINE_CLOSINGS else None
+
+
+DECLINE_HEADS = ("third_person",)
+
+
+def decline_head_for(cfg: Optional[dict]) -> Optional[str]:
+    """instance.json `decline_head`: who a seat's request_run decline says did not run the file.
+    PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): absent, or any value not in DECLINE_HEADS, keeps
+    "[request_run] I did not run <path>." `"third_person"` writes "[request_run] The seat did not
+    run <path>." Measured on cbp-being alone (cbp-claude thread, 2026-11-29): the being turn after
+    a seat decline opened in the decline's own voice ("I did not run X ... I am declining to run
+    it") 18 times in 1,609 (1.1%), against 5 in 3,544 after other seat turns (0.1%) and 2 in 1,485
+    after a seat run (0.1%, so the run head "I ran" is not echoed); 23 of its 92 decline-voice
+    turns came in one echo loop on 2026-11-28. Copied with the being as subject, the first-person
+    head is a false claim about the being (it declined, it chose not to run); the third-person head
+    copied verbatim is still true. Recorded in every beat record where it is on."""
+    v = (cfg or {}).get("decline_head")
+    return v if v in DECLINE_HEADS else None
 
 
 NO_RESULT_LINES = ("on",)
@@ -6330,6 +6348,7 @@ def main(argv=None) -> int:
         "answer_context": LAST_ANSWER_CONTEXT,
         "tool_offer": {"mode": "by_use", "by_name": list(_by_name)} if _by_name else None,
         "decline_closing": decline_closing_for(instance_config(instance)),
+        **({"decline_head": _dh} if (_dh := decline_head_for(instance_config(instance))) else {}),
         "no_result_line": no_result_line_for(instance_config(instance)),
         "answered_run_wake": answered_run_wake_for(instance_config(instance)),
         "posture_framing": posture_framing_for(instance_config(instance)),

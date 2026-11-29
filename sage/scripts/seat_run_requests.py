@@ -200,7 +200,7 @@ def pending(inst: Path, cid: str, seat: str | None = None) -> list[dict]:
             # relied on that (replayed: 50+ historical requests reopen without it).
             if text.startswith(MARKER) and not (named and seq > max(named)):
                 first = text.splitlines()[0]
-                m = re.match(re.escape(MARKER) + r" I (?:ran|did not run) (\S+)", first)
+                m = re.match(re.escape(MARKER) + r" (?:I|The seat) (?:ran|did not run) (\S+)", first)
                 # "I did not run x.py. <reason>": the sentence's period is not the path's.
                 if m and _same_file(inst, m.group(1).rstrip(".,;:"), path):
                     closed = True
@@ -655,7 +655,18 @@ def decline_closing(inst: Path) -> str | None:
         return None
 
 
-def decline_text(rel, reason: str, seqs: list[int], closing: str | None = None) -> str:
+def decline_head(inst: Path) -> str | None:
+    """This being's `decline_head` policy from its instance.json (heartbeat.decline_head_for, the
+    same reader the beat record uses), or None for the default first-person head."""
+    try:
+        from sage.gateway.heartbeat import decline_head_for  # noqa: E402
+        return decline_head_for(json.loads((Path(inst) / "instance.json").read_text()))
+    except Exception:
+        return None
+
+
+def decline_text(rel, reason: str, seqs: list[int], closing: str | None = None,
+                 head: str | None = None) -> str:
     """The decline turn. By default it closes on the standing line and the stock door (STOCK_DOOR).
 
     `closing="standing_only"` is a PER-INSTANCE experiment (instance.json "decline_closing",
@@ -666,9 +677,14 @@ def decline_text(rel, reason: str, seqs: list[int], closing: str | None = None) 
     todo line such as "[ ] Re-run ... under different conditions"; and 0 of 377 request_run calls
     named a condition. Most of those declines were for an unchanged file, where what the seat
     needed was a different sha and the stock sentence pointed somewhere else. That measures the
-    PHRASE's uptake; what removing it does (to todo lines, re-asks) is the untested part."""
+    PHRASE's uptake; what removing it does (to todo lines, re-asks) is the untested part.
+
+    `head="third_person"` is another PER-INSTANCE experiment (instance.json "decline_head",
+    heartbeat.decline_head_for): the turn opens "The seat did not run <path>." instead of "I did not
+    run <path>.", so a being that copies the head into its own voice copies a true sentence."""
     tail = STANDING if closing == "standing_only" else f"{STANDING} {STOCK_DOOR}"
-    return f"[request_run] I did not run {rel}. {reason}\n\n{_answers(seqs)}\n{tail}"
+    who = "The seat" if head == "third_person" else "I"
+    return f"[request_run] {who} did not run {rel}. {reason}\n\n{_answers(seqs)}\n{tail}"
 
 
 def _asked_digest(turn: dict) -> str | None:
@@ -719,7 +735,7 @@ def _decline(args) -> None:
     require_pending(seqs, rel, args, "declined")
     if not args.seq:
         refuse_mixed_bytes(inst, _conv_id(), rel, seqs)
-    text = decline_text(rel, args.reason, seqs, decline_closing(inst))
+    text = decline_text(rel, args.reason, seqs, decline_closing(inst), decline_head(inst))
     shown, hidden = as_shown(text)
     if hidden and not args.cut_anyway:
         # A decline says why not. Evidence pasted into one falls in the cut (see as_shown): the
