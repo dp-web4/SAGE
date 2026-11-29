@@ -1471,3 +1471,35 @@ def test_with_both_copies_the_box_imports_the_user_site_one_as_the_host_does(tmp
                            "print(os.path.realpath(m.__file__))"],
                           capture_output=True, text=True, timeout=60).stdout.strip()
     assert host.endswith(rel) and "site-packages" in host and "/dist-packages/" not in host, (host, origin)
+
+
+def test_a_command_line_sent_as_run_gets_back_the_call_it_meant():
+    """cbp-being 2026-11-03..11-29: 9 pathless runs (8 {"command": "python3 x.py ..."}, one with
+    its arguments double-encoded under ""), 0 recovered in the same beat on the bare refusal."""
+    import json
+    from sage.gateway.being_gate_client import run_names
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+
+    def refusal(args):
+        with pytest.raises(ValueError, match="needs a 'path'") as e:
+            run_names(args, ctx)
+        return str(e.value)
+
+    r = refusal({"command": "python scratch/power-iter-drops.py --data scratch/eigenvalues_7.0.txt"})
+    assert json.dumps({"path": "scratch/power-iter-drops.py", "data": ["scratch/eigenvalues_7.0.txt"]}) in r, r
+    r = refusal({"command": "python3 scratch/verify-torch-in-sandbox.py"})
+    assert json.dumps({"path": "scratch/verify-torch-in-sandbox.py"}) in r and "data" not in r.split("that is:")[1], r
+    r = refusal({"command": "python3 e.py --lr 0.1"})
+    assert "passes no command-line arguments" in r and "'--lr 0.1'" in r, r
+    r = refusal({"": json.dumps({"path": "scratch/power-iter-drops.py"})})
+    assert json.dumps({"path": "scratch/power-iter-drops.py"}) in r and "one text under the name ''" in r, r
+    r = refusal({"command": "ls scratch"})
+    assert "not a command line" in r, r
+    # the plain refusal is unchanged when nothing was sent
+    assert refusal({"path": ""}) == "run needs a 'path': a .py file in your home to execute"
+    # the hint never makes a pathless call run
+    with pytest.raises(ValueError):
+        run_names({"command": "python3 e.py"}, ctx)
+    # an absolute path inside its home comes back home-relative (11-11 04:36Z sent the full path)
+    r = refusal({"command": "python /home/x/inst/m.py --data /home/x/inst/scratch/d.txt"})
+    assert json.dumps({"path": "m.py", "data": ["scratch/d.txt"]}) in r, r

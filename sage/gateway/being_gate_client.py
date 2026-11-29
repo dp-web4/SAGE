@@ -1835,6 +1835,78 @@ def run_mem_cap_bytes() -> int:
         return 8 << 30
 
 
+def _run_args_from_command_hint(args: dict, memory_root: str = "") -> str:
+    """What a pathless `run` meant, in run's own argument shape, when that can be read.
+
+    A COMMAND LINE IS NOT A PATH. Measured on cbp-being 2026-11-03..11-29: 9 `run` calls had no
+    'path', 8 of them {"command": "python3 scratch/x.py [--data scratch/y.txt]"} and one
+    {"": "{\\"path\\": ...}"} (its arguments double-encoded under an empty name). Every one got
+    the bare "run needs a 'path'" and none was followed by a run with a path in the same beat:
+    it read the refusal as no run access (05:53Z, then request_scope + request_run) or retried
+    the same command line with another prefix (14:29Z, three times). The being had the right
+    script and the right data file each time; only the shape was wrong. So the refusal hands
+    back the call it meant. Nothing here runs anything: the being still sends the call itself,
+    and the judge sees that call, not this guess."""
+    import json as _json
+    import shlex as _shlex
+    home = str(memory_root or "").rstrip("/") + "/"
+
+    def rel(p: str) -> str:
+        # an absolute path inside its home is the same file as the home-relative one run takes
+        return p[len(home):] if home != "/" and p.startswith(home) else p
+    sent = None
+    for key in ("command", "cmd", ""):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            sent = (key, v.strip())
+            break
+    if sent is None:
+        return ""
+    key, text = sent
+    if text.startswith("{"):
+        try:
+            inner = _json.loads(text)
+        except ValueError:
+            inner = None
+        if isinstance(inner, dict) and str(inner.get("path", "")).strip():
+            call = {"path": rel(str(inner["path"]).strip())}
+            if inner.get("data"):
+                call["data"] = inner["data"]
+            return (f". Your arguments arrived as one text under the name {key!r}, holding "
+                    f"{text[:160]!r}. Send them as run's own arguments: {_json.dumps(call)}")
+        return ""
+    try:
+        words = _shlex.split(text)
+    except ValueError:
+        words = text.split()
+    script, data, extra, i = None, [], [], 0
+    while i < len(words):
+        w = words[i]
+        if w in ("--data", "-d", "--data-file"):
+            i += 1
+            while i < len(words) and not words[i].startswith("-"):
+                data.append(words[i])
+                i += 1
+            continue
+        if script is None and w.endswith(".py"):
+            script = w
+        elif script is not None:
+            extra.append(w)
+        i += 1
+    if script is None:
+        return (f". run takes 'path' (a .py file in your home) and optional 'data' (files it "
+                f"reads), not a command line; {key!r} held {text[:160]!r}")
+    call = {"path": rel(script)}
+    if data:
+        call["data"] = [rel(x) for x in data]
+    msg = (f". run takes 'path' and 'data', not a command line. You sent {key!r}: "
+           f"{text[:160]!r}. As run's arguments that is: {_json.dumps(call)}")
+    if extra:
+        msg += (f". run passes no command-line arguments, so {' '.join(extra)[:80]!r} would "
+                f"not reach the script; put such settings in the script or in a data file it reads")
+    return msg
+
+
 def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
     """The script and data paths of a `run` intent, as the being named them, parsed and checked
     once. run_command, run_source_paths and the dispatcher's staging all start from this list,
@@ -1849,7 +1921,8 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
         raise ValueError("run requires a member name of its own; none is configured on this seat")
     path = str(args.get("path", "")).strip()
     if not path:
-        raise ValueError("run needs a 'path': a .py file in your home to execute")
+        raise ValueError("run needs a 'path': a .py file in your home to execute"
+                         + _run_args_from_command_hint(args, memory_root))
     data = args.get("data") or []
     if isinstance(data, str):
         # A LIST ARRIVES AS A STRING AND A STRING ITERATES INTO CHARACTERS. Measured on the
