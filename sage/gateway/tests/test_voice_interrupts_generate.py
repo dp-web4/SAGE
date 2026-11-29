@@ -259,3 +259,18 @@ def test_a_read_timeout_is_not_a_connection_error():
         srv.shutdown()
     assert r["content"].startswith("[OllamaIRP: Error:") and "interrupted" not in r
     assert llm._ollama_available is True
+
+
+def test_a_connect_timeout_is_a_connection_error(monkeypatch):
+    """#851 review (mcnugget, legion): urlopen wraps h.request(), where the connection opens, in URLError,
+    so a connect that times out marks the server unavailable. Only timeouts after the request went out
+    stay plain errors."""
+    import http.client
+
+    def _times_out(self):
+        raise TimeoutError("timed out")
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", _times_out)
+    llm = _adapter(1)
+    r = llm.get_chat_response([{"role": "user", "content": "hi"}], on_chunk=lambda m: None, should_stop=lambda: None)
+    assert r["content"].startswith("[OllamaIRP: Connection error") and "interrupted" not in r
+    assert llm._ollama_available is False
