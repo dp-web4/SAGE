@@ -5,8 +5,9 @@ from types import SimpleNamespace
 from sage.gateway.heartbeat import set_aside_line
 
 
-def _turn(n):
-    return SimpleNamespace(trace=[object()] * n)
+def _turn(n, refused=0, cut=False):
+    return SimpleNamespace(trace=[("act", SimpleNamespace(ok=True))] * n
+                           + [("act", SimpleNamespace(ok=False))] * refused, cut_mid_generate=cut)
 
 
 def test_nothing_set_aside_says_nothing():
@@ -27,6 +28,7 @@ def test_a_cut_explore_says_what_when_and_that_the_thought_is_gone():
 
 def test_a_yield_between_generates_is_not_called_mid_thought():
     line = set_aside_line({"phase": "reflect", "after_s": 30}, (_turn(1), _turn(0), _turn(0)))
+    assert line.startswith("You were reflecting on this beat 30 s into this beat")
     assert "reflecting on this beat" in line and "mid-thought" not in line
     assert "The 1 act you made before stopping stands." in line
 
@@ -64,3 +66,21 @@ def test_the_line_reaches_the_answer_prompt_first():
     finally:
         hb._answer_generate = orig
     assert seen["user"].startswith("You were exploring when this arrived")
+
+
+def test_a_reflect_cut_mid_generate_is_told_mid_thought():
+    """legion on #854: the dict's flag is set from (explore, posture) before reflect runs."""
+    line = set_aside_line({"phase": "reflect", "after_s": 200}, (_turn(1), _turn(0), _turn(0, cut=True)))
+    assert "reflecting on this beat" in line and "stopped mid-thought" in line
+    # a cut reflect does not relabel a beat set aside earlier, in another phase
+    line = set_aside_line({"phase": "explore", "after_s": 20}, (_turn(0), None, _turn(0, cut=True)))
+    assert "mid-thought" not in line
+
+
+def test_refused_acts_do_not_stand():
+    line = set_aside_line({"phase": "explore", "after_s": 70}, (_turn(1, refused=2),))
+    assert "The 1 act you made before stopping stands. 2 others you tried did not go through." in line
+    line = set_aside_line({"phase": "explore", "after_s": 70}, (_turn(0, refused=1),))
+    assert line.endswith("The 1 act you tried this beat did not go through.")
+    line = set_aside_line({"phase": "explore", "after_s": 70}, (_turn(0, refused=3),))
+    assert line.endswith("None of the 3 acts you tried this beat went through.")

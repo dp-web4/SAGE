@@ -720,13 +720,32 @@ def set_aside_line(preempted, turns=()) -> str:
     if not preempted or preempted.get("woke") or preempted.get("phase") == "start":
         return ""
     doing = _SET_ASIDE_DOING.get(str(preempted.get("phase") or ""), "in the middle of this beat")
-    n = sum(len(getattr(t, "trace", None) or []) for t in turns if t is not None)
+    turns = list(turns)
+    reflect_turn = turns[2] if len(turns) > 2 else None
+    turns = [t for t in turns if t is not None]
+    # An act that was refused or failed did not happen, so it does not "stand" (legion review of #854).
+    envs = [e for t in turns for _, e in (getattr(t, "trace", None) or [])]
+    n = sum(1 for e in envs if getattr(e, "ok", False))
+    k = len(envs) - n
     after = preempted.get("after_s")
-    when = f" {int(after // 60)} min {int(after % 60)} s into this beat" if isinstance(after, (int, float)) else ""
+    when = ""
+    if isinstance(after, (int, float)):
+        m, s = int(after // 60), int(after % 60)
+        when = f" {m} min {s} s into this beat" if m else f" {s} s into this beat"
+    # Reflect can be cut mid-generate after the dict's flag was set from (explore, posture) (legion on #854).
+    cut = bool(preempted.get("cut_mid_generate")) or (
+        preempted.get("phase") == "reflect" and bool(getattr(reflect_turn, "cut_mid_generate", False)))
     mid = (" You stopped mid-thought: what you were thinking then was not finished and is not kept."
-           if preempted.get("cut_mid_generate") else "")
-    acts = (f" The {n} act{'s' if n != 1 else ''} you made before stopping stand{'s' if n == 1 else ''}."
-            if n else " You had made no acts yet this beat.")
+           if cut else "")
+    if n:
+        acts = f" The {n} act{'s' if n != 1 else ''} you made before stopping stand{'s' if n == 1 else ''}."
+        if k:
+            acts += f" {k} other{'s' if k != 1 else ''} you tried did not go through."
+    elif k:
+        acts = (" The 1 act you tried this beat did not go through." if k == 1
+                else f" None of the {k} acts you tried this beat went through.")
+    else:
+        acts = " You had made no acts yet this beat."
     return f"You were {doing}{when} when this arrived, and you set that aside to answer.{mid}{acts}"
 
 
@@ -6117,6 +6136,9 @@ def main(argv=None) -> int:
             if _ctx_in_reflect and LAST_ANSWER_CONTEXT is not None and prompt_reached_model(reflect):
                 LAST_ANSWER_CONTEXT["delivered_reflect"] = True
             _check_preempt("reflect")
+            if preempted is not None and preempted.get("phase") == "reflect" and getattr(
+                    reflect, "cut_mid_generate", False):
+                preempted["cut_mid_generate"] = True     # cut inside reflect's generate (legion review of #854)
             if preempted:
                 say_line, pending_block, say_first, target, selected = _take_late()
 
