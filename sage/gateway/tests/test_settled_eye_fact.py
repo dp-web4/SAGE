@@ -25,6 +25,13 @@ def test_each_eye_is_said_by_side(tmp_path):
     assert bs._eye_fact(p) == "Your eyes, read now: left eye delivering no frames; right eye delivering frames."
 
 
+def test_a_frozen_eye_is_not_said_to_deliver(tmp_path):
+    # the cortex's own descriptor for frozen-but-not-stalled: "isn't refreshing (stale — can't confirm it's live)"
+    p = _perc(tmp_path, {"0": {"side": "left", "frozen": True, "stalled": False}, "1": _cam("right", False)})
+    assert bs._eye_fact(p) == ("Your eyes, read now: left eye not refreshing (same frame repeating); "
+                               "right eye delivering frames.")
+
+
 def test_a_resting_eye_is_resting_not_dark(tmp_path):
     p = _perc(tmp_path, {"1": _cam("right", False)}, resting=["left"])
     assert bs._eye_fact(p) == "Your eyes, read now: right eye delivering frames; left eye resting (kept closed)."

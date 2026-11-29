@@ -284,6 +284,8 @@ def _eye_fact(path: Optional[str] = None, now: Optional[float] = None) -> str:
             said.append(f"{side} resting (kept closed)")
         elif c.get("stalled"):
             said.append(f"{side} delivering no frames")
+        elif c.get("frozen"):
+            said.append(f"{side} not refreshing (same frame repeating)")
         else:
             said.append(f"{side} delivering frames")
     for side in sorted(resting - {str((c or {}).get("side")) for c in cams.values() if isinstance(c, dict)}):
