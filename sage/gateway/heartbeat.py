@@ -4673,10 +4673,14 @@ LOOK_MAX_BYTES = 20_000_000  # a still image larger than this is not a chart or 
 
 
 def looked_file_paths(last: Optional[dict], instance: Path) -> list:
-    """The still images the previous beat's successful memory_reads named, inside the being's home only.
+    """The still images the previous beat's successful memory_reads promised to show, inside the home only.
 
-    Most recent last, each once, at most LOOK_MAX_FILES. A path is read the way memory_read reads it:
-    relative to the home, or absolute; anything that resolves outside the home is dropped."""
+    Most recent last, each once, at most LOOK_MAX_FILES. THE PATH IS THE ONE THE READ ACTUALLY READ:
+    the trace's `looked` (ResultEnvelope.looked), which memory_read sets exactly when its receipt says
+    the picture rides the next beat. Never the raw `args.path` re-resolved here: memory_read repairs
+    paths (`/scratch/x.png` is read as the home's scratch/x.png), and a second resolver drops what the
+    first one read and promised (Nova on SAGE #850). A read with no `looked` promised nothing. The home
+    check stays as a guard on the record itself."""
     from sage.gateway.reference_f1a import lookable_kind
     home = Path(instance).resolve()
     out: list = []
@@ -4685,11 +4689,11 @@ def looked_file_paths(last: Optional[dict], instance: Path) -> list:
         for t in (rec or {}).get("trace") or [] if isinstance(rec, dict) else []:
             if not (isinstance(t, dict) and t.get("effector") == "memory_read" and t.get("ok")):
                 continue
-            rel = str((t.get("args") or {}).get("path") or "").strip()
-            if not rel:
+            rel = str(t.get("looked") or "").strip()
+            if not rel or Path(rel).is_absolute():
                 continue
             try:
-                p = (Path(rel) if Path(rel).is_absolute() else home / rel).resolve()
+                p = (home / rel).resolve()
             except (OSError, RuntimeError):
                 continue
             if home not in p.parents or not p.is_file():
@@ -4745,6 +4749,21 @@ def looked_files(paths: list, instance: Path, now: Optional[float] = None) -> li
     return out
 
 
+def attached_images(pairs) -> list:
+    """The b64 images of (b64 or None, meta) pairs that will actually ride: what the window is charged for."""
+    return [b for b, _m in (pairs or []) if b is not None]
+
+
+#: Why a file picture was taken back off a seed that would not fit (heartbeat.main, after fit_seed_calibrating).
+NO_ROOM_FOR_LOOK = "the window had no room for it this beat; read it again to see it"
+
+
+def withhold_for_room(pairs) -> list:
+    """The same (b64, meta) pairs with every attached file picture withheld, saying why: the seed did not fit."""
+    return [(None, dict(m, carried=False, why=NO_ROOM_FOR_LOOK)) if b is not None else (b, m)
+            for b, m in (pairs or [])]
+
+
 def look_line(metas, frames_carried: int = 0) -> str:
     """One line naming the files attached because the being read them; '' when it read none.
 
@@ -4764,6 +4783,11 @@ def look_line(metas, frames_carried: int = 0) -> str:
     n = len(carried)
     it = "them" if n > 1 else "it"
     shown = ", ".join(f"{m.get('shown', '?')} (written {m.get('written', '?')})" for m in carried)
+    # A FILE THAT DID NOT RIDE BESIDE ONE THAT DID is still named, with why (Nova on #850), so the being
+    # does not take the one picture it holds for both.
+    missed = [m for m in metas if not m.get("carried")]
+    tail = ("" if not missed else " Not attached: " + "; ".join(
+        f"{m.get('shown', '?')} ({m.get('why') or 'it could not be attached'})" for m in missed) + ".")
     lead = (f"After the camera frame{'s' if frames_carried > 1 else ''} named above, " if frames_carried
             else "")
     when = "after describing the frame" if frames_carried else "as your first output"
@@ -4772,7 +4796,7 @@ def look_line(metas, frames_carried: int = 0) -> str:
             f"in this order: {shown}. {'They are files' if n > 1 else 'It is a file'} in your home, not a "
             f"look through your eyes. {'They are' if n > 1 else 'It is'} ALREADY here: you are holding "
             f"{it} now. Describe {it} in text {when}, naming {'which file' if n > 1 else 'the file'}; act "
-            f"with verbs after that.")
+            f"with verbs after that.{tail}")
 
 
 def _frame_b64(p: Path) -> Optional[str]:
@@ -5190,7 +5214,7 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
     # from the list that is attached, so a file that is not attached is never said to be.
     # `looks` is looked_files' (b64 or None, meta) pairs: ONE keyword, because main's compose call is
     # pinned from bytecode (test_frame_producer) and two more keywords tip CPython into a dict call.
-    _looks = [b for b, _m in (looks or []) if b is not None]
+    _looks = attached_images(looks)
     _lmetas = [m if b is not None else dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
                for b, m in (looks or [])]
     header = header + "\n" + vision_line(_metas, files_attached=len(_looks))
@@ -5885,7 +5909,9 @@ def main(argv=None) -> int:
     # well under the window. Recorded as preflight_cpt.fit_cpt.
     _fit_cpt = fit_cpt(_cpt_cal)
     _cpt_cal["fit_cpt"] = _fit_cpt
-    _frame_chars = sum(int(FRAME_TOKENS * _fit_cpt) for _ in _frame_b64s)
+    # EVERY ATTACHED IMAGE: camera frames and the files the being read (Nova on #850: this charged only
+    # _frame_b64s, so a file picture cost the part-wise fitters nothing). A withheld one costs nothing.
+    _frame_chars = sum(int(FRAME_TOKENS * _fit_cpt) for _ in _frame_b64s + attached_images(_looks))
     _other = (len(posture()) + len(inbox) + _schema_chars + 1200 + _frame_chars
               + 1200 + 400 + LOOP_GROWTH_CHARS)
     state_block, conv_rung, conv_intervention = fit_state(
@@ -5964,11 +5990,22 @@ def main(argv=None) -> int:
             cpt=preflight_cpt(llm))
 
     _probe_form = explore_turn_mode(instance)       # the form explore will send the seed in
-    (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = fit_seed_calibrating(
-        _fit_seed,
-        lambda: probe_seed_count(llm, _render_seed(CONV_LADDER[_rung_index0], _digest0, _recall0)[0],
-                                 _explore_specs, num_ctx=_num_ctx, prior=_cpt_prior, act_form=_probe_form),
-        llm, _cpt_cal)
+
+    def _fit_all():
+        return fit_seed_calibrating(
+            _fit_seed,
+            lambda: probe_seed_count(llm, _render_seed(CONV_LADDER[_rung_index0], _digest0, _recall0)[0],
+                                     _explore_specs, num_ctx=_num_ctx, prior=_cpt_prior, act_form=_probe_form),
+            llm, _cpt_cal)
+    (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
+    # A PICTURE THE BEING READ MUST NOT COST IT THE BEAT. Charged honestly (preflight_tokens counts
+    # images since #850), file images can tip a seed past the sparsest rung, and the fitter's last word
+    # is then to refuse explore. They are the one part of the seed the being can ask for again, so they
+    # go first, with the reason said in the seed; camera frames and everything else stay as fitted.
+    if isinstance(_seed_iv, dict) and _seed_iv.get("still_refused") and attached_images(_looks):
+        _looks = withhold_for_room(_looks)
+        _look_metas = [m for _, m in _looks]
+        (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
     if _seed_rung != conv_rung:
         conv_rung, state_block = _seed_rung, _states[_seed_rung]
     _conv_dir_plan = None
@@ -6446,6 +6483,7 @@ def main(argv=None) -> int:
         return [{"effector": i.effector, "args": dict(i.args or {}), "ok": e.ok, "refused": e.refused,
                  "pending": e.pending, "error": e.error, "note": getattr(e, "note", "") or None,
                  "witness_id": e.witness_id,
+                 **({"looked": e.looked} if getattr(e, "looked", None) else {}),
                  "rule": getattr(e.verdict, "rule", None) if e.verdict else None,
                  "result": (e.result if isinstance(e.result, (str, int, float, dict, list, type(None))) else str(e.result))}
                 for i, e in res.trace]

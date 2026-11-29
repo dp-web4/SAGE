@@ -2027,7 +2027,8 @@ class ReferenceF1aDispatcher:
         kind = _binary_kind(p)
         if kind:
             in_home = p == self.memory_root or self.memory_root in p.parents
-            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home),
+            looked = str(p.relative_to(self.memory_root)) if in_home and lookable_kind(p) else None
+            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home), looked=looked,
                                   witness_id=self._witness(f"memory_read {p.name} (binary: {kind})"))
         whole = p.read_text(errors="replace")
         if not whole:

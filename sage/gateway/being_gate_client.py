@@ -4055,6 +4055,12 @@ class ResultEnvelope:
     # `game` for its windows (dp 2026-09-19: visual and text together, reason from both).
     images: tuple = ()
     image_captions: tuple = ()
+    # memory_read of a still image in the home: the home-relative path it ACTUALLY read (after any path
+    # repair), set exactly when its receipt promises the picture on the next beat. The beat record keeps
+    # it, and heartbeat.looked_file_paths reads it and nothing else, so the promise and the picture
+    # cannot disagree (Nova on SAGE #850: '/scratch/image.png' read through the tail repair, was
+    # promised, and was then dropped by a producer that re-resolved the raw argument).
+    looked: Optional[str] = None
 
     def to_tool_message(self) -> str:
         """Render for re-injection into the being's conversation as the tool result."""
