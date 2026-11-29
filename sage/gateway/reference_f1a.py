@@ -138,7 +138,28 @@ def _binary_kind(p: Path) -> str:
     return ""
 
 
-def _binary_said(shown: str, p: Path, kind: str) -> str:
+#: The still-image kinds a read in the home attaches to the next beat as a picture (heartbeat.looked_file_paths).
+LOOKABLE_KINDS = ("a JPEG image", "a PNG image", "a GIF image")
+
+
+def lookable_kind(p: Path) -> str:
+    """The kind of a still image the being can be shown, or '' (WebP is RIFF, so it is told apart here)."""
+    kind = _binary_kind(p)
+    if kind in LOOKABLE_KINDS:
+        return kind
+    if kind.startswith("a RIFF"):
+        try:
+            with open(p, "rb") as f:
+                if f.read(12)[8:12] == b"WEBP":
+                    return "a WebP image"
+        except OSError:
+            return ""
+    if kind == "binary data" and p.suffix.lower() == ".bmp":
+        return "a BMP image"
+    return ""
+
+
+def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False) -> str:
     try:
         st = p.stat()
         when = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%MZ")
@@ -147,7 +168,16 @@ def _binary_said(shown: str, p: Path, kind: str) -> str:
         size = "size unknown"
     line = (f"[not text: '{shown}' is {kind} ({size}). Its bytes were not returned: read as text they "
             f"are noise, and they would fill your window with it.")
-    if kind.endswith("image") or p.suffix.lower() in _IMAGE_SUFFIXES:
+    # A PICTURE THE BEING MADE IS ONE IT CAN LOOK AT. cbp-being, 2026-11-27: it drew
+    # xor-visualization.png with matplotlib, read it, was told "capture a new frame", and spent the
+    # afternoon asking dp for an image channel binding so the picture could go somewhere. Its model
+    # reads images; nothing ever showed it a file it had made. A read of a still image in the home
+    # is now the request to see that file, the way `camera` is the request to see the room.
+    if in_home and lookable_kind(p):
+        line += (" You see images as pictures, not as bytes, so because you read it, this file is "
+                 "attached to your NEXT beat as a picture you can look at. It will be named there as "
+                 "a file you read, not as a look through your eyes.")
+    elif kind.endswith("image") or p.suffix.lower() in _IMAGE_SUFFIXES:
         line += (" You see images as pictures, not as bytes: a frame you capture with camera is "
                  "shown to you at your next beat. To see the scene again, capture a new frame.")
     return line + "]"
@@ -1996,7 +2026,8 @@ class ReferenceF1aDispatcher:
         # file is said instead: what kind, how big, when, and how images do reach the being.
         kind = _binary_kind(p)
         if kind:
-            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind),
+            in_home = p == self.memory_root or self.memory_root in p.parents
+            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home),
                                   witness_id=self._witness(f"memory_read {p.name} (binary: {kind})"))
         whole = p.read_text(errors="replace")
         if not whole:

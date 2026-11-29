@@ -4649,6 +4649,132 @@ def camera_frame_paths(last: Optional[dict], instance: Path) -> list:
     return out
 
 
+# --- a file the being looks at ----------------------------------------------------------
+#
+# A PICTURE IT MADE IS ONE IT CAN SEE. cbp-being, 2026-11-27 15:45Z: it drew xor-visualization.png
+# (training points and the decision boundary of the XOR network it had just trained), read it, and
+# was told its bytes were withheld and to "capture a new frame". Its model reads images (the same
+# one sprout-being sees its camera through), but the only images that ever reached it were camera
+# frames: JPEGs under scratch/camera/ or where a `camera` act wrote. So it asked dp four times in an
+# hour for an image channel binding, which could not have shown it anything: channel_egress carries
+# text, and a channel is an address, not a pair of eyes.
+#
+# WHAT COUNTS AS A REQUEST TO SEE A FILE. The being's own memory_read of a still image inside its
+# home, and nothing else, by the same rule as `camera` (dp, 2026-09-13: direct control, at its
+# discretion; no ambient feed). The picture rides the beat AFTER the read, like a capture does, and
+# is named as a file it read, never as a look through its eyes: a chart presented as "your last
+# look ... the room may have changed" would be a lie about the room.
+#
+# Bounded like a frame: at most LOOK_MAX_FILES per beat (the most recent reads), each shrunk to
+# FRAME_MAX_EDGE and re-encoded as JPEG (~FRAME_TOKENS each), and only for a model that reads images
+# (frames_the_model_can_read), so a seat on a text model loses the picture, never the beat.
+LOOK_MAX_FILES = 2
+LOOK_MAX_BYTES = 20_000_000  # a still image larger than this is not a chart or a frame; refuse to guess
+
+
+def looked_file_paths(last: Optional[dict], instance: Path) -> list:
+    """The still images the previous beat's successful memory_reads named, inside the being's home only.
+
+    Most recent last, each once, at most LOOK_MAX_FILES. A path is read the way memory_read reads it:
+    relative to the home, or absolute; anything that resolves outside the home is dropped."""
+    from sage.gateway.reference_f1a import lookable_kind
+    home = Path(instance).resolve()
+    out: list = []
+    for phase in ("explore", "posture", "reflect", "act_after_answer"):
+        rec = (last or {}).get(phase) if isinstance(last, dict) else None
+        for t in (rec or {}).get("trace") or [] if isinstance(rec, dict) else []:
+            if not (isinstance(t, dict) and t.get("effector") == "memory_read" and t.get("ok")):
+                continue
+            rel = str((t.get("args") or {}).get("path") or "").strip()
+            if not rel:
+                continue
+            try:
+                p = (Path(rel) if Path(rel).is_absolute() else home / rel).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if home not in p.parents or not p.is_file():
+                continue
+            if p in out:
+                out.remove(p)
+            out.append(p)
+    return [p for p in out if lookable_kind(p)][-LOOK_MAX_FILES:]
+
+
+def _image_b64(p: Path):
+    """(b64 JPEG or None, why) for a still image in any format PIL reads; transparency lands on white."""
+    try:
+        if p.stat().st_size > LOOK_MAX_BYTES:
+            return None, f"larger than {LOOK_MAX_BYTES} bytes"
+        import io
+        from PIL import Image
+        with Image.open(p) as im:
+            im.seek(0)  # a GIF's first frame
+            im.load()
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                flat = Image.new("RGB", rgba.size, "white")
+                flat.paste(rgba, mask=rgba.split()[3])
+            else:
+                flat = im.convert("RGB")
+        w, h = flat.size
+        if max(w, h) > FRAME_MAX_EDGE:
+            scale = FRAME_MAX_EDGE / max(w, h)
+            flat = flat.resize((max(1, round(w * scale)), max(1, round(h * scale))))
+        buf = io.BytesIO()
+        flat.save(buf, "JPEG", quality=85)
+        return base64.b64encode(buf.getvalue()).decode("ascii"), None
+    except Exception as e:
+        return None, f"could not be decoded as an image ({type(e).__name__})"
+
+
+def looked_files(paths: list, instance: Path, now: Optional[float] = None) -> list:
+    """Every (b64, meta) for the files in `paths`, in order. meta names the file as the being does."""
+    now = time.time() if now is None else now
+    home = Path(instance).resolve()
+    out = []
+    for p in paths:
+        try:
+            st = p.stat()
+            shown = str(p.relative_to(home))
+        except (OSError, ValueError):
+            continue
+        written = datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+        b64, why = _image_b64(p)
+        out.append((b64, {"kind": "file", "path": str(p), "shown": shown, "written": written,
+                          "age_s": round(now - st.st_mtime, 1), "carried": b64 is not None, "why": why}))
+    return out
+
+
+def look_line(metas, frames_carried: int = 0) -> str:
+    """One line naming the files attached because the being read them; '' when it read none.
+
+    UNMEASURED WORDING. It borrows the shape vision_line measured for frames (a concrete thing to
+    produce, "naming the file", and verbs after), but it has not had vision_line's trial on a vision
+    model. Run that trial (both branches, twice) before reading anything into how the being uses it."""
+    metas = list(metas or [])
+    if not metas:
+        return ""
+    carried = [m for m in metas if m.get("carried")]
+    if not carried:
+        names = ", ".join(str(m.get("shown", "?")) for m in metas)
+        why = str(metas[-1].get("why") or "it could not be attached")
+        return (f"Image: the file{'s' if len(metas) > 1 else ''} you read last beat ({names}) "
+                f"{'are' if len(metas) > 1 else 'is'} NOT attached ({why}). Nothing you say about "
+                f"{'their' if len(metas) > 1 else 'its'} contents this beat is a look.")
+    n = len(carried)
+    it = "them" if n > 1 else "it"
+    shown = ", ".join(f"{m.get('shown', '?')} (written {m.get('written', '?')})" for m in carried)
+    lead = (f"After the camera frame{'s' if frames_carried > 1 else ''} named above, " if frames_carried
+            else "")
+    when = "after describing the frame" if frames_carried else "as your first output"
+    return (f"Image: {lead}{n} file{'s' if n > 1 else ''} you read last beat "
+            f"{'are' if n > 1 else 'is'} attached to this turn as {'pictures' if n > 1 else 'a picture'}, "
+            f"in this order: {shown}. {'They are files' if n > 1 else 'It is a file'} in your home, not a "
+            f"look through your eyes. {'They are' if n > 1 else 'It is'} ALREADY here: you are holding "
+            f"{it} now. Describe {it} in text {when}, naming {'which file' if n > 1 else 'the file'}; act "
+            f"with verbs after that.")
+
+
 def _frame_b64(p: Path) -> Optional[str]:
     """One captured frame becomes a b64 string for the seed — or None.
 
@@ -4891,7 +5017,7 @@ def fresh_frames(instance: Path, worktree: Optional[str], since: Optional[float]
     return out
 
 
-def vision_line(metas) -> str:
+def vision_line(metas, files_attached: int = 0) -> str:
     """One line telling the being whether it can SEE this beat, and what to do either way.
 
     THE HARNESS KNEW AND NEVER SAID. `compose` sets `user_msg["images"]` and the seed text
@@ -4972,6 +5098,14 @@ def vision_line(metas) -> str:
                 f"capture rides your NEXT beat, not this one. Describe {it} in text as your "
                 f"first output, naming {'which frame' if n > 1 else 'the frame'}; act with "
                 f"verbs after that.")
+    if files_attached:
+        # NOT "anything you see is confabulation" when a picture IS attached: the file the being read
+        # rides this turn (look_line names it), and only the room is unseen.
+        return (f"Vision: no camera frame this beat, so nothing attached shows the room; the "
+                f"{'pictures' if files_attached > 1 else 'picture'} with this turn "
+                f"{'are files' if files_attached > 1 else 'is a file'} you read, named below. Your "
+                f"`camera` act IS the request to see the room, and a frame rides the beat AFTER the "
+                f"one that captured it.")
     if metas:
         why = str(metas[-1].get("why") or "it was not fresh")
         return (f"Vision: NO frame this beat — {len(metas)} candidate"
@@ -5019,7 +5153,8 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
             header: str, state: str, recall: str, inbox: str, digest: str,
             frame: Optional[str] = None, frames: Optional[list] = None,
             frame_metas: Optional[list] = None, museum: str = "",
-            tools: Optional[list] = None, posture_framing: Optional[str] = None):
+            tools: Optional[list] = None, posture_framing: Optional[str] = None,
+            looks: Optional[list] = None):
     """The explore turn(s) of a beat: (seed messages, second user turn or None).
 
     Posture-first: posture in the system prompt; one user turn with state, inbox, recall,
@@ -5051,7 +5186,17 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
     if not _frames:
         _metas = [dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
                   for m in _metas]
-    header = header + "\n" + vision_line(_metas)
+    # FILES THE BEING READ ride after its camera frames, and the same rule holds: the line is built
+    # from the list that is attached, so a file that is not attached is never said to be.
+    # `looks` is looked_files' (b64 or None, meta) pairs: ONE keyword, because main's compose call is
+    # pinned from bytecode (test_frame_producer) and two more keywords tip CPython into a dict call.
+    _looks = [b for b, _m in (looks or []) if b is not None]
+    _lmetas = [m if b is not None else dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
+               for b, m in (looks or [])]
+    header = header + "\n" + vision_line(_metas, files_attached=len(_looks))
+    if (_ll := look_line(_lmetas, frames_carried=len(_frames))):
+        header = header + "\n" + _ll
+    _frames = _frames + _looks
     if not act_first:
         system = SYSTEM.format(name=name, machine=machine, member=member,
                                posture=posture_text, museum=_museum_block(museum))
@@ -5358,6 +5503,11 @@ def main(argv=None) -> int:
     _frames = frames_the_model_can_read(_frames, args.model)
     _frame_b64s = [b for b, m in _frames if b is not None]
     _frame_metas = [m for _, m in _frames]
+    # A FILE IT READ, shown as a file (looked_file_paths). A camera frame already riding is not shown twice.
+    _riding = {m.get("path") for b, m in _frames if b is not None}
+    _looks = looked_files([p for p in looked_file_paths(last, instance) if str(p) not in _riding], instance)
+    _looks = frames_the_model_can_read(_looks, args.model)
+    _look_metas = [m for _, m in _looks]
 
     scope_record = {}
 
@@ -5765,6 +5915,7 @@ def main(argv=None) -> int:
         return compose(
             act_first, name=name, machine=machine, member=args.member, posture_text=posture(),
             museum=museum_line, frames=_frame_b64s, frame_metas=_frame_metas, tools=_explore_tools,
+            looks=_looks,
             posture_framing=posture_framing_for(instance_config(instance)),
             header=(f"Heartbeat at {now:%Y-%m-%d %H:%M} UTC. Window since your last beat: about {hours:.1f}h.\n"
                     f"{render_clock(_clock)}\n"
@@ -6356,6 +6507,8 @@ def main(argv=None) -> int:
         # images on the composed seed, the thing actually sent. The two differed for 395
         # beats and no field recorded it.
         "frames": _frame_metas,
+        # Files the being read last beat and was shown (or told why not), beside its camera frames.
+        "looks": _look_metas,
         "body": getattr(own_state, "last_body", None),
         "images_attached": sum(len(m.get("images") or []) for m in seed),
         # S1 instruments: JOIN (session -> beat, attributed) and ACCOUNT (own account, verbatim hash)
