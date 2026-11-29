@@ -150,15 +150,28 @@ def test_a_retake_inside_a_cut_generate_is_not_sent(tmp_path):
     assert attempt["transport_error"] is False
 
 
+class _CutBy:
+    """An adapter whose call is cut the moment a person is there (what OllamaIRP's should_stop does)."""
+    def __init__(self, state):
+        self.state = state
+
+    def get_chat_response(self, messages, tools=None, fmt=None, on_chunk=None, should_stop=None):
+        self.state["person"] = "heard a voice"      # arrives while the model is thinking
+        why = should_stop() if should_stop else None
+        if why:
+            return {"content": "", "tool_calls": [], "interrupted": why,
+                    "raw": {"done": True, "done_reason": "interrupted"}}
+        return {"content": "a whole thought", "tool_calls": [], "raw": {"done_reason": "stop"}}
+
+
 def test_a_turn_cut_mid_generate_yields_and_says_so():
     """The person arrives DURING the generate (the yield point before it saw nobody)."""
     state = {"person": None}
+    llm = _CutBy(state)
 
     def generate(convo):
-        state["person"] = "heard a voice"          # arrives while the model is thinking
-        w = _YIELD_WATCH.get()
-        assert w is not None and w.check() == "heard a voice"
-        return {"content": "half a thought", "intents": []}
+        r, _ = generate_with_evidence(llm, convo, phase="tools")
+        return {"content": r["content"], "intents": []}
 
     r = run_tool_turn(client=None, generate=generate, messages=[{"role": "user", "content": "x"}],
                       max_steps=3, should_yield=lambda: state["person"])
@@ -178,3 +191,71 @@ def test_without_should_yield_no_watch_is_set():
         assert _YIELD_WATCH.get() is None
         return {"content": "done", "intents": []}
     assert run_tool_turn(client=None, generate=generate, messages=[], max_steps=1).reply == "done"
+
+
+def test_a_stop_after_the_whole_reply_cuts_nothing():
+    """legion + mcnugget on #849: the watch fired, but the reply had already arrived whole. It stands."""
+    state = {"person": None}
+
+    class Whole:
+        def get_chat_response(self, messages, tools=None, fmt=None, on_chunk=None, should_stop=None):
+            state["person"] = "heard a voice"
+            should_stop()                          # the watcher fires after the last chunk
+            return {"content": "a whole thought", "tool_calls": [], "raw": {"done_reason": "stop"}}
+
+    def generate(convo):
+        r, _ = generate_with_evidence(Whole(), convo, phase="tools")
+        return {"content": r["content"], "intents": []}
+
+    r = run_tool_turn(client=None, generate=generate, messages=[{"role": "user", "content": "x"}],
+                      max_steps=3, should_yield=lambda: state["person"])
+    assert r.reply == "a whole thought" and r.cut_mid_generate is False
+
+
+def test_without_a_live_view_the_call_is_still_interruptible(tmp_path):
+    """legion + mcnugget on #849: no stream sink (an output file that could not be opened) must not turn
+    the interrupt off. The call streams to nowhere and still carries should_stop."""
+    seen = {}
+
+    class Streams:
+        def get_chat_response(self, messages, tools=None, fmt=None, on_chunk=None, should_stop=None):
+            seen["on_chunk"], seen["should_stop"] = on_chunk, should_stop
+            return {"content": "ok", "tool_calls": [], "raw": {"done_reason": "stop"}}
+
+    assert bs.current() is None
+    watch = _YieldWatch(lambda: None)
+    token = _YIELD_WATCH.set(watch)
+    try:
+        generate_with_evidence(Streams(), [], phase="tools")
+    finally:
+        _YIELD_WATCH.reset(token)
+    assert callable(seen["on_chunk"]) and seen["should_stop"] == watch.check
+
+
+class _Stalls(BaseHTTPRequestHandler):
+    """Sends the status line, then nothing: a read that times out."""
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.flush()
+        time.sleep(4)
+
+    def log_message(self, *a):
+        pass
+
+
+def test_a_read_timeout_is_not_a_connection_error():
+    """mcnugget on #849: on the urlopen path a timed-out read was a plain error that left the server marked
+    available; the interruptible path keeps that."""
+    srv = HTTPServer(("127.0.0.1", 0), _Stalls)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        llm = _adapter(srv.server_address[1])
+        llm.timeout_seconds = 1
+        r = llm.get_chat_response([{"role": "user", "content": "hi"}], on_chunk=lambda m: None,
+                                  should_stop=lambda: None)
+    finally:
+        srv.shutdown()
+    assert r["content"].startswith("[OllamaIRP: Error:") and "interrupted" not in r
+    assert llm._ollama_available is True

@@ -500,7 +500,10 @@ class OllamaIRP(IRPPlugin):
             except Exception as e:
                 if state.get('why'):
                     raise Interrupted(state['why'])
-                if isinstance(e, (OSError, http.client.HTTPException)):
+                # A refused or dropped connection reads as urlopen's URLError. A read that timed out does
+                # not (mcnugget on #849): on the urlopen path it was a plain error that left the server
+                # marked available, and it stays one here.
+                if isinstance(e, (OSError, http.client.HTTPException)) and not isinstance(e, TimeoutError):
                     raise urllib.error.URLError(e)
                 raise
             # A stop that landed after the whole reply arrived cuts nothing: the reply is kept, and the
