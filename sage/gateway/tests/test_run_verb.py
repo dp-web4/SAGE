@@ -1471,3 +1471,44 @@ def test_with_both_copies_the_box_imports_the_user_site_one_as_the_host_does(tmp
                            "print(os.path.realpath(m.__file__))"],
                           capture_output=True, text=True, timeout=60).stdout.strip()
     assert host.endswith(rel) and "site-packages" in host and "/dist-packages/" not in host, (host, origin)
+
+
+def test_code_or_a_value_sent_as_data_is_told_what_was_counted_and_the_route():
+    """cbp-being 2026-11-29 08:19Z: data="eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"
+    was refused as "at most 8 'data' files (you gave 9)" and appealed as a miscount. All 20
+    count refusals in its history were content, none a real list of 9+ files."""
+    from sage.gateway.being_gate_client import run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "scratch/p.py", "data": "eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"}, ctx)
+    msg = str(e.value)
+    assert "at most" not in msg, "the count is not the diagnosis"
+    assert "eigenvalues_true | = | [10.0 | 7.0" in msg and "split into 9" in msg
+    assert "memory_edit" in msg and "memory_write" in msg and "no code, values or settings" in msg
+    # a pasted script as a string (10-19 shape)
+    with pytest.raises(ValueError, match="reads as code or a value"):
+        run_command({"path": "e.py", "data": "import x\nprint(x.f(1))"}, ctx)
+    # loose list forms are still lists of paths
+    two = run_command({"path": "e.py", "data": ["a.py", "b.py"]}, ctx)
+    assert run_command({"path": "e.py", "data": "[a.py, b.py]"}, ctx) == two
+    assert run_command({"path": "e.py", "data": '"a.py"'}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
+
+
+def test_a_mapping_of_names_to_pasted_scripts_is_told_to_write_the_files_first():
+    # 9 of the 20: {"setup.py": "import subprocess\n..."}, raw newlines inside the JSON string
+    from sage.gateway.being_gate_client import run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "e.py", "data": '{"setup.py": "import sys\nprint(sys.argv)"}'}, ctx)
+    msg = str(e.value)
+    assert "a mapping" in msg and "file contents, not paths" in msg and "memory_write" in msg
+    assert "send data=[\"import" not in msg, "its own script is not offered back as a path"
+
+
+def test_the_count_refusal_lists_what_it_counted():
+    from sage.gateway.being_gate_client import RUN_MAX_DATA, run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "e.py", "data": ["d%d.md" % i for i in range(RUN_MAX_DATA + 3)]}, ctx)
+    msg = str(e.value)
+    assert "you gave 11: d0.md | d1.md" in msg and "d9.md | …" in msg and "d10.md" not in msg
