@@ -2233,6 +2233,19 @@ class ReferenceF1aDispatcher:
         # replaces those lines with `new`. With `old` as well, the lines must equal `old` — a
         # checked edit. Either way the receipt quotes what was removed.
         rng = None
+        # A STRAY end_line BESIDE old IS NOT A RANGE (pub-being 11-20..11-29: 71 calls sent path, old, new and
+        # end_line with no start_line, and each was refused "start_line and end_line must be line numbers",
+        # which names a problem it did not have: `old` already says exactly what to replace). With old present
+        # and no start of a range, text mode is complete; the lone end_line is set aside and the receipt says so.
+        if old and "end_line" in a and not any(k in a for k in ("start_line", "line", "old_line", "delete_lines")):
+            env = self._do_memory_edit(BeingIntent(intent.effector, {k: v for k, v in a.items() if k != "end_line"}))
+            note = (f" (Your end_line {a.get('end_line')!r} was set aside: with no start_line it names no "
+                    f"range, and old already says what to replace.)")
+            if env.ok and isinstance(env.result, str):
+                env.result = env.result + note
+            elif not env.ok and env.error:
+                env.error = env.error + note
+            return env
         if any(k in a for k in ("start_line", "end_line", "line", "old_line")):
             try:
                 s0 = int(str(a.get("start_line", a.get("line", a.get("old_line", "")))).strip())
