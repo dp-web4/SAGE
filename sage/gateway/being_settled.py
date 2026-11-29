@@ -238,6 +238,61 @@ def _scope_fact(instance, ids: List[str], snap=None) -> str:
     return "Your scope requests, looked up: " + "; ".join(said) + "." + how
 
 
+#: WHAT ITS EYES DELIVER, READ NOW, BESIDE AN ENTRY ABOUT THEM (sprout-being, 11-29). Its eyes went dark at a reboot
+#: on 11-27 (the boot entry that declares the cameras was no longer the default; nothing the being or the cortex
+#: could reach). It settled the cause as a sensor fault beyond remote repair, which was close to true when
+#: written. The fix lands at a reboot, and then that entry is the false one: a conclusion has to stay held
+#: only while its world does. The body block says how many eyes are live each beat, but a fact elsewhere in the
+#: prompt did not reach the entry that plans from it (the seat-note measurement above). So an entry that names
+#: an eye or the camera gets the cortex's per-eye reading beside it, read outside the run every beat; it holds
+#: whichever entry stands and changes when the eyes do. A body with no cortex reading at all (no perception
+#: file: a Mac body's camera is on demand) gets nothing. Evidence only; which entry holds stays the being's.
+_EYES_NAMED = re.compile(r"\b(?:eyes?|cameras?|frames?|sight|vision)\b", re.I)
+
+
+def _eyes_named(text: str) -> bool:
+    return bool(_EYES_NAMED.search(text or ""))
+
+
+def _eye_fact(path: Optional[str] = None, now: Optional[float] = None) -> str:
+    """One sentence: each eye's state from the cortex's perception file, or that the cortex has not reported."""
+    from sage.gateway import body as _body
+    path = path or _body.PERCEPTION_PATH
+    d = _body._read_json(path)
+    if not d:
+        return ""
+    now = time.time() if now is None else now
+    try:
+        age = now - os.path.getmtime(path)
+    except OSError:
+        return ""
+    if age > _body.FRESH_S:
+        mins = int(age // 60)
+        return (f"Your eyes, read now: the cortex has not reported for {mins} min" if mins else
+                f"Your eyes, read now: the cortex has not reported for {int(age)} s") + \
+            ", so what they deliver is not known this beat."
+    resting = {str(s) for s in (d.get("eyes_resting") or []) if isinstance(s, str)}
+    said = []
+    cams = d.get("cameras") or {}
+    for key in sorted(cams, key=str):
+        c = cams[key]
+        if not isinstance(c, dict):
+            continue
+        raw = str(c.get("side") or "")
+        side = f"{raw} eye" if raw else f"eye {key}"
+        if raw in resting:
+            said.append(f"{side} resting (kept closed)")
+        elif c.get("stalled"):
+            said.append(f"{side} delivering no frames")
+        else:
+            said.append(f"{side} delivering frames")
+    for side in sorted(resting - {str((c or {}).get("side")) for c in cams.values() if isinstance(c, dict)}):
+        said.append(f"{side} eye resting (kept closed)")
+    if not said:
+        return "Your eyes, read now: the cortex reports no eye open."
+    return "Your eyes, read now: " + "; ".join(said) + "."
+
+
 def _pid_entries(entries: List[dict]) -> Tuple[List[str], List[str]]:
     """(ids newest first, numbers) of the entries whose question, answer or evidence names a process number."""
     ids, nums = [], []
@@ -673,6 +728,10 @@ def settle(instance, args: Dict, now: Optional[float] = None) -> Tuple[bool, str
         fact = _scope_fact(instance, _scopes_named(" ".join(a.get(k, "") for k in ("question", "answer", "evidence"))))
         if fact:
             msg += " " + fact
+        if _eyes_named(" ".join(a.get(k, "") for k in ("question", "answer"))):
+            fact = _eye_fact()
+            if fact:
+                msg += " " + fact
     return ok, msg, changed
 
 
@@ -1176,6 +1235,12 @@ def render(instance, scope_snap=None) -> str:
     if sc_fact:
         shown = ", ".join(sc_ids[:4]) + (f" +{len(sc_ids) - 4}" if len(sc_ids) > 4 else "")
         head += f"\n({shown} name{'s' if len(sc_ids) == 1 else ''} a scope request. {sc_fact})"
+    eye_ids = [e["id"] for e in reversed(entries)
+               if _eyes_named(" ".join(str(e.get(k, "")) for k in ("question", "answer")))]
+    eye_fact = _eye_fact() if eye_ids else ""
+    if eye_fact:
+        shown = ", ".join(eye_ids[:4]) + (f" +{len(eye_ids) - 4}" if len(eye_ids) > 4 else "")
+        head += f"\n({shown} name{'s' if len(eye_ids) == 1 else ''} your eyes or camera. {eye_fact})"
     foot = "- (entries shortened with …: settle with no arguments shows them whole)"
     newest = list(reversed(entries))
     # room for the newest whole, then an equal share for each of the rest
