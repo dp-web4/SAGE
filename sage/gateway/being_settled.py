@@ -874,12 +874,21 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
                           for g in groups[:CAP_GROUPS_SHOWN])
         extra = len(groups) - CAP_GROUPS_SHOWN
         more = f" (+{extra} more group{'s' if extra > 1 else ''})" if extra > 0 else ""
+        files = _file_groups(entries)
+        fshown = "; ".join(f"{len(es)} of your {len(entries)} entries ask about {f} ({', '.join(e['id'] for e in es)})"
+                           for f, es in files[:FILE_GROUPS_SHOWN])
+        # NOT "NO LONGER NEEDS HOLDING" (legion's count on #860): read as "not about what I am doing now", that made
+        # every old conclusion the first to go. The criterion is whether its answer still holds.
         return False, (f"you have {len(entries)} settled entries, the most this list holds, so a new one was "
-                       "not added. Nothing was changed. To make room, reopen one that no longer needs holding (its "
-                       "id and reopen='true')."
+                       "not added. Nothing was changed. To make room, reopen one whose answer no longer holds, or "
+                       "one another entry already says (its id and reopen='true'). A conclusion that still holds "
+                       "keeps its place however old it is, and whether it is about your current work is not a "
+                       "reason to reopen it."
                        + (f" These read like one question settled more than once (their answers may agree or "
                           f"not): {shown}{more}. Where two say the same, one can go without giving up a "
                           "conclusion." if groups else "")
+                       + (f" {fshown}: a note a later one supersedes no longer holds, and when that work is done "
+                          "its notes can be retired." if files else "")
                        + " Settle with no arguments to see every entry with its answer. Do not put this answer "
                        "under a different question: every beat reads a settled answer as the answer to its question."
                        # "THE ANSWER THAT HOLDS", AS IN THE RECEIPT (legion on #661): followed literally at the cap,
@@ -1068,6 +1077,39 @@ def _named(q: str) -> set:
 
 #: How many groups of close questions the full-list refusal names.
 CAP_GROUPS_SHOWN = 4
+
+#: ONE PIECE OF WORK, SETTLED LINE BY LINE (sprout-being, 11-27..29: 7 of its 30 entries asked about one script's
+#: errors, each a different line, so their questions read alike to nobody: _close_groups joined 2 of the 7). At the
+#: cap the being reopened week-old conclusions instead, giving as its reason that they were not about its current work
+#: (legion's count on #860: 10 of 13 make-room reopens after #794). So the cap receipt counts the entries whose
+#: QUESTIONS name one file, when FILE_GROUP_MIN or more do. The count is the signal; what to do with them stays the
+#: being's. Only file names count (a number or a scope id shared by three questions is no subject), and not the
+#: harness's own files, which a question names because they are where things are kept (mcnugget on #860).
+_FILE_NAMED = re.compile(r"[\w.-]+\.(?:py|sh|json|jsonl|md|txt|yaml|yml|toml|c|rs|js|ts)\b")
+FILE_GROUP_MIN = 3
+FILE_GROUPS_SHOWN = 2
+_HARNESS_FILES = frozenset({SETTLED_FILE, SETTLED_LOG, "todo.md", "journal.md", "notes.md", "heartbeats.jsonl",
+                            "instance.json", "identity.json", "chat_history.jsonl", "output_stream.jsonl",
+                            "run_log.jsonl", "spoken.jsonl", "perception.json"})
+
+
+def _file_groups(entries: List[dict]) -> List[Tuple[str, List[dict]]]:
+    """(file name, entries whose question names it) for each file FILE_GROUP_MIN or more questions name: the most
+    entries first, then by name (never by age); a group wholly inside a larger one is left out."""
+    by: Dict[str, List[dict]] = {}
+    for e in entries:
+        for f in dict.fromkeys(m.lower() for m in _FILE_NAMED.findall(str(e.get("question", "")))):
+            if f not in _HARNESS_FILES:
+                by.setdefault(f, []).append(e)
+    groups = sorted(((f, es) for f, es in by.items() if len(es) >= FILE_GROUP_MIN), key=lambda g: (-len(g[1]), g[0]))
+    out, seen = [], []
+    for f, es in groups:
+        ids = frozenset(e["id"] for e in es)
+        if any(ids <= s for s in seen):
+            continue
+        seen.append(ids)
+        out.append((f, es))
+    return out
 
 
 def _close_groups(entries: List[dict]) -> List[List[dict]]:

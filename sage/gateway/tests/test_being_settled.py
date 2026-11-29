@@ -1051,3 +1051,62 @@ def test_plural_and_id_phrasings_name_each_request():
     assert st._scopes_named("scope_dddddddddddd, Scope eeeeeeeeeeee") == ["scope-dddddddddddd", "scope-eeeeeeeeeeee"]
     assert st._scopes_named("scope-aaaaaaaaaaaa, scope-bbbbbbbbbbbb or ffffffffffff") == \
         ["scope-aaaaaaaaaaaa", "scope-bbbbbbbbbbbb", "scope-ffffffffffff"]
+
+
+def test_a_full_list_says_age_and_current_work_are_not_reasons(tmp_path):
+    """legion on #860: 10 of 13 make-room reopens after #794 gave "not about my current work" as the reason."""
+    for q in DISTINCT[:st.MAX_ENTRIES]:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="one more", answer="a")
+    assert not ok and "whose answer no longer holds" in msg
+    assert "keeps its place however old it is" in msg and "current work is not a reason" in msg
+    assert "no longer needs holding" not in msg
+    assert "name the same file" not in msg          # no file named twice, no group
+
+
+
+def _fill_then_refuse(tmp_path, questions):
+    for q in DISTINCT[:st.MAX_ENTRIES - len(questions)]:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    for q in questions:
+        assert _s(tmp_path, question=q, answer="a line is wrong")[0]
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok
+    return msg, [e["id"] for e in st.read(tmp_path)[0][-len(questions):]]
+
+
+def test_a_full_list_counts_the_questions_about_one_file(tmp_path):
+    """sprout-being 11-29: 7 entries asked about one script's lines; _close_groups joined 2 of the 7."""
+    qs = [f"Why does scratch/widget_tool.py fail at line {n} with a {k}?" for n, k in
+          ((12, "NameError"), (40, "TypeError"), (77, "SyntaxError"), (98, "IndentationError"))]
+    msg, ids = _fill_then_refuse(tmp_path, qs)
+    assert f"4 of your 30 entries ask about widget_tool.py ({', '.join(ids)})" in msg, msg
+    assert "a later one supersedes no longer holds" in msg and "can be retired" in msg
+    assert "s1 " not in msg and "anchor" not in msg  # still never the oldest for its age
+
+
+def test_two_questions_on_a_file_are_no_group(tmp_path):
+    msg, _ = _fill_then_refuse(tmp_path, ["Why does widget_tool.py stop?", "Is widget_tool.py done?"])
+    assert "ask about" not in msg
+
+
+def test_a_shared_number_scope_id_or_harness_file_is_no_subject(tmp_path):
+    qs = ["Is port 30001 open?", "Who listens on 30001?", "Why is 30001 refused?",
+          "Is scope-0123456789ab decided?", "Who decides scope-0123456789ab?", "When does scope-0123456789ab end?",
+          "What is in todo.md?", "Is todo.md current?", "Should todo.md shrink?"]
+    msg, _ = _fill_then_refuse(tmp_path, qs)
+    assert "ask about" not in msg, msg
+
+
+def test_close_question_groups_come_before_file_counts(tmp_path):
+    qs = ["Is the test widget connected to this machine?", "Is the test widget connected here?",
+          "Why does widget_tool.py stop at line 1?", "Why does widget_tool.py fail at line 2?",
+          "What breaks widget_tool.py at line 3?"]
+    msg, _ = _fill_then_refuse(tmp_path, qs)
+    assert msg.index("settled more than once") < msg.index("ask about widget_tool.py"), msg
+
+
+def test_file_groups_order_by_count_then_name_and_drop_a_group_inside_another():
+    es = [{"id": f"s{i}", "question": q} for i, q in enumerate(
+        ["b.py and a.py", "b.py and a.py", "b.py and a.py", "c.py", "c.py", "c.py", "d.py", "d.py", "d.py", "d.py"])]
+    assert [f for f, _ in st._file_groups(es)] == ["d.py", "a.py", "c.py"]
