@@ -706,8 +706,11 @@ def answer_set_aside_on(instance) -> bool:
         return False
 
 
+# Each reads before "N s into this beat", so none of them names "this beat" again (legion on #854).
 _SET_ASIDE_DOING = {"explore": "exploring", "posture": "acting on the standing guidance for your beat",
-                    "reflect": "reflecting on this beat", "before account": "about to write your account of this beat"}
+                    "reflect": "reflecting on what you did", "before account": "about to write your account",
+                    # the "account" check runs after the account step, before reflect (McNugget on #854)
+                    "account": "past your account and about to reflect"}
 
 
 def set_aside_line(preempted, turns=()) -> str:
@@ -723,8 +726,11 @@ def set_aside_line(preempted, turns=()) -> str:
     turns = list(turns)
     reflect_turn = turns[2] if len(turns) > 2 else None
     turns = [t for t in turns if t is not None]
-    # An act that was refused or failed did not happen, so it does not "stand" (legion review of #854).
-    envs = [e for t in turns for _, e in (getattr(t, "trace", None) or [])]
+    # An act that was refused or failed did not happen, so it does not "stand" (legion review of #854). A
+    # repeat of an act already done this beat was not run again (note "duplicate"), so it is neither a second
+    # act that stands nor one that failed: it is not counted at all (McNugget on #854).
+    envs = [e for t in turns for _, e in (getattr(t, "trace", None) or [])
+            if getattr(e, "note", None) != "duplicate"]
     n = sum(1 for e in envs if getattr(e, "ok", False))
     k = len(envs) - n
     after = preempted.get("after_s")
