@@ -1051,3 +1051,75 @@ def test_plural_and_id_phrasings_name_each_request():
     assert st._scopes_named("scope_dddddddddddd, Scope eeeeeeeeeeee") == ["scope-dddddddddddd", "scope-eeeeeeeeeeee"]
     assert st._scopes_named("scope-aaaaaaaaaaaa, scope-bbbbbbbbbbbb or ffffffffffff") == \
         ["scope-aaaaaaaaaaaa", "scope-bbbbbbbbbbbb", "scope-ffffffffffff"]
+
+
+# #860: a file many entries name is shown as a line of work, with its count; numbers and scope ids are not.
+def _fill_lamps(h, n):
+    for i in range(n):
+        assert _s(h, question=f"lamp question {i} about the hallway", answer="a")[0]
+
+
+def test_a_full_list_names_a_file_many_questions_name_with_its_count(tmp_path):
+    # The shape of 11-28..29: task notes on one script, differing by line number, closer to nothing.
+    asks = ["What does line 12 of build_widget.py do?", "Why does build_widget.py fail at line 40?",
+            "Which flag does build_widget.py need near line 77?", "Is build_widget.py done at line 90?"]
+    for q in asks:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    for i in range(st.MAX_ENTRIES - len(asks)):
+        assert _s(tmp_path, question=f"distinct topic {i}: {DISTINCT[i]}", answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok and "4 of your 30 entries name build_widget.py" in msg, msg
+    assert "While that work is going on, reopen the notes a later note has superseded" in msg
+    assert "words='build_widget.py' with preview='true'" in msg and "settled= those ids" in msg
+    assert "Not being about your current work is no reason to reopen one" in msg
+    assert "no longer needs holding" not in msg
+
+
+def test_entries_sharing_only_a_number_or_a_scope_id_are_not_a_subject(tmp_path):
+    for q in ("Does port 7711 answer on the hallway lamp?", "Why is the kitchen kettle on port 7711?",
+              "Is the garden sprinkler using 7711?", "Was scope-0123456789ab granted for the lamp?",
+              "Who refused scope-0123456789ab for the kettle?", "Does scope-0123456789ab cover the sprinkler?"):
+        assert _s(tmp_path, question=q, answer="a")[0]
+    _fill_lamps(tmp_path, st.MAX_ENTRIES - 6)
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok and "entries name" not in msg and "retire_thread" not in msg, msg
+
+
+def test_the_harness_files_are_not_a_subject():
+    es = [{"id": f"s{i}", "question": f"Is settled_log.jsonl and heartbeats.jsonl right {i}?"} for i in range(5)]
+    assert st._file_subjects(es) == []
+
+
+def test_subjects_sort_by_count_then_name_and_at_most_two_show():
+    es = ([{"id": f"a{i}", "question": "about zeta_tool.py"} for i in range(3)]
+          + [{"id": f"b{i}", "question": "about alpha_tool.py"} for i in range(3)]
+          + [{"id": f"c{i}", "question": "about mid_tool.sh"} for i in range(4)])
+    assert st._file_subjects(es) == [("mid_tool.sh", 4), ("alpha_tool.py", 3)]
+
+
+def test_the_close_groups_come_before_the_subject_when_both_apply(tmp_path):
+    for q in ("Is the widget on widget_probe.py connected here?", "Is the widget on widget_probe.py connected now?",
+              "Which port does widget_probe.py open?"):
+        assert _s(tmp_path, question=q, answer="yes")[0]
+    for i in range(st.MAX_ENTRIES - 3):
+        assert _s(tmp_path, question=f"distinct topic {i}: {DISTINCT[i]}", answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok and "settled more than once" in msg and "3 of your 30 entries name widget_probe.py" in msg, msg
+    assert msg.index("settled more than once") < msg.index("entries name widget_probe.py")
+
+
+def test_the_retire_the_subject_note_names_lists_those_entries_in_its_preview(tmp_path):
+    from sage.gateway import being_threads as bt
+    asks = ["What does line 12 of build_widget.py do?", "Why does build_widget.py fail at line 40?",
+            "Is build_widget.py done at line 90?"]
+    for q in asks:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    _fill_lamps(tmp_path, 4)
+    ok, msg, changed = bt.retire_thread(tmp_path, {"words": "build_widget.py", "preview": "true"})
+    assert ok and not changed, msg
+    for i in ("s1", "s2", "s3"):
+        assert f"STAYS (not named in settled=): [{i}]" in msg, msg
+    assert "[s4]" not in msg
+    ok, msg, _ = bt.retire_thread(tmp_path, {"words": "build_widget.py", "settled": "s1,s2,s3",
+                                             "reason": "the widget build is finished"})
+    assert ok and [e["id"] for e in st.read(tmp_path)[0]] == ["s4", "s5", "s6", "s7"], msg
