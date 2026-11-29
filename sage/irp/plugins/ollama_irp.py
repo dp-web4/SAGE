@@ -483,12 +483,14 @@ class OllamaIRP(IRPPlugin):
         state: Dict[str, Any] = {}
         stop_watch = None
         url = f'{self.ollama_host}/api/chat'
+        sent = False
         try:
             try:
                 conn.connect()
                 stop_watch = _watch_for_stop(conn.sock, should_stop, state)
                 conn.request('POST', (u.path.rstrip('/') or '') + '/api/chat', body=data,
                              headers={'Content-Type': 'application/json'})
+                sent = True
                 resp = conn.getresponse()
                 if resp.status >= 400:
                     raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, resp)
@@ -500,7 +502,12 @@ class OllamaIRP(IRPPlugin):
             except Exception as e:
                 if state.get('why'):
                     raise Interrupted(state['why'])
-                if isinstance(e, (OSError, http.client.HTTPException)):
+                # A refused or dropped connection reads as urlopen's URLError. A read that timed out after
+                # the request went out does not (mcnugget on #849): urlopen wraps only h.request() in
+                # URLError, so a timeout there (connecting) marks the server unavailable, while one from
+                # getresponse() onward was a plain error that left it available (#851 review).
+                if (isinstance(e, (OSError, http.client.HTTPException))
+                        and not (sent and isinstance(e, TimeoutError))):
                     raise urllib.error.URLError(e)
                 raise
             # A stop that landed after the whole reply arrived cuts nothing: the reply is kept, and the

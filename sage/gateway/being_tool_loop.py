@@ -119,12 +119,15 @@ def _fingerprint(intents) -> Optional[str]:
 
 class _YieldWatch:
     """A turn's should_yield, handed to the provider calls made inside one generate (generate_with_evidence
-    reads it from _YIELD_WATCH). `fired` keeps the first reason it gave there, so the turn can tell a
-    generate that was CUT for a person from one that ended on its own."""
+    reads it from _YIELD_WATCH). `fired` keeps the first reason it gave there. `cut` says a provider call
+    actually came back interrupted (or was not sent): only that makes the generate a cut one. A stop that
+    fires after the whole reply arrived cuts nothing (legion + mcnugget on #849): the reply stands and the
+    turn's next yield point gives way to the person, as before #849."""
 
     def __init__(self, should_yield: Callable[[], Optional[str]]):
         self._should_yield = should_yield
         self.fired: Optional[str] = None
+        self.cut = False
 
     def check(self) -> Optional[str]:
         if self.fired:
@@ -186,7 +189,7 @@ def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
             out = generate(convo)
         finally:
             _YIELD_WATCH.reset(token)
-        if watch is not None and watch.fired:
+        if watch is not None and watch.cut:
             # Cut mid-generate: its words never finished, so none of them is acted on or spoken. What this
             # turn already executed stands, exactly as at the yield point above.
             return ToolTurnResult(reply="", trace=trace, steps=step, duplicates=duplicates,
@@ -1342,19 +1345,27 @@ def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
     from sage.gateway import being_stream
     sink = being_stream.current()
     watch = _YIELD_WATCH.get()
+    interruptible = (watch is not None and "on_chunk" not in kwargs and "should_stop" not in kwargs
+                     and _takes_on_chunk(llm) and _takes(llm, "should_stop"))
     if watch is not None and watch.check():
         # A person is already waiting: a retake or second call inside this generate is not sent at all.
         response = {"content": "", "tool_calls": [], "role": "assistant", "interrupted": watch.fired,
                     "raw": {"done": True, "done_reason": "interrupted", "sage_interrupted": watch.fired,
                             "not_sent": True}}
     elif sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
-        if watch is not None and "should_stop" not in kwargs and _takes(llm, "should_stop"):
+        if interruptible:
             kwargs["should_stop"] = watch.check
         sink.begin_call(phase)
         response = llm.get_chat_response(messages, on_chunk=sink.chunk, **kwargs)
         sink.end_call((response or {}).get("raw"), str((response or {}).get("content") or ""))
+    elif interruptible:
+        # NO LIVE VIEW, STILL INTERRUPTIBLE (legion + mcnugget on #849): the stop rides a streamed call, so a
+        # beat whose output file could not be opened streams to nowhere rather than losing the interrupt.
+        response = llm.get_chat_response(messages, on_chunk=lambda m: None, should_stop=watch.check, **kwargs)
     else:
         response = llm.get_chat_response(messages, **kwargs)
+    if watch is not None and (response or {}).get("interrupted"):
+        watch.cut = True
     raw = (response or {}).get("raw") or {}
     attempt = {
         "phase": phase, "num_predict": budget,
