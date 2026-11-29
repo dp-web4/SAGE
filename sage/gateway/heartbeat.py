@@ -5968,6 +5968,8 @@ def main(argv=None) -> int:
                                  + (_conv_dir_plan[2] if _posture_sent else ""))}
         _check_preempt("explore" if explore is not None and explore.yielded else
                        "posture" if after is not None and after.yielded else "before account")
+        if preempted is not None and any(getattr(t, "cut_mid_generate", False) for t in (explore, after)):
+            preempted["cut_mid_generate"] = True     # the person did not wait for the thought to finish
         _phase("wake", "account", host_session_id)
         try:
             if preempted:
@@ -6307,7 +6309,10 @@ def main(argv=None) -> int:
                                          "window_full": getattr(res, "window_full", None),
                                          # a turn that stopped for a newer person says who (09:04Z 11-17: an
                                          # act-after-answer of 0 steps and no generate, and no reason recorded)
-                                         "yielded": getattr(res, "yielded", None)}
+                                         "yielded": getattr(res, "yielded", None),
+                                         # ...and whether it was cut INSIDE a generate (the model stopped
+                                         # mid-thought) rather than between two of them
+                                         "cut_mid_generate": bool(getattr(res, "cut_mid_generate", False))}
     record = {
         # schema: what fields a reader may expect (Legion's amendment 4, 2026-09-05: the
         # consolidation organ counts how many records carry join/account/wake/interventions;
