@@ -697,6 +697,39 @@ def abilities_line(unavail: Optional[dict] = None) -> str:
     return line
 
 
+def answer_set_aside_on(instance) -> bool:
+    """Opt-in per instance: instance.json "answer_set_aside": true (set_aside_line)."""
+    try:
+        from sage.gateway.governed_turn import instance_config
+        return bool(instance_config(instance).get("answer_set_aside"))
+    except Exception:
+        return False
+
+
+_SET_ASIDE_DOING = {"explore": "exploring", "posture": "acting on the standing guidance for your beat",
+                    "reflect": "reflecting on this beat", "before account": "about to write your account of this beat"}
+
+
+def set_aside_line(preempted, turns=()) -> str:
+    """WHAT IT STOPPED DOING TO ANSWER, as plain fact (dp 2026-11-28: responding to a voice is "partially a
+    human perception thing, but also a proprioception thing"). Since #849 a person's voice cuts the beat's
+    routine thought short; the answer turn was not told, so the being answered with no sense of having
+    stopped anything. One line: what it was doing, how long into the beat, whether it was mid-thought, and
+    that the acts it already made stand. Empty when no thought was set aside (a person WOKE the beat: phase
+    "start", or nothing was preempted). `turns` are the beat's tool turns so far (explore, posture, reflect)."""
+    if not preempted or preempted.get("woke") or preempted.get("phase") == "start":
+        return ""
+    doing = _SET_ASIDE_DOING.get(str(preempted.get("phase") or ""), "in the middle of this beat")
+    n = sum(len(getattr(t, "trace", None) or []) for t in turns if t is not None)
+    after = preempted.get("after_s")
+    when = f" {int(after // 60)} min {int(after % 60)} s into this beat" if isinstance(after, (int, float)) else ""
+    mid = (" You stopped mid-thought: what you were thinking then was not finished and is not kept."
+           if preempted.get("cut_mid_generate") else "")
+    acts = (f" The {n} act{'s' if n != 1 else ''} you made before stopping stand{'s' if n == 1 else ''}."
+            if n else " You had made no acts yet this beat.")
+    return f"You were {doing}{when} when this arrived, and you set that aside to answer.{mid}{acts}"
+
+
 def answer_context_on(instance) -> bool:
     try:
         from sage.gateway.governed_turn import instance_config
@@ -6105,11 +6138,17 @@ def main(argv=None) -> int:
                          else "")
                 _changes = (recent_changes(instance)
                             if answer_changes_on(instance) and asks_about_change(selected.text) else "")
+                _aside = (set_aside_line(preempted, (explore, after, reflect))
+                          if preempted and answer_set_aside_on(instance) else "")
+                if _aside:
+                    preempted["told"] = _aside
                 answer = answer_turn_json(client, llm, selected, name=name, machine=machine,
                                           member=args.member, on_generate=_on_generate("answer"),
                                           acts=_acts, changes=_changes,
-                                          context=(answer_context_block(instance, args.member, selected)
-                                                   if answer_context_on(instance) else ""),
+                                          context="\n\n".join(p for p in (
+                                              _aside,
+                                              (answer_context_block(instance, args.member, selected)
+                                               if answer_context_on(instance) else "")) if p),
                                           temperature=answer_temperature(instance),
                                           think=answer_think(instance),
                                           abilities=abilities_line(_unavail),
