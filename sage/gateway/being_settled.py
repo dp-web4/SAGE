@@ -255,7 +255,17 @@ def _eyes_named(text: str) -> bool:
 
 
 def _eye_fact(path: Optional[str] = None, now: Optional[float] = None) -> str:
-    """One sentence: each eye's state from the cortex's perception file, or that the cortex has not reported."""
+    """One sentence: each eye's state from the cortex's perception file, or that the cortex has not reported.
+
+    A malformed file (top level not a dict, ``cameras`` a list) gives no line: this is planning context, and a
+    shape the cortex never writes must not take the settled block down with it."""
+    try:
+        return _eye_fact_read(path, now)
+    except (AttributeError, TypeError, ValueError):
+        return ""
+
+
+def _eye_fact_read(path: Optional[str], now: Optional[float]) -> str:
     from sage.gateway import body as _body
     path = path or _body.PERCEPTION_PATH
     d = _body._read_json(path)

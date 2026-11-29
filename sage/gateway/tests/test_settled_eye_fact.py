@@ -48,6 +48,13 @@ def test_no_cortex_reading_says_nothing(tmp_path):
     assert bs._eye_fact(str(tmp_path / "missing.json")) == ""
 
 
+def test_a_malformed_reading_says_nothing(tmp_path):
+    p = tmp_path / "perception.json"
+    for bad in ([1, 2], {"cameras": [{"side": "left"}]}, {"cameras": {"0": {}}, "eyes_resting": 5}):
+        p.write_text(json.dumps(bad))
+        assert bs._eye_fact(str(p)) == ""
+
+
 def test_named_only_by_question_or_answer():
     assert bs._eyes_named("What is causing my right eye to go dark?")
     assert bs._eyes_named("the camera verb works")
