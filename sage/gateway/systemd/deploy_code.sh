@@ -66,7 +66,7 @@ sha=$(g rev-parse --verify "$rev^{commit}")
 dest="$ROOT/${sha:0:12}"
 echo "revision  $sha ($(g log -1 --format=%s "$sha" | cut -c1-70))"
 echo "to        $dest, then $ROOT/current -> ${sha:0:12}"
-echo "files     $(g ls-tree -r --name-only "$sha" -- sage ':(exclude)sage/instances/*/*' | wc -l) tracked under sage/, no instance records"
+echo "files     $(g ls-tree -r --name-only "$sha" -- sage | grep -vcE '^sage/instances/[^/]+/') tracked under sage/, no instance records"
 bin="$repo/sage-rs/target/release/sage-daemon"
 [ -x "$bin" ] && echo "binary    $bin -> $dest/bin/sage-daemon (a build, not part of the commit: --verify does not cover it)" \
               || echo "binary    none built at $bin: the daemon unit cannot start from this deploy"

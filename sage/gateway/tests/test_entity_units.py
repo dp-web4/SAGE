@@ -135,6 +135,7 @@ def test_the_deploy_is_one_commit_without_instance_records_and_can_be_checked_an
 
     dry = _deploy(repo, root)
     assert dry.returncode == 0 and "dry run: nothing changed" in dry.stdout and not root.exists()
+    assert "files     2 tracked under sage/" in dry.stdout and dry.stderr == ""      # the being's journal is not counted
     r = _deploy(repo, root, "--apply")
     assert r.returncode == 0, r.stderr
     cur = root / "current"
