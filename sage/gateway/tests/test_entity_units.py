@@ -36,6 +36,7 @@ def test_every_path_in_the_units_comes_from_the_account_or_the_deploy(tmp_path):
     home, code = lay["home"], lay["code"]
     assert set(os.path.basename(p) for p in files) == {SETTINGS, "sage-heartbeat.service", "sage-heartbeat.timer",
                                                        "sage-daemon.service", "membot.service", "sage-seat-runner.service",
+                                                       "sage-heartbeat-wake.path", "sage-heartbeat-wake.service",
                                                        "50-sage-caps.conf"}
     for path, text in files.items():
         assert "/home/dp" not in text and "ai-workspace" not in text, path         # nobody else's home
@@ -96,7 +97,8 @@ def test_install_writes_the_beings_files_as_its_own_and_starts_nothing(tmp_path,
     owned, ran = [], []
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
     did = eu.install(eu.render(lay), lay, chown=lambda p, u, g: owned.append((str(p), u, g)))
-    assert len(did) == 7 and all(os.path.exists(p) for p in did) and not ran
+    assert len(did) == 10 and all(os.path.exists(p) for p in did) and not ran
+    assert did[-1] == lay["wake_door"]
     assert all(u == g == 3000 for _, u, g in owned)
     paths = {p for p, _, _ in owned}
     assert lay["env_file"] in paths and lay["unit_dir"] in paths and lay["home"] in paths

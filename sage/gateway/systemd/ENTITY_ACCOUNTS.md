@@ -23,6 +23,10 @@ This slice only makes the account. Nothing runs as it yet: the being's beats and
 - **Registry.** `/etc/sage/entities.json`, root-owned and world-readable: LCT, digest, name, uid, state.
 - **hestia's caller map** (optional, `--hestia-home` with `--member`): the uid is added to
   `<hestia home>/caller-uids.json`, so a unix-socket caller of that uid can connect only as that member.
+- **What the group grants.** Beyond read on the home, the entity's own units open two places to its group: the
+  wake door and the seat runner's socket. So the reader is also the account that can wake the being and hand
+  it approved runs. A process has a new group only if it started after the change: a long-running user manager
+  (where the presence feeder lives) needs a restart before its knocks are accepted.
 - **A reader** (optional, `--reader <account>`): that account joins the entity's group, which gives it read on the
   home. The entity never joins anyone else's group.
 
@@ -170,9 +174,47 @@ No test executes under a second uid or calls systemd, so these are unproven unti
 - `deploy_code.sh --apply` under `sudo`, where git runs as the checkout's owner through `runuser`;
 - `ps -u <name>` shows the beat, the daemon, the memory server and a seat-approved run under the being's uid.
 
+## Waking a being that runs as its own account
+
+A beat is started by asking the user manager that owns the beat unit. After the cutover that is the being's
+manager, and `systemctl --user` reaches only the caller's own. The presence feeder and a seat run as the
+machine's account, so they can no longer start a beat by asking.
+
+They knock instead. The being's units include `sage-heartbeat-wake.path`, which watches a directory in its
+home (`~/.local/state/sage/wake`, mode `2770`, so its group can write). A waker of another account is given
+`SAGE_WAKE_DOOR=<that directory>`, and waking becomes creating an empty file there. The being's manager then
+runs `sage.gateway.wake_door`, which empties the door and starts a beat, or queues one behind a running beat.
+
+A knock carries no words, sender or authority. What happened is recorded in the pending set as before. The
+being's units are given `SAGE_PENDING_EVENTS=<body dir>/pending_events.json`; give the machine's side the same
+value, or the two keep separate sets and events written to one are never read. Its default is unchanged.
+
+The door is made by `install`, with group traverse on each directory from the home down to it. The being's
+side removes everything it finds there, not only knocks, so a stray file cannot keep it firing. If the watcher
+ever fails, the door is shut and looks the same as a quiet one from outside:
+`systemctl --user -M <name>@ status sage-heartbeat-wake.path` shows it.
+
+After a cutover, set `SAGE_WAKE_DOOR` for the presence feeder's unit and in the seat's environment. Do not set
+it for the being's own units. Unset, waking is exactly as it was.
+
+## The body's voice
+
+Sound is played through the audio session of the account the desktop and the cortex run as. A being's account
+cannot reach that session, so on a machine where a being has its own account the voice is a service of the
+machine:
+
+    python3 -m sage.embodiment.speak_service serve --socket <body dir>/speak.sock --allow-uid <the being's uid>
+
+It runs as the machine's account (a user unit beside the cortex; `sage-speak.service.example`). The being's units
+get `SAGE_SPEAK_SOCKET` (pass `--speak-socket` to `entity_units.py` and the cutover), and its `speak` then hands
+the words to the service, which plays them as before: the chosen voice, the required speaker, the ear muted for
+its own voice. The kernel names the caller; only the uids listed are served. With the socket named there is no
+local fallback: an unreachable service means the body cannot speak now, and the being is told that.
+
+Unset, `speak` is exactly as it was.
+
 ## Still ahead before the cutover can run
 
 - hestia's unix socket (hestia #1751) and the gate client connecting through it.
 - The being's files moved to `<home>/instance` and given to the account, in a gap between beats.
 - The body's directory moved out of the operator's home, with an ACL entry for the account.
-- Speech: the beat plays audio through the operator's sound session today, which another uid cannot reach.

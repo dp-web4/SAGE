@@ -42,8 +42,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sage.gateway import entity_account as ea  # noqa: E402
 from sage.gateway import entity_units as eu  # noqa: E402
 
-OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat.timer"]
-CREATED_BY_CUTOVER = "its instance directory (its own, to write)"
+OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat-wake.path",
+             "sage-heartbeat.timer"]
+CREATED_BY_CUTOVER = ("its instance directory (its own, to write)", eu.WAKE_DOOR_ROW)   # made as it runs
 
 
 def _user(account: str, *args: str) -> List[str]:
@@ -107,7 +108,7 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
     if os.path.lexists(dest):
         why.append(f"{dest} already exists: it will not be written over")
     for r in rows:
-        if not r["ok"] and r["what"] != CREATED_BY_CUTOVER:
+        if not r["ok"] and (r["what"] not in CREATED_BY_CUTOVER or "no --seat-uid" in r["why"]):
             why.append(f"not reachable by the account: {r['what']} at {r['where']}" + (f" (needs: {r['fix']})" if r["fix"] else ""))
     if not grant_moved:
         why.append(f"hestia's grant for the being's home must name {dest} first; say so with --grant-moved")
@@ -157,6 +158,7 @@ def main(argv=None) -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--body-dir", required=True)
     ap.add_argument("--hestia-socket", default="")
+    ap.add_argument("--speak-socket", default="")
     ap.add_argument("--code", default="")
     ap.add_argument("--membot-dir", default="")
     ap.add_argument("--operator", default=os.environ.get("SUDO_USER", ""), help="the account that runs the being today")
@@ -185,7 +187,7 @@ def main(argv=None) -> int:
         print(f"no account named {a.operator}", file=sys.stderr)
         return 2
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
-                    seat_uids=[seat_uid])
+                    seat_uids=[seat_uid], speak_socket=a.speak_socket)
     op = pwd.getpwnam(a.operator)
     todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),

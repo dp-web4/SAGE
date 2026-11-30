@@ -52,7 +52,7 @@ def _caps(unit: str) -> str:
 
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
-           seat_uids: Iterable[int] = ()) -> dict:
+           seat_uids: Iterable[int] = (), speak_socket: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry."""
     code = code or os.path.join(CODE_ROOT, "current")
     home = acct.pw_dir
@@ -62,6 +62,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(code, "membot"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
+            "speak_socket": speak_socket, "wake_door": os.path.join(home, ".local", "state", "sage", "wake"),
             "unit_dir": os.path.join(home, ".config", "systemd", "user"),
             "slice_dropin": f"/etc/systemd/system/user-{acct.pw_uid}.slice.d/50-sage-caps.conf"}
 
@@ -72,9 +73,11 @@ def render(lay: dict) -> Dict[str, str]:
     env = [f"HOME={L['home']}", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1",
            f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={BEAT_TIMEOUT_S}",
            f"SAGE_MACHINE={L['machine']}", f"SAGE_MODEL={L['model']}", f"SAGE_BEING_INSTANCE={L['instance']}",
-           f"OLLAMA_HOST={L['model_url']}"]
+           f"OLLAMA_HOST={L['model_url']}", f"SAGE_PENDING_EVENTS={os.path.join(L['body_dir'], 'pending_events.json')}"]
     if L["hestia_socket"]:
         env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
+    if L["speak_socket"]:
+        env.append(f"SAGE_SPEAK_SOCKET={L['speak_socket']}")
     head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
     u = L["unit_dir"]
@@ -105,6 +108,31 @@ Unit=sage-heartbeat.service
 
 [Install]
 WantedBy=timers.target
+"""
+    out[os.path.join(u, "sage-heartbeat-wake.path")] = head + f"""[Unit]
+Description=The wake door of {L['member']}: a waker of another account leaves a file here
+
+[Path]
+DirectoryNotEmpty={L['wake_door']}
+Unit=sage-heartbeat-wake.service
+
+[Install]
+WantedBy=default.target
+"""
+    out[os.path.join(u, "sage-heartbeat-wake.service")] = head + f"""[Unit]
+Description=Answer the wake door of {L['member']}: start a beat, or queue one behind the running beat
+# The watcher starts this again whenever the door is not empty when it ends. A run takes every knock that is
+# there, so a burst is a few starts; the limit is sized well above that. If it is ever hit the watcher fails
+# with it and the door is shut: `systemctl --user status sage-heartbeat-wake.path` shows that.
+StartLimitIntervalSec=60
+StartLimitBurst=30
+
+[Service]
+Type=oneshot
+WorkingDirectory={L['code']}
+EnvironmentFile={L['env_file']}
+ExecStart={L['python']} -m sage.gateway.wake_door {L['wake_door']}
+UMask={UMASK}
 """
     out[os.path.join(u, "sage-daemon.service")] = head + f"""[Unit]
 Description=SAGE daemon ({L['member']})
@@ -201,6 +229,26 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": "hestia's socket (it is known there by its uid)", "where": "(none given)", "ok": False,
                      "why": "no --hestia-socket: over TCP hestia cannot tell which uid is calling",
                      "fix": "hestia serve --unix, then pass --hestia-socket"})
+    # The wake door: made by install with its parents (an existing ~/.local at 0700 would shut it), and written
+    # by each seat's account through the being's group. Answered here for that account AS a member of the group;
+    # whether it really is one is `id <account>`, and a running user manager has it only after it restarts.
+    for seat in lay["seat_uids"] or [None]:
+        if seat is None:
+            rows.append({"what": WAKE_DOOR_ROW, "where": lay["wake_door"], "ok": False,
+                         "why": "no --seat-uid: nobody outside the account is named to wake it",
+                         "fix": "pass --seat-uid for the account the presence feeder and the seat run as"})
+            continue
+        ok, why = ea.can_reach(lay["wake_door"], seat, {uid}, os.R_OK | os.W_OK)
+        rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
+                     "ok": ok, "why": why,
+                     "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
+    if lay["speak_socket"]:
+        path("the body's voice (it speaks through the machine's speak service)", lay["speak_socket"], os.R_OK | os.W_OK,
+             fix="run sage.embodiment.speak_service as the machine's account, with --allow-uid for this account")
+    else:
+        rows.append({"what": "the body's voice (it speaks through the machine's speak service)", "where": "(none given)",
+                     "ok": False, "why": "no --speak-socket: this account cannot reach the machine's audio session itself",
+                     "fix": "run sage.embodiment.speak_service as the machine's account, then pass --speak-socket"})
     ok, why = _tcp(lay["model_url"])
     rows.append({"what": "the model server", "where": lay["model_url"], "ok": ok, "why": why,
                  "fix": "" if ok else "start the model server"})
@@ -220,6 +268,24 @@ def describe(rows: List[dict]) -> str:
     return "\n".join(out)
 
 
+WAKE_DOOR_ROW = "its wake door (a waker of another account leaves a file there)"
+
+
+def make_door(lay: dict, chown=os.chown) -> str:
+    """Make the wake door and open the way to it: each directory from the home down gets group traverse, and the
+    door itself is setgid and group-writable. Made here, not by the path unit, because the unit cannot open a
+    parent that already exists closed (nomad on #879)."""
+    home, door = Path(lay["home"]), Path(lay["wake_door"])
+    chain = [d for d in reversed(door.parents) if d != home and home in d.parents] + [door]
+    for d in chain:
+        fresh = not d.exists()
+        d.mkdir(exist_ok=True)
+        if fresh:
+            chown(d, lay["uid"], lay["uid"])
+        os.chmod(d, 0o2770 if d == door else (os.stat(d).st_mode & 0o7777) | 0o050)
+    return str(door)
+
+
 def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
     """Write the rendered files: the being's under its home and owned by it, the slice drop-in root's."""
     did = []
@@ -234,6 +300,7 @@ def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
             for d in made + [p]:
                 chown(d, lay["uid"], lay["uid"])
         did.append(path)
+    did.append(make_door(lay, chown))
     return did
 
 
@@ -248,6 +315,7 @@ def main(argv=None) -> int:
     ap.add_argument("--hestia-socket", default="")
     ap.add_argument("--model-url", default="http://127.0.0.1:11434")
     ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--speak-socket", default="", help="the machine's speak service socket")
     ap.add_argument("--seat-uid", action="append", type=int, default=[],
                     help="a seat's uid, allowed to hand approved files to the being's runner (repeatable)")
     ap.add_argument("--alias", default="", help="with `check`, before the account is made: answer for the account "
@@ -277,7 +345,7 @@ def main(argv=None) -> int:
         print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes", file=sys.stderr)
         return 2
     lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir,
-                 seat_uids=a.seat_uid)
+                 seat_uids=a.seat_uid, speak_socket=a.speak_socket)
     if a.verb == "check":
         rows = readiness(lay)
         print(describe(rows))

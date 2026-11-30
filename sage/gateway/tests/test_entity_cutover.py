@@ -55,7 +55,10 @@ def test_it_refuses_for_each_unmet_condition_and_names_it(tmp_path):
     assert "--record-still-in-home" in ec.refusals(lay, str(old), rows, "inactive", True, False)[0]
     blocked = [dict(r, ok=False, fix="x") for r in rows]
     why = ec.refusals(lay, str(old), blocked, "inactive", True, True)
-    assert len(why) == len(rows) - 1 and not any(ec.CREATED_BY_CUTOVER in w for w in why)   # the one it creates itself
+    assert len(why) == len(rows) - 2 and not any(c in w for c in ec.CREATED_BY_CUTOVER for w in why)   # what it makes itself
+    unnamed = [dict(r, ok=False) for r in eu.readiness(lay) if r["what"] == eu.WAKE_DOOR_ROW]
+    assert "no --seat-uid" in unnamed[0]["why"]                         # nobody named to wake it is still a refusal
+    assert len(ec.refusals(lay, str(old), unnamed, "inactive", True, True)) == 1
     assert "not a real directory" in ec.refusals(lay, str(tmp_path / "absent"), rows, "inactive", True, True)[0]
     os.makedirs(lay["instance"])
     assert any("will not be written over" in w for w in ec.refusals(lay, str(old), rows, "inactive", True, True))
