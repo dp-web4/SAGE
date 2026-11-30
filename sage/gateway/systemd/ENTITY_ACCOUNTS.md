@@ -83,6 +83,24 @@ Git never runs as root in this script. The checkout's config belongs to the oper
 runs filter commands that config names. Under `sudo`, every git command runs as the checkout's owner, and root
 only unpacks the stream.
 
+### The memory server's copy
+
+An entity's own memory server (membot) runs under the entity's account too, so its code and its Python
+environment cannot stay in the operator's home either:
+
+    sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout>            # dry run
+    sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --apply    # /opt/sage/membot/<commit>, and current -> it
+    bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --verify
+    sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --rollback
+
+- It copies the tracked files of one commit, and the checkout's virtual environment (`venv/` or `.venv/`, or
+  `--venv <dir>`) as `.venv/`. The environment is copied, not rebuilt: nothing is downloaded or installed as
+  root. It is a build, so `--verify` covers the tracked files only and says so. It can be several GB.
+- The being's `membot.service` runs `/opt/sage/membot/current` and sets `MEMBOT_DATA_DIR` to `<home>/membot`,
+  so its cartridges and its log are its own and the copy is only read. That variable needs a membot that has
+  it (membot #15); an older one tries to write its log beside its code and does not start from a read-only copy.
+- The readiness check has a line for the code and a line for the environment's interpreter.
+
 ## Is the account ready to run a beat?
 
     python3 sage/gateway/entity_units.py check --instance sage/instances/<being> --member <id> --model <model> --body-dir <dir>
