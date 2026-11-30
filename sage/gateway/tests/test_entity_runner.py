@@ -126,6 +126,20 @@ def test_with_scope_the_run_is_its_own_unit_and_that_unit_is_stopped_at_the_end(
     assert stops[0][:3] == ["systemctl", "--user", "stop"] and stops[0][3].startswith("sage-seat-run-")
 
 
+def test_output_already_read_is_kept_when_something_still_holds_the_pipe(tmp_path):
+    """nomad's re-review: a child that leaves the process group keeps stdout open, so the reader never sees the
+    end. What arrived before is still returned."""
+    sha = _file(tmp_path, "hold.py", "import os, sys, time\nprint('before-detach', flush=True)\n"
+                                     "if os.fork() == 0:\n    os.setsid()\n    time.sleep(15)\n    os._exit(0)\n")
+    real_join = er.threading.Thread.join
+    er.threading.Thread.join = lambda self, timeout=None: real_join(self, 1)
+    try:
+        got = er.handle(_req("hold.py", sha), str(tmp_path), SEAT, [SEAT], own_uid=BEING)
+    finally:
+        er.threading.Thread.join = real_join
+    assert got["rc"] == 0 and "before-detach" in got["stdout"]
+
+
 def test_a_run_past_its_timeout_is_killed_with_its_children_and_keeps_what_it_printed(tmp_path):
     sha = _file(tmp_path, "slow.py", "import subprocess, sys, time\nprint('started', flush=True)\n"
                                      "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\ntime.sleep(60)\n")
@@ -179,18 +193,32 @@ _spec.loader.exec_module(srr)
 
 def test_a_directory_the_seat_owns_runs_as_before(tmp_path):
     (tmp_path / "instance.json").write_text('{"lct_id": "lct-with-no-account-on-this-machine"}')
-    assert srr.entity_runner_socket(tmp_path) == ""
+    assert srr.seat_route(tmp_path) == (tmp_path.resolve(), "")
 
 
-class _Stat:
-    def __init__(self, uid):
-        self.st_uid = uid
+class _As:
+    """A stat result with another owner."""
+    def __init__(self, real, uid):
+        self._real, self.st_uid = real, uid
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
 
-def _owned_by(monkeypatch, uid):
-    """Make every directory look owned by `uid`: the being's account, from the seat's side."""
-    real = Path.stat
-    monkeypatch.setattr(Path, "stat", lambda self, **k: _Stat(uid) if not str(self).endswith(".sock") else real(self, **k))
+def _dirs_owned_by(monkeypatch, uid, only=None):
+    """Make directories (all, or only those under `only`) read as owned by `uid`: the being's account, as the
+    seat sees it. The owner is read by fstat on the opened directory, so that is what is changed."""
+    import stat as _stat
+    real = os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        if not _stat.S_ISDIR(st.st_mode):
+            return st
+        if only is not None and not os.readlink(f"/proc/self/fd/{fd}").startswith(str(only)):
+            return st
+        return _As(st, uid)
+    monkeypatch.setattr(os, "fstat", fstat)
 
 
 def test_a_directory_another_account_owns_goes_through_its_runner_or_nothing_runs(tmp_path, monkeypatch):
@@ -200,23 +228,25 @@ def test_a_directory_another_account_owns_goes_through_its_runner_or_nothing_run
     ran = []
     monkeypatch.setattr(srr, "run_child", lambda *a, **k: ran.append(a))
     home = tmp_path / "home"
+    inst = tmp_path / "instance"
+    inst.mkdir()
     acct = pwd.struct_passwd(("widget-01", "x", 3000, 3000, "", str(home), ""))
-    _owned_by(monkeypatch, 3000)
+    _dirs_owned_by(monkeypatch, 3000)
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: acct)
 
     with pytest.raises(SystemExit) as e:                               # the socket is absent: removed, or never bound
-        srr.entity_runner_socket(tmp_path)
+        srr.seat_route(inst)
     assert "no runner is listening" in str(e.value) and "Nothing was run" in str(e.value)
 
-    (tmp_path / "instance.json").write_text("{}")                      # the LCT edited away: it is not consulted
+    (inst / "instance.json").write_text("{}")                          # the LCT edited away: it is not consulted
     with pytest.raises(SystemExit):
-        srr.entity_runner_socket(tmp_path)
+        srr.seat_route(inst)
 
     def gone(uid):
         raise KeyError(uid)
     monkeypatch.setattr(pwd, "getpwuid", gone)                         # the lookup itself fails
     with pytest.raises(SystemExit) as e:
-        srr.entity_runner_socket(tmp_path)
+        srr.seat_route(inst)
     assert "could not be found" in str(e.value) and "Nothing was run" in str(e.value)
 
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: acct)             # the runner is up: its socket is the answer
@@ -224,14 +254,75 @@ def test_a_directory_another_account_owns_goes_through_its_runner_or_nothing_run
     sock.parent.mkdir(parents=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
         srv.bind(str(sock))
-        assert srr.entity_runner_socket(tmp_path) == str(sock)
+        assert srr.seat_route(inst) == (inst.resolve(), str(sock))
     assert not ran
 
 
 def test_an_instance_path_that_cannot_be_read_refuses(tmp_path):
     with pytest.raises(SystemExit) as e:
-        srr.entity_runner_socket(tmp_path / "absent")
+        srr.seat_route(tmp_path / "absent")
     assert "could not read who owns" in str(e.value) and "Nothing was run" in str(e.value)
+
+
+def test_a_link_at_the_instance_path_that_leads_to_a_seat_owned_directory_is_refused(tmp_path):
+    """nomad's re-review, on the real filesystem: only a cutover leaves a link there, and a moved being's directory
+    is its account's. A link into something this seat owns is the being pointing it at the operator's."""
+    theirs = tmp_path / "operators-own"
+    theirs.mkdir()
+    (theirs / "a.py").write_text("print('the operator wrote this')\n")
+    link = tmp_path / "instance"
+    os.symlink(theirs, link)
+    with pytest.raises(SystemExit) as e:
+        srr.seat_route(link)
+    assert "is a link" in str(e.value) and "Nothing was run" in str(e.value)
+
+
+def test_the_directory_is_resolved_once_and_a_flip_after_that_cannot_reach_a_run_as_the_seat(tmp_path, monkeypatch):
+    """hub's re-review. The being points the link at its own directory, then at one of the operator's. Whichever
+    the single resolve lands on, the outcome is the runner or a refusal: the route is decided from the directory
+    that resolve opened, and the file is resolved against the same root."""
+    import inspect
+    import pwd
+    ran = []
+    monkeypatch.setattr(srr, "run_child", lambda *a, **k: ran.append(a))
+    beings, operators = tmp_path / "instance-real", tmp_path / "operators-own"
+    for d in (beings, operators):
+        d.mkdir()
+        (d / "foo.py").write_text("print('x')\n")
+    link = tmp_path / "instance"
+    home = tmp_path / "home"
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: pwd.struct_passwd(("widget-01", "x", 3000, 3000, "", str(home), "")))
+    _dirs_owned_by(monkeypatch, 3000, only=beings)
+
+    os.symlink(beings, link)                                           # resolve lands in the being's directory
+    with pytest.raises(SystemExit) as e:
+        srr.seat_route(link)
+    assert "go through that account's runner" in str(e.value)
+    os.unlink(link)
+    os.symlink(operators, link)                                        # resolve lands in the operator's
+    with pytest.raises(SystemExit) as e:
+        srr.seat_route(link)
+    assert "is a link" in str(e.value)
+    assert not ran
+
+    src = inspect.getsource(srr._run)                                  # one resolve, and its root is what is used
+    assert src.count("seat_route(") == 1 and "inst.resolve()" not in src
+    assert "_target(root, args.path)" in src and "str(root), args.timeout" in src
+
+
+def test_on_the_seats_own_path_a_file_another_account_owns_is_never_read_to_run(tmp_path, monkeypatch):
+    f = tmp_path / "a.py"
+    f.write_text("print('mine')\n")
+    assert srr.read_as_the_seats_own(f) == b"print('mine')\n"
+    real = os.fstat
+    monkeypatch.setattr(os, "fstat", lambda fd: _As(real(fd), 3000))
+    with pytest.raises(SystemExit) as e:
+        srr.read_as_the_seats_own(f)
+    assert "belongs to uid 3000" in str(e.value) and "Nothing was run" in str(e.value)
+    monkeypatch.setattr(os, "fstat", real)
+    os.symlink(f, tmp_path / "link.py")
+    with pytest.raises(OSError):
+        srr.read_as_the_seats_own(tmp_path / "link.py")               # a link is not followed
 
 
 def test_a_runner_refusal_is_not_a_run_and_nothing_falls_back_to_the_seat(monkeypatch):

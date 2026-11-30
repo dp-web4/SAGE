@@ -147,6 +147,11 @@ the approved file to it over a unix socket in the being's home, and the code run
 - With `--scope` (the unit sets it) each run is its own systemd scope, stopped when the run ends, so a child
   that detached ends with it.
 
+The rule all of this rests on: **no directory the operator owns is writable by a being.** The seat's own run
+path is taken only for a directory the seat's account owns, reached without a link at the instance path, and
+only for a file that account owns. If a being could write into an operator-owned directory, it could place a
+file there for the seat to run. The cutover's `chmod g+rwX` applies only inside the being's directory.
+
 Limits to know:
 - **The hash covers the approved file only.** The being's directory is on the import path, so the file can
   import other modules from it that the seat never read. That was already so when the seat ran the file.
@@ -156,6 +161,14 @@ Limits to know:
   sends nothing holds the line for ten seconds.
 
 The receipt the being gets says the run was "as your own account (<name>)".
+
+## To check by hand on the first real run
+
+No test executes under a second uid or calls systemd, so these are unproven until done once on a real machine:
+- the runner's sealed in-memory file still opens inside `systemd-run --user --scope` (the interpreter is given
+  `/proc/self/fd/N`);
+- `deploy_code.sh --apply` under `sudo`, where git runs as the checkout's owner through `runuser`;
+- `ps -u <name>` shows the beat, the daemon, the memory server and a seat-approved run under the being's uid.
 
 ## Still ahead before the cutover can run
 

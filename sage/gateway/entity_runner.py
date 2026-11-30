@@ -119,14 +119,15 @@ def scope_prefix(unit: str, timeout: float) -> List[str]:
 
 
 def _tail(stream, keep: list) -> None:
-    """Read a pipe to its end, keeping only its last MAX_STREAM bytes."""
-    buf = b""
+    """Read a pipe to its end, keeping only its last MAX_STREAM bytes. `keep[0]` holds what has arrived so far,
+    so a pipe that something still holds open after the run (a child that left the process group) does not
+    cost the output already read (nomad on #878)."""
+    keep.append(b"")
     while True:
-        chunk = stream.read(65536)
+        chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
         if not chunk:
             break
-        buf = (buf + chunk)[-MAX_STREAM:]
-    keep.append(buf)
+        keep[0] = (keep[0] + chunk)[-MAX_STREAM:]
 
 
 def handle(req: dict, root: str, caller: int, allow: Iterable[int], own_uid: Optional[int] = None,
