@@ -1141,10 +1141,22 @@ def uncounted_chars(tools, act_form: str = "native") -> int:
     return (len(json.dumps(tools)) if (tools is not None and act_form != "json") else 0) + _TEMPLATE_CHARS
 
 
+#: What one attached image costs in prompt tokens before the server has counted anything. The same
+#: measurement as heartbeat.FRAME_TOKENS (an image capped at FRAME_MAX_EDGE, qwen38-heretic:q3km-vl,
+#: 2026-09-14); a test pins the two equal. Here rather than imported, because heartbeat imports this module.
+IMAGE_TOKENS = 591
+
+
 def preflight_tokens(msgs, uncounted: int, llm) -> float:
     """The step-1 preflight's estimate of a prompt with no server count yet: whole prompt over this
-    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN."""
-    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm)
+    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN.
+
+    AN IMAGE IS PROMPT TOO. `_convo_chars` counts text and tool arguments, so a seed carrying images
+    estimated the same with or without them: Nova on SAGE #850 measured 7,900 tokens either way for a
+    seed with two, at num_ctx 8,192, where the images add ~1,182. Each attached image is charged
+    IMAGE_TOKENS here, so the whole-seed fitter sees them; the server's count anchors every later step."""
+    images = sum(len(m.get("images") or ()) for m in msgs if isinstance(m, dict))
+    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm) + images * IMAGE_TOKENS
 
 
 def preflight_refuses(est: float, num_ctx) -> bool:

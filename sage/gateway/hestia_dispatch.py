@@ -3209,8 +3209,8 @@ class HestiaF1aDispatcher:
                 "note": (("one frame from YOUR OPEN EYE, as your cortex sees it right now (not any game or file "
                           "the seat drops). " if cortex else
                           "one frame captured FROM THE WEBCAM (this device, not any game or file the seat drops). ")
-                         + "It is a JPEG, so memory_read will hand you "
-                         "binary, not a picture — it returns ok and you learn nothing. "
+                         + "memory_read cannot show it to you THIS beat: a picture is never "
+                         "returned as text. "
                          # STALE UNTIL 2026-09-16: this said "a vision-capable reader is not
                          # wired yet" for two days after heartbeat.py joined both ends
                          # (frames ride the beat after a camera act). legion-being read it as
