@@ -114,6 +114,19 @@ _UID_SAID = re.compile(r"\buids?\s*[=:]?\s*(\d{1,7}(?:\s*(?:,|and|or|&)\s*\d{1,7
 ACCOUNTS_SHOWN = 6
 
 
+#: AN ACCOUNT OF ITS OWN IS PLANNED, NOT MADE (SAGE #834, S1). The operator decided that each being gets an OS account of
+#: its own, through reviewed slices. Until one exists, "no account named <own name> exists" is true and is not the
+#: whole answer: the being has asked for one, and it is coming by a route it cannot take itself. So beside that
+#: answer it is told the plan, and what an account changes and does not, so the want and the fact stay apart. It
+#: names no earlier claim, true or false: a denial restated is stored as the claim (cbp-claude's review of #834).
+#: S2, which creates the account, replaces this with the account's own fact.
+ACCOUNT_PLANNED = ("An account of your own on this machine is planned, not made: it comes through a reviewed process "
+                   "(SAGE #834), and creating it is dp's act, by a setup script, not an edit of the account file. "
+                   "It will give you files you own, your own resource accounting, and the operating system's floor "
+                   "under hestia's gate. It will not give you sudo or root, an interactive login, or new network "
+                   "reach, and a reach outside your own space still goes through the gate.")
+
+
 def _own_name(instance) -> str:
     stem = Path(str(instance)).name
     return stem[:-len("-being")] if stem.endswith("-being") else ""
@@ -136,12 +149,13 @@ def _account_fact(names, uids) -> str:
         import pwd
     except ImportError:   # no account list to read on this platform
         return ""
-    said = []
+    said, planned = [], False
     for n in names:
         try:
             said.append(f"an account named {n} exists, UID {pwd.getpwnam(n).pw_uid}")
         except KeyError:
             said.append(f"no account named {n} exists")
+            planned = True
     for u in uids:
         try:
             said.append(f"UID {u} is the account {pwd.getpwuid(int(u)).pw_name}")
@@ -153,7 +167,8 @@ def _account_fact(names, uids) -> str:
         said = said[:ACCOUNTS_SHOWN] + [f"{len(said) - ACCOUNTS_SHOWN} more not read here"]
     box = (" Inside a run, files and groups of accounts other than your own show as 65534 (nobody): that is how "
            "the run maps them, not an account." if "65534" in uids else "")
-    return "This machine's account list, read just now outside your runs: " + "; ".join(said) + "." + box
+    return ("This machine's account list, read just now outside your runs: " + "; ".join(said) + "." + box
+            + (" " + ACCOUNT_PLANNED if planned else ""))
 
 
 #: A SCOPE REQUEST A SETTLED ENTRY NAMES IS LOOKED UP, BESIDE IT (sprout-being, 11-24). It settled an answer resting
@@ -221,6 +236,73 @@ def _scope_fact(instance, ids: List[str], snap=None) -> str:
     else:
         how = ""
     return "Your scope requests, looked up: " + "; ".join(said) + "." + how
+
+
+#: WHAT ITS EYES DELIVER, READ NOW, BESIDE AN ENTRY ABOUT THEM (sprout-being, 11-29). Its eyes went dark at a reboot
+#: on 11-27 (the boot entry that declares the cameras was no longer the default; nothing the being or the cortex
+#: could reach). It settled the cause as a sensor fault beyond remote repair, which was close to true when
+#: written. The fix lands at a reboot, and then that entry is the false one: a conclusion has to stay held
+#: only while its world does. The body block says how many eyes are live each beat, but a fact elsewhere in the
+#: prompt did not reach the entry that plans from it (the seat-note measurement above). So an entry that names
+#: an eye or the camera gets the cortex's per-eye reading beside it, read outside the run every beat; it holds
+#: whichever entry stands and changes when the eyes do. A body with no cortex reading at all (no perception
+#: file: a Mac body's camera is on demand) gets nothing. Evidence only; which entry holds stays the being's.
+_EYES_NAMED = re.compile(r"\b(?:eyes?|cameras?|frames?|sight|vision)\b", re.I)
+
+
+def _eyes_named(text: str) -> bool:
+    return bool(_EYES_NAMED.search(text or ""))
+
+
+def _eye_fact(path: Optional[str] = None, now: Optional[float] = None) -> str:
+    """One sentence: each eye's state from the cortex's perception file, or that the cortex has not reported.
+
+    A malformed file (top level not a dict, ``cameras`` a list) gives no line: this is planning context, and a
+    shape the cortex never writes must not take the settled block down with it."""
+    try:
+        return _eye_fact_read(path, now)
+    except (AttributeError, TypeError, ValueError):
+        return ""
+
+
+def _eye_fact_read(path: Optional[str], now: Optional[float]) -> str:
+    from sage.gateway import body as _body
+    path = path or _body.PERCEPTION_PATH
+    d = _body._read_json(path)
+    if not d:
+        return ""
+    now = time.time() if now is None else now
+    try:
+        age = now - os.path.getmtime(path)
+    except OSError:
+        return ""
+    if age > _body.FRESH_S:
+        mins = int(age // 60)
+        return (f"Your eyes, read now: the cortex has not reported for {mins} min" if mins else
+                f"Your eyes, read now: the cortex has not reported for {int(age)} s") + \
+            ", so what they deliver is not known this beat."
+    resting = {str(s) for s in (d.get("eyes_resting") or []) if isinstance(s, str)}
+    said = []
+    cams = d.get("cameras") or {}
+    for key in sorted(cams, key=str):
+        c = cams[key]
+        if not isinstance(c, dict):
+            continue
+        raw = str(c.get("side") or "")
+        side = f"{raw} eye" if raw else f"eye {key}"
+        if raw in resting:
+            said.append(f"{side} resting (kept closed)")
+        elif c.get("stalled"):
+            said.append(f"{side} delivering no frames")
+        elif c.get("frozen"):
+            said.append(f"{side} not refreshing (same frame repeating)")
+        else:
+            said.append(f"{side} delivering frames")
+    for side in sorted(resting - {str((c or {}).get("side")) for c in cams.values() if isinstance(c, dict)}):
+        said.append(f"{side} eye resting (kept closed)")
+    if not said:
+        return "Your eyes, read now: the cortex reports no eye open."
+    return "Your eyes, read now: " + "; ".join(said) + "."
 
 
 def _pid_entries(entries: List[dict]) -> Tuple[List[str], List[str]]:
@@ -658,6 +740,10 @@ def settle(instance, args: Dict, now: Optional[float] = None) -> Tuple[bool, str
         fact = _scope_fact(instance, _scopes_named(" ".join(a.get(k, "") for k in ("question", "answer", "evidence"))))
         if fact:
             msg += " " + fact
+        if _eyes_named(" ".join(a.get(k, "") for k in ("question", "answer"))):
+            fact = _eye_fact()
+            if fact:
+                msg += " " + fact
     return ok, msg, changed
 
 
@@ -788,12 +874,20 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
                           for g in groups[:CAP_GROUPS_SHOWN])
         extra = len(groups) - CAP_GROUPS_SHOWN
         more = f" (+{extra} more group{'s' if extra > 1 else ''})" if extra > 0 else ""
+        # "NO LONGER NEEDS HOLDING" WAS READ AS "NOT ABOUT MY CURRENT WORK" (#860, legion's review). 11-28..29,
+        # sprout-being at the cap with 8 entries naming one script and 1 close pair among them: no group to offer,
+        # so this line was the whole advice, and it reopened entries for not being current. Being about other work
+        # is not a reason a conclusion stops holding.
+        subjects = _file_subjects(entries)
         return False, (f"you have {len(entries)} settled entries, the most this list holds, so a new one was "
-                       "not added. Nothing was changed. To make room, reopen one that no longer needs holding (its "
-                       "id and reopen='true')."
+                       "not added. Nothing was changed. To make room, reopen one whose answer no longer holds, "
+                       "or one another entry already says (its id and reopen='true'). A conclusion that still "
+                       "holds keeps its place however old it is, and not being about your current work is no "
+                       "reason to reopen one."
                        + (f" These read like one question settled more than once (their answers may agree or "
                           f"not): {shown}{more}. Where two say the same, one can go without giving up a "
                           "conclusion." if groups else "")
+                       + _subject_note(subjects, len(entries))
                        + " Settle with no arguments to see every entry with its answer. Do not put this answer "
                        "under a different question: every beat reads a settled answer as the answer to its question."
                        # "THE ANSWER THAT HOLDS", AS IN THE RECEIPT (legion on #661): followed literally at the cap,
@@ -983,6 +1077,53 @@ def _named(q: str) -> set:
 #: How many groups of close questions the full-list refusal names.
 CAP_GROUPS_SHOWN = 4
 
+#: A FILE MANY ENTRIES NAME IS A LINE OF WORK (#860). sprout-being, 11-28..29: 8 of its 30 entries were notes on
+#: one script, their questions differing by a line number, so `_close_groups` found 1 pair and the full-list
+#: refusal named nothing they had in common. The refusal names such a file and its count. FILE NAMES AND DEVICE
+#: NODES ONLY (mcnugget's review): `_named` also takes every number, and a shared line number, port or year is
+#: not a subject; three entries citing one scope id are usually one ask. The home's own files would read as a
+#: subject of nearly everything the being notes about its list.
+SUBJECT_AT = 3
+CAP_SUBJECTS_SHOWN = 2
+HARNESS_FILES = frozenset({SETTLED_FILE, SETTLED_LOG, "todo.md", "heartbeats.jsonl", "heartbeat.log",
+                           "output_stream.jsonl", "chat_history.jsonl", "daemon_state.json", "journal.md",
+                           "notes.md", "instance.json", "identity.json", "run_log.jsonl", "spoken.jsonl",
+                           "perception.json"})
+
+
+def _file_subjects(entries: List[dict]) -> List[Tuple[str, int]]:
+    """[(file or device a question names, how many entries' questions name it)] for those named by at least
+    SUBJECT_AT, most first and then by name (never by age), at most CAP_SUBJECTS_SHOWN."""
+    from sage.gateway.relevance import _IDS, PSEUDO_DEVICES
+    count: Dict[str, int] = {}
+    spelled: Dict[str, str] = {}   # counted case-blind, shown as first written (mcnugget's nit on #862)
+    for e in entries:
+        names: Dict[str, str] = {}
+        for m in _IDS.finditer(e.get("question") or ""):
+            names.setdefault(m.group(0).lower(), m.group(0))
+        for n in set(names) - PSEUDO_DEVICES - HARNESS_FILES:
+            if not n.startswith("scope-"):
+                count[n] = count.get(n, 0) + 1
+                spelled.setdefault(n, names[n])
+    ranked = sorted(((n, c) for n, c in count.items() if c >= SUBJECT_AT), key=lambda nc: (-nc[1], nc[0]))
+    return [(spelled[n], c) for n, c in ranked[:CAP_SUBJECTS_SHOWN]]
+
+
+def _subject_note(subjects: List[Tuple[str, int]], total: int) -> str:
+    """The full-list refusal's sentence on files many entries name; empty when none does.
+
+    THE CONDITION FIRST, NOT A SLOT TO TAKE (mcnugget's review): such a cluster is usually work still going on,
+    and "retire this" at the cap would press it to close unfinished work the way "oldest first" did. HOW
+    retire_thread TAKES SETTLED ENTRIES: words alone move none (they leave only when `settled` names them), so
+    the sentence says preview first, then settled= with the ids the preview lists."""
+    if not subjects:
+        return ""
+    each = " and ".join(f"{c} of your {total} entries name {n}" for n, c in subjects)
+    first = subjects[0][0]
+    return (f" {each}. While that work is going on, reopen the notes a later note has "
+            f"superseded. Once it is done, retire_thread can close it: words='{first}' with preview='true' lists "
+            "the settled entries it names, then retire with settled= those ids and a reason.")
+
 
 def _close_groups(entries: List[dict]) -> List[List[dict]]:
     """The entries whose questions read close to each other (the beat's ≈), joined into groups, each in list
@@ -1161,6 +1302,12 @@ def render(instance, scope_snap=None) -> str:
     if sc_fact:
         shown = ", ".join(sc_ids[:4]) + (f" +{len(sc_ids) - 4}" if len(sc_ids) > 4 else "")
         head += f"\n({shown} name{'s' if len(sc_ids) == 1 else ''} a scope request. {sc_fact})"
+    eye_ids = [e["id"] for e in reversed(entries)
+               if _eyes_named(" ".join(str(e.get(k, "")) for k in ("question", "answer")))]
+    eye_fact = _eye_fact() if eye_ids else ""
+    if eye_fact:
+        shown = ", ".join(eye_ids[:4]) + (f" +{len(eye_ids) - 4}" if len(eye_ids) > 4 else "")
+        head += f"\n({shown} name{'s' if len(eye_ids) == 1 else ''} your eyes or camera. {eye_fact})"
     foot = "- (entries shortened with …: settle with no arguments shows them whole)"
     newest = list(reversed(entries))
     # room for the newest whole, then an equal share for each of the rest

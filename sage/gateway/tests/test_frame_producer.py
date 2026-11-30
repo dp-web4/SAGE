@@ -153,6 +153,11 @@ def test_the_beat_actually_joins_the_two_ends():
                 yield ins.argval
             elif ins.opname == "CALL_KW" and prev is not None and prev.opname == "LOAD_CONST":
                 yield prev.argval
+            # PAST 14 KEYWORDS CPython builds a dict instead (BUILD_CONST_KEY_MAP, then CALL_FUNCTION_EX),
+            # and the names are the LOAD_CONST tuple before the map. The 15th keyword (`looks`, a file the
+            # being read, 2026-11-28) found 0 calls here with the join intact, the same failure as 3.14's.
+            elif ins.opname == "BUILD_CONST_KEY_MAP" and prev is not None and prev.opname == "LOAD_CONST":
+                yield prev.argval
             prev = ins
     calls = [set(kw) for co in _codes(H.main.__code__) for kw in _kw_tuples(co)
              if isinstance(kw, tuple) and "posture_text" in kw]
@@ -166,6 +171,8 @@ def test_the_beat_actually_joins_the_two_ends():
     assert kw & {"frame", "frames"}, (
         "main() passes neither `frame=` nor `frames=` to compose. Both ends of the vision "
         f"pipe can be perfect and the being still cannot see. compose gets: {sorted(kw)}")
+    # The same join for a file the being read (test_look_at_own_image): looked_files is no use unattached.
+    assert "looks" in kw, f"main() does not pass `looks=` to compose. compose gets: {sorted(kw)}"
 
 
 def test_a_carried_frame_is_charged_against_the_window():

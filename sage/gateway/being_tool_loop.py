@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+import contextvars
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -48,6 +49,7 @@ class ToolTurnResult:
     stay_awake: Optional[str] = None                       # the being asked for another beat right after this one; its reason
     looped: Optional[dict] = None                          # identical call repeated past the break: {effector, times}
     yielded: Optional[str] = None                          # the harness ended the turn for a higher-priority event: what
+    cut_mid_generate: bool = False                         # ...and it did so INSIDE a generate, cutting the model off mid-thought
 
     handoff: Optional[str] = None                          # the harness ended the turn at the window floor: the note it wrote
     json_arg_failures: List[dict] = field(default_factory=list)  # act_form="json": chosen acts whose arguments failed (no act)
@@ -222,6 +224,37 @@ def _fingerprint(intents) -> Optional[str]:
         return None
 
 
+class _YieldWatch:
+    """A turn's should_yield, handed to the provider calls made inside one generate (generate_with_evidence
+    reads it from _YIELD_WATCH). `fired` keeps the first reason it gave there. `cut` says a provider call
+    actually came back interrupted (or was not sent): only that makes the generate a cut one. A stop that
+    fires after the whole reply arrived cuts nothing (legion + mcnugget on #849): the reply stands and the
+    turn's next yield point gives way to the person, as before #849."""
+
+    def __init__(self, should_yield: Callable[[], Optional[str]]):
+        self._should_yield = should_yield
+        self.fired: Optional[str] = None
+        self.cut = False
+
+    def check(self) -> Optional[str]:
+        if self.fired:
+            return self.fired
+        try:
+            why = self._should_yield()
+        except Exception:
+            why = None
+        if why:
+            self.fired = str(why)
+        return self.fired
+
+
+# THE YIELD REACHES INSIDE A GENERATE (dp 2026-11-28: "biology prioritizes response to noise/auditory input").
+# Before this, a person was seen only between generates: on Sprout 2026-11-29 03:26:48Z a voice arrived 1m41s
+# into an explore generate that ran until 03:29:35, and the answer was spoken at 03:30:19. Set by run_tool_turn
+# around each generate; generate_with_evidence passes it to an adapter that takes should_stop.
+_YIELD_WATCH: "contextvars.ContextVar[Optional[_YieldWatch]]" = contextvars.ContextVar("sage_yield_watch", default=None)
+
+
 def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
                   messages: List[Dict[str, Any]], max_steps: int = 3,
                   deadline: Optional[float] = None,
@@ -310,7 +343,18 @@ def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
                     "answer it now with `say`, or finish what you are doing first]\n\n"
                     + arrived)})
                 interjected.append({"step": step, "chars": len(arrived)})
-        out = generate(convo)
+        watch = _YieldWatch(should_yield) if should_yield is not None else None
+        token = _YIELD_WATCH.set(watch)
+        try:
+            out = generate(convo)
+        finally:
+            _YIELD_WATCH.reset(token)
+        if watch is not None and watch.cut:
+            # Cut mid-generate: its words never finished, so none of them is acted on or spoken. What this
+            # turn already executed stands, exactly as at the yield point above.
+            return ToolTurnResult(reply="", trace=trace, steps=step, interjected=interjected,
+                                  duplicates=duplicates, stay_awake=stay_awake, yielded=watch.fired,
+                                  cut_mid_generate=True)
         content = out.get("content") or ""
         intents = out.get("intents") or []
 
@@ -1106,6 +1150,18 @@ def _convo_chars(msgs) -> int:
                      for tc in (m.get("tool_calls") or ()))
                for m in msgs)
 
+
+def _text_chars(msgs) -> int:
+    """`_convo_chars` less its images: the TEXT of a conversation, for the seed-level sites (main #850).
+
+    Those sites charge an image in TOKENS (`preflight_tokens` adds IMAGE_TOKENS each) and calibrate a
+    TEXT ratio (`text_tokens` takes the images out of the server's count). `_convo_chars` on this
+    carrier already holds each image as chars, for the mid-turn anchor; a seed-level site that used
+    it would charge every image twice (carry 2026-11-30: a two-image seed estimated 2,216 for 1,182)."""
+    return _convo_chars(msgs) - sum(
+        int(len(m.get("images") or ()) * MIDTURN_IMAGE_TOKENS * _CPT_ADDED) for m in msgs)
+
+
 MIDTURN_IMAGE_TOKENS = 600   # measured 2026-09-19: a 669px window + a question = 627 prompt tokens
 
 MIDTURN_IMAGES_MAX = 6       # window images per turn; each stays in context for the rest of it
@@ -1417,10 +1473,44 @@ def uncounted_chars(tools, act_form: str = "native") -> int:
     return (len(json.dumps(tools)) if (tools is not None and act_form != "json") else 0) + _TEMPLATE_CHARS
 
 
+#: What one attached image costs in prompt tokens before the server has counted anything. The same
+#: measurement as heartbeat.FRAME_TOKENS (an image capped at FRAME_MAX_EDGE, qwen38-heretic:q3km-vl,
+#: 2026-09-14); a test pins the two equal. Here rather than imported, because heartbeat imports this module.
+IMAGE_TOKENS = 591
+
+
+def prompt_images(msgs) -> int:
+    """How many images a message list carries (what `preflight_tokens` charges IMAGE_TOKENS for)."""
+    return sum(len(m.get("images") or ()) for m in msgs if isinstance(m, dict))
+
+
+def text_tokens(prompt_eval_count, images) -> Optional[int]:
+    """The server's count of a prompt less its images: the tokens its TEXT cost, or None if nothing is left.
+
+    CALIBRATION IS OF TEXT, BECAUSE THE PREFLIGHT CHARGES IMAGES ON TOP (Nova, post-merge on SAGE #850).
+    A ratio learned as text chars / WHOLE count already holds the images in its denominator; dividing a
+    seed's chars by it and then adding IMAGE_TOKENS per image charges them twice. Nova's fixture: 20,000
+    chars, two images, a whole count of 7,000, estimated at 8,399 against a send line of 7,936, so the
+    seed was refused and its pictures withheld though it fit. Taken out here, a seed shaped like the
+    sample estimates back to the server's own count (chars / (chars / text) + images * IMAGE_TOKENS)."""
+    try:
+        t = int(prompt_eval_count) - int(images or 0) * IMAGE_TOKENS
+    except (TypeError, ValueError):
+        return None
+    return t if t > 0 else None
+
+
 def preflight_tokens(msgs, uncounted: int, llm) -> float:
     """The step-1 preflight's estimate of a prompt with no server count yet: whole prompt over this
-    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN."""
-    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm)
+    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN.
+
+    AN IMAGE IS PROMPT TOO. `_convo_chars` counts text and tool arguments, so a seed carrying images
+    estimated the same with or without them: Nova on SAGE #850 measured 7,900 tokens either way for a
+    seed with two, at num_ctx 8,192, where the images add ~1,182. Each attached image is charged
+    IMAGE_TOKENS here, so the whole-seed fitter sees them; the server's count anchors every later step.
+    The ratio it divides by is therefore a TEXT ratio: both calibrators take the images out of the
+    server's count first (text_tokens)."""
+    return (_text_chars(msgs) + uncounted) / preflight_cpt(llm) + prompt_images(msgs) * IMAGE_TOKENS
 
 
 def preflight_refuses(est: float, num_ctx) -> bool:
@@ -1594,9 +1684,13 @@ def _sent_budget(llm) -> Optional[int]:
 
 def _takes_on_chunk(llm) -> bool:
     """Whether this adapter's get_chat_response streams (OllamaIRP does; a test fake or another backend may not)."""
+    return _takes(llm, "on_chunk")
+
+
+def _takes(llm, name: str) -> bool:
     import inspect
     try:
-        return "on_chunk" in inspect.signature(llm.get_chat_response).parameters
+        return name in inspect.signature(llm.get_chat_response).parameters
     except (TypeError, ValueError, AttributeError):
         return False
 
@@ -1616,12 +1710,28 @@ def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
     # adapter that takes on_chunk is asked to; the response is the same either way.
     from sage.gateway import being_stream
     sink = being_stream.current()
-    if sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
+    watch = _YIELD_WATCH.get()
+    interruptible = (watch is not None and "on_chunk" not in kwargs and "should_stop" not in kwargs
+                     and _takes_on_chunk(llm) and _takes(llm, "should_stop"))
+    if watch is not None and watch.check():
+        # A person is already waiting: a retake or second call inside this generate is not sent at all.
+        response = {"content": "", "tool_calls": [], "role": "assistant", "interrupted": watch.fired,
+                    "raw": {"done": True, "done_reason": "interrupted", "sage_interrupted": watch.fired,
+                            "not_sent": True}}
+    elif sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
+        if interruptible:
+            kwargs["should_stop"] = watch.check
         sink.begin_call(phase)
         response = llm.get_chat_response(messages, on_chunk=sink.chunk, **kwargs)
         sink.end_call((response or {}).get("raw"), str((response or {}).get("content") or ""))
+    elif interruptible:
+        # NO LIVE VIEW, STILL INTERRUPTIBLE (legion + mcnugget on #849): the stop rides a streamed call, so a
+        # beat whose output file could not be opened streams to nowhere rather than losing the interrupt.
+        response = llm.get_chat_response(messages, on_chunk=lambda m: None, should_stop=watch.check, **kwargs)
     else:
         response = llm.get_chat_response(messages, **kwargs)
+    if watch is not None and (response or {}).get("interrupted"):
+        watch.cut = True
     raw = (response or {}).get("raw") or {}
     attempt = {
         "phase": phase, "num_predict": budget,
@@ -2268,7 +2378,9 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
         if (raw.get("prompt_eval_count") and not _server_cut and act_form != "json"
                 and not retried and not nudged and not response_from_json_act
                 and not generates and _tail in (None, _TAIL_USER)):
-            entry["prompt_chars"] = _convo_chars(msgs) + uncounted
+            entry["prompt_chars"] = _text_chars(msgs) + uncounted
+            # the images in that same count, so calibration can take them out (text_tokens; Nova on #850)
+            entry["prompt_images"] = prompt_images(msgs)
         if _server_cut:
             entry["server_cut"] = _server_cut
             entry["window_full"] = "server_cut"
