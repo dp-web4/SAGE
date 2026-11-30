@@ -143,8 +143,9 @@ def can_reach(path: str, uid: int, gids: Iterable[int], want: int = os.R_OK, bel
     """Whether (uid, gids) can open `path` with `want`, from each ancestor's mode bits. (ok, the component that refuses).
 
     Computed, not tried: the account may not exist yet, and os.access would answer for whoever runs this, who
-    usually reaches more. ACLs are not read, so a path granted only by ACL shows as refused here. `below` names
-    a directory whose own ancestors are taken as reachable; the check starts with what is inside it.
+    usually reaches more. Where the mode bits refuse, a named-user ACL entry for the uid is read (acl_bits), since
+    a grant outside an entity's home is written as one. `below` names a directory whose own ancestors are taken
+    as reachable; the check starts with what is inside it.
     """
     gids = set(gids)
     p = Path(path)
@@ -160,9 +161,35 @@ def can_reach(path: str, uid: int, gids: Iterable[int], want: int = os.R_OK, bel
         if uid == 0:
             continue
         bits = (st.st_mode >> 6) & 7 if st.st_uid == uid else (st.st_mode >> 3) & 7 if st.st_gid in gids else st.st_mode & 7
+        if bits & need != need and st.st_uid != uid:
+            bits = acl_bits(str(part), uid)
         if bits & need != need:
             return False, f"{part} (mode {stat.S_IMODE(st.st_mode):04o}, owner uid {st.st_uid})"
     return True, ""
+
+
+def acl_bits(path: str, uid: int, getfacl=None) -> int:
+    """The effective rwx bits a named-user ACL entry gives `uid` on `path`: the entry cut by the mask. 0 when there
+    is no such entry, no ACL, or no getfacl on this machine (then a path granted only by ACL reads as refused)."""
+    try:
+        text = getfacl(path) if getfacl else subprocess.run(
+            ["getfacl", "--absolute-names", "--numeric", "--omit-header", path],
+            capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    entry = mask = None
+    for line in text.splitlines():
+        f = line.split("#")[0].strip().split(":")
+        if len(f) != 3:
+            continue
+        if f[0] == "user" and f[1] == str(uid):
+            entry = f[2]
+        elif f[0] == "mask":
+            mask = f[2]
+    if entry is None:
+        return 0
+    val = lambda r: sum(b for ch, b in zip(r, (4, 2, 1)) if ch != "-")
+    return val(entry) & (val(mask) if mask is not None else 7)
 
 
 def load_registry(path: Path = REGISTRY) -> dict:

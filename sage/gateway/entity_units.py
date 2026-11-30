@@ -172,9 +172,9 @@ def readiness(lay: dict) -> List[dict]:
     path("its instance directory (its own, to write)", lay["instance"], os.R_OK | os.W_OK,
          fix="the cutover moves the being's files here and gives them to the account")
     path("the body's perception (read)", os.path.join(lay["body_dir"], "perception.json"),
-         fix="set SAGE_BODY_DIR for the cortex to a directory outside the operator's home")
+         fix="set SAGE_BODY_DIR, for the cortex and here, to a directory outside the operator's home")
     path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
-         fix="a group for the body's directory that the account is in, or a body API")
+         fix="an ACL entry for the account on that directory (a grant, like any reach outside its home)")
     path("the memory server's code", os.path.join(lay["membot_dir"], "membot_server.py"),
          fix="deploy membot read-only beside the SAGE code")
     if lay["hestia_socket"]:
