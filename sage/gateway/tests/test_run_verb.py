@@ -1495,6 +1495,9 @@ def test_a_command_line_sent_as_run_gets_back_the_call_it_meant():
     assert json.dumps({"path": "scratch/power-iter-drops.py"}) in r and "one text under the name ''" in r, r
     r = refusal({"command": "ls scratch"})
     assert "not a command line" in r, r
+    # 2026-11-29T14 + 11-30T05:57Z: the same command line under `code` (3 of 14 pathless runs)
+    r = refusal({"code": "python3 scratch/a0_pair_test.py"})
+    assert json.dumps({"path": "scratch/a0_pair_test.py"}) in r and "You sent 'code'" in r, r
     # the plain refusal is unchanged when nothing was sent
     assert refusal({"path": ""}) == "run needs a 'path': a .py file in your home to execute"
     # the hint never makes a pathless call run

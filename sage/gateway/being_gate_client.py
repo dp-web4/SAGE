@@ -1855,7 +1855,11 @@ def _run_args_from_command_hint(args: dict, memory_root: str = "") -> str:
         # an absolute path inside its home is the same file as the home-relative one run takes
         return p[len(home):] if home != "/" and p.startswith(home) else p
     sent = None
-    for key in ("command", "cmd", ""):
+    # `code` too (2026-11-30, full-history census): 14 pathless runs, keyed command 10, code 3,
+    # "" 1. All 3 `code` calls held "python3 scratch/x.py" and came after this hint was written
+    # for `command`; the 05:57Z one was the first run of a script it had just created, refused
+    # twice in one beat, and the next beat ran something else.
+    for key in ("command", "cmd", "code", ""):
         v = args.get(key)
         if isinstance(v, str) and v.strip():
             sent = (key, v.strip())
