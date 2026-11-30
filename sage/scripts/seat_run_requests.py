@@ -347,6 +347,17 @@ def where_clause(gpu: bool, source: str) -> str:
 # ONLY through the environment, which is where session tokens live.
 # A machine that needs one more name passed (a cache directory, a vendor library switch) lists it in
 # SAGE_SEAT_RUN_ENV, comma-separated; that variable itself is not passed.
+# THE EXTENSION CANNOT ADD BACK WHAT THE LIST EXISTS TO KEEP OUT (cbp on #875). "Add the name so the run works"
+# is the quick fix a seat reaches for, so a name shaped like a secret or a session is refused there too, and
+# the refusal is said on stderr with the name, where the seat running the command reads it.
+_SECRET_SHAPED = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|SESSION|CRED|SOCK|COOKIE", re.I)
+_SEAT_OWN = ("HESTIA", "CLAUDE", "ANTHROPIC", "OPENAI", "SAGE_", "GH_", "GITHUB", "SSH", "DBUS", "AWS_", "HUB_")
+
+
+def secret_shaped(name: str) -> bool:
+    """A variable name that reads as a credential, a session, an agent socket, or a seat's own configuration."""
+    return bool(_SECRET_SHAPED.search(name)) or name.upper().startswith(_SEAT_OWN)
+
 RUN_ENV_PASS = frozenset("""
     PATH HOME USER LOGNAME SHELL LANG LANGUAGE LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MESSAGES TZ
     TMPDIR TEMP TMP LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH VIRTUAL_ENV CONDA_PREFIX
@@ -373,7 +384,11 @@ def child_env(gpu: bool, home: str | None = None) -> dict:
     "stdout: (empty)" for a script that had printed. On Sprout 2026-10-14 two runs that each
     opened /dev/video0 and then blocked on a read (seq 489, 531) came back empty, and the being
     read the empty output as "nothing ran" and asked again."""
-    extra = {n.strip() for n in os.environ.get("SAGE_SEAT_RUN_ENV", "").split(",") if n.strip()}
+    asked = {n.strip() for n in os.environ.get("SAGE_SEAT_RUN_ENV", "").split(",") if n.strip()}
+    extra = {n for n in asked if not secret_shaped(n)}
+    for n in sorted(asked - extra):
+        print(f"SAGE_SEAT_RUN_ENV names {n}, which is shaped like a secret, a session or a seat's own setting: "
+              f"not passed to the being's code.", file=sys.stderr)
     env = {k: v for k, v in os.environ.items() if k in RUN_ENV_PASS or k in extra}
     env["PYTHONUNBUFFERED"] = "1"
     if not gpu:

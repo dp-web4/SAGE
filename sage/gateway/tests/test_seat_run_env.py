@@ -37,8 +37,21 @@ def test_what_the_seat_holds_only_in_its_environment_does_not_reach_the_child(mo
 
 def test_no_passed_name_is_shaped_like_a_secret_or_a_session():
     for name in srr.RUN_ENV_PASS:
-        assert not any(w in name for w in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH", "SESSION", "CRED", "SOCK")), name
-        assert not name.startswith(("HESTIA", "CLAUDE", "ANTHROPIC", "SAGE_", "GH_", "GITHUB", "SSH", "DBUS")), name
+        assert not srr.secret_shaped(name), name
+    for name in ("GH_TOKEN", "CLAUDE_CODE_MESSAGING_TOKEN", "SSH_AUTH_SOCK", "HESTIA_HOME", "my_api_key", "DB_PASSWORD"):
+        assert srr.secret_shaped(name), name
+
+
+def test_the_per_machine_extension_cannot_add_a_secret_back_and_says_which_name_it_refused(monkeypatch, capsys):
+    monkeypatch.setenv("GH_TOKEN", "ghp_x")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/agent.sock")
+    monkeypatch.setenv("VENDOR_LIB_MODE", "fast")
+    monkeypatch.setenv("SAGE_SEAT_RUN_ENV", "GH_TOKEN,VENDOR_LIB_MODE,SSH_AUTH_SOCK")
+    passed = srr.child_env(False)
+    assert passed["VENDOR_LIB_MODE"] == "fast" and "GH_TOKEN" not in passed and "SSH_AUTH_SOCK" not in passed
+    err = capsys.readouterr().err
+    assert "names GH_TOKEN" in err and "names SSH_AUTH_SOCK" in err and "VENDOR_LIB_MODE" not in err
+    assert "ghp_x" not in err                                          # the name, never the value
 
 
 def test_the_child_can_still_find_programs_libraries_and_the_home(monkeypatch):
