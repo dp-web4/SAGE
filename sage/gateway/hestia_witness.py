@@ -21,6 +21,8 @@ import urllib.request
 from typing import Callable, Optional
 
 _ENDPOINT = "http://127.0.0.1:7711/mcp"
+_PROTOCOL = "2024-11-05"
+_TIMEOUT = 4.0
 
 # HESTIA KNOWS A SOCKET CALLER BY ITS UID (SAGE #834, hestia's unix listener). Over TCP loopback hestia cannot
 # tell which local account is calling: whoever holds a member's token is that member. On its unix socket the
@@ -52,8 +54,11 @@ class _UnixHandler(urllib.request.HTTPHandler):
 
     def http_open(self, req):
         return self.do_open(lambda host, timeout=None, **kw: _UnixConnection(self._path, timeout), req)
-_PROTOCOL = "2024-11-05"
-_TIMEOUT = 4.0
+
+
+def hestia_socket() -> str:
+    """The unix socket hestia's endpoint is reached through, or "" when none is named."""
+    return (os.environ.get(_SOCKET_VAR) or "").strip()
 
 
 def _parse(text: str) -> dict:
@@ -100,8 +105,11 @@ class _Mcp:
         self._n = 0
         self.timeout = _TIMEOUT      # per client: membot needs longer than hestia (hestia_dispatch)
         # Read once, when the client is made: one client is one transport for its whole session.
-        self.socket_path = (os.environ.get(_SOCKET_VAR) or "").strip() if endpoint == _ENDPOINT else ""
-        self._opener = urllib.request.build_opener(_UnixHandler(self.socket_path)) if self.socket_path else None
+        self.socket_path = hestia_socket() if endpoint == _ENDPOINT else ""
+        # An empty ProxyHandler: build_opener adds the default one otherwise, and with http_proxy set the request
+        # went to the socket in proxy form, its path the whole URL instead of /mcp (legion on #877).
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _UnixHandler(self.socket_path)) \
+            if self.socket_path else None
 
     @property
     def where(self) -> str:

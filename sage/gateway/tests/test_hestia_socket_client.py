@@ -87,3 +87,21 @@ def test_without_the_variable_nothing_changes(monkeypatch):
     assert c.socket_path == "" and c._opener is None and c.where == hw._ENDPOINT
     monkeypatch.setenv("HESTIA_SOCKET", "   ")
     assert hw._Mcp(hw._ENDPOINT, "widget-being")._opener is None
+
+
+def test_a_proxy_in_the_environment_does_not_change_what_the_socket_receives(hestia_socket, monkeypatch):
+    """legion on #877: with http_proxy set, the default opener sent the request in proxy form."""
+    monkeypatch.setenv("HESTIA_SOCKET", hestia_socket)
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:3128")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    c = hw._Mcp(hw._ENDPOINT, "widget-being")
+    assert hw._unwrap(c.call("hestia_connect", {}))["path"] == "/mcp"
+
+
+def test_the_beats_service_line_probes_the_socket_it_uses(hestia_socket, tmp_path):
+    from sage.gateway.heartbeat import measure_service
+    up = measure_service("governance daemon (hestia)", "unix:" + hestia_socket)
+    assert f"(unix socket {hestia_socket}): reachable" in up
+    gone = measure_service("governance daemon (hestia)", "unix:" + str(tmp_path / "absent.sock"))
+    assert "NOT reachable" in gone and "absent.sock" in gone
+    assert "(127.0.0.1:1): NOT reachable" in measure_service("x", "http://127.0.0.1:1/mcp")      # TCP as before
