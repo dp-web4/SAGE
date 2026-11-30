@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sage.gateway import entity_account as ea  # noqa: E402
 from sage.gateway import entity_units as eu  # noqa: E402
 
-OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-heartbeat.timer"]
+OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat.timer"]
 CREATED_BY_CUTOVER = "its instance directory (its own, to write)"
 
 
@@ -161,7 +161,14 @@ def main(argv=None) -> int:
     if not a.operator:
         print("--operator is required: the account that runs the being today", file=sys.stderr)
         return 2
-    lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir)
+    import pwd
+    try:
+        seat_uid = pwd.getpwnam(a.operator).pw_uid
+    except KeyError:
+        print(f"no account named {a.operator}", file=sys.stderr)
+        return 2
+    lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
+                    seat_uids=[seat_uid])
     todo = steps(lay, old, a.operator, a.stop)
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
                    a.grant_moved, a.record_still_in_home, undo=a.undo)

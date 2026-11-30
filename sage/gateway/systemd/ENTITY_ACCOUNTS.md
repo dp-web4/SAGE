@@ -117,10 +117,24 @@ It refuses, before changing anything, while a beat is running, while any readine
 operator confirms hestia's home grant names the new path (`--grant-moved`), and until the operator
 acknowledges that the being's record is still in its directory (`--record-still-in-home`).
 
+## Seat-approved runs execute as the account
+
+When a being asks a seat to run one of its files, the seat still reads the file and decides. Once the being's
+account has its runner up (`sage-seat-runner.service`, one of its own units), `seat_run_requests.py run` hands
+the approved file to it over a unix socket in the being's home, and the code runs as the being's uid.
+
+- The kernel names the caller on that socket. Only the seat uids the unit lists are served, and the being's own
+  uid is always refused, so it cannot approve its own request.
+- The seat sends the hash of the bytes it read. If the file has changed, nothing runs.
+- Only a regular file inside the being's directory can be named.
+- If the runner refuses or does not answer, the seat's command stops with that reason. It never falls back to
+  running the file as the seat.
+
+The receipt the being gets says the run was "as your own account (<name>)".
+
 ## Still ahead before the cutover can run
 
 - hestia's unix socket (hestia #1751) and the gate client connecting through it.
 - The being's files moved to `<home>/instance` and given to the account, in a gap between beats.
 - The body's directory moved out of the operator's home, with an ACL entry for the account.
 - Speech: the beat plays audio through the operator's sound session today, which another uid cannot reach.
-- Seat-approved runs executing as the account.

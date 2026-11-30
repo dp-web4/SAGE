@@ -22,11 +22,12 @@ import os
 import socket
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, Iterable, List, Tuple
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sage.gateway import entity_account as ea  # noqa: E402
+from sage.gateway import entity_runner as er  # noqa: E402
 
 CODE_ROOT = "/opt/sage"
 PYTHON = "/usr/bin/python3"
@@ -50,7 +51,8 @@ def _caps(unit: str) -> str:
 
 
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
-           model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "") -> dict:
+           model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
+           seat_uids: Iterable[int] = ()) -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry."""
     code = code or os.path.join(CODE_ROOT, "current")
     home = acct.pw_dir
@@ -59,6 +61,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(code, "membot"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
+            "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
             "unit_dir": os.path.join(home, ".config", "systemd", "user"),
             "slice_dropin": f"/etc/systemd/system/user-{acct.pw_uid}.slice.d/50-sage-caps.conf"}
 
@@ -135,7 +138,21 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 """
-    high, mx = (sum(v[i] for v in CAPS.values()) for i in (0, 1))
+    out[os.path.join(u, "sage-seat-runner.service")] = head + f"""[Unit]
+Description=Runs seat-approved files as {L['name']} ({L['member']})
+
+[Service]
+Type=simple
+WorkingDirectory={L['code']}
+EnvironmentFile={L['env_file']}
+ExecStart={L['python']} -m sage.gateway.entity_runner serve --socket {L['runner_socket']} --root {L['instance']} {' '.join(f'--allow-uid {n}' for n in L['seat_uids'])}
+Restart=on-failure
+RestartSec=5
+{_caps('sage-heartbeat')}
+[Install]
+WantedBy=default.target
+"""
+    high, mx = (sum(v[i] for v in CAPS.values()) + CAPS["sage-heartbeat"][i] for i in (0, 1))
     out[L["slice_dropin"]] = (f"# Everything {L['name']} (uid {L['uid']}) runs, together: the sum of its units' caps (SAGE #834).\n"
                               f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={TASKS_MAX * 4}\n")
     return out
@@ -231,6 +248,8 @@ def main(argv=None) -> int:
     ap.add_argument("--hestia-socket", default="")
     ap.add_argument("--model-url", default="http://127.0.0.1:11434")
     ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--seat-uid", action="append", type=int, default=[],
+                    help="a seat's uid, allowed to hand approved files to the being's runner (repeatable)")
     ap.add_argument("--alias", default="", help="with `check`, before the account is made: answer for the account "
                                                  "the setup script would create for this alias")
     ap.add_argument("--registry", default=str(ea.REGISTRY))
@@ -257,7 +276,8 @@ def main(argv=None) -> int:
     if not a.body_dir:
         print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes", file=sys.stderr)
         return 2
-    lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir)
+    lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir,
+                 seat_uids=a.seat_uid)
     if a.verb == "check":
         rows = readiness(lay)
         print(describe(rows))

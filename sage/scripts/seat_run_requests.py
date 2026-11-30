@@ -440,6 +440,41 @@ def run_child(argv: list[str], cwd: str, timeout: float, env: dict):
         return None, _text(e.stdout), _text(e.stderr), True
 
 
+def entity_runner_socket(inst) -> str:
+    """The socket of the being's own runner (#834 S4), or "" when the being has no account or no runner is
+    listening. Found from the account made for the instance's LCT; no path is written here."""
+    try:
+        from sage.gateway import entity_account as ea
+        from sage.gateway import entity_runner as er
+        acct = ea.find_account(ea.instance_lct(inst))
+        if acct is None:
+            return ""
+        path = er.socket_path(acct.pw_dir)
+        return path if Path(path).is_socket() else ""
+    except Exception:
+        return ""
+
+
+def run_as_entity(sock: str, rel: str, sha256: str, script_args: list, timeout: float, gpu: bool):
+    """(returncode, stdout, stderr, timed_out, account name). The being's runner executes the file as the being's
+    uid. A refusal there is not a run: it exits here with the runner's reason, and nothing falls back to running
+    the file as the seat, which is the thing the runner exists to end."""
+    import pwd
+    from sage.gateway import entity_runner as er
+    try:
+        got = er.ask(sock, rel, sha256, script_args, timeout, gpu)
+    except (OSError, ValueError) as e:
+        sys.exit(f"the being's runner at {sock} did not answer ({e}). Nothing was run. It is the unit "
+                 f"sage-seat-runner.service in the being's own user manager.")
+    if "refused" in got:
+        sys.exit(f"the being's runner refused: {got['refused']}. Nothing was run.")
+    try:
+        account = pwd.getpwuid(int(got["ran_as_uid"])).pw_name
+    except (KeyError, ValueError, TypeError):
+        account = f"uid {got.get('ran_as_uid')}"
+    return got.get("rc"), got.get("stdout", ""), got.get("stderr", ""), bool(got.get("timed_out")), account
+
+
 def cmd_run(args) -> None:
     inst = _instance()
     with answering_lock(inst, _conv_id()):
@@ -497,7 +532,14 @@ def _run(args) -> None:
     source_bytes = p.read_bytes()
     ran_sha = hashlib.sha256(source_bytes).hexdigest()[:12]
     where = where_clause(args.gpu, source_bytes.decode("utf-8", "replace"))
-    rc, out, err, timed = run_child(interp + [str(p)] + script_args, str(inst), args.timeout, child_env(args.gpu, str(inst)))
+    sock = entity_runner_socket(inst)
+    if sock:
+        # The being has an account of its own and its runner is up: the approved bytes run as that account.
+        rc, out, err, timed, account = run_as_entity(sock, str(rel), hashlib.sha256(source_bytes).hexdigest(),
+                                                     script_args, args.timeout, args.gpu)
+        where = ", ".join(x for x in (where, f"as your own account ({account})") if x)
+    else:
+        rc, out, err, timed = run_child(interp + [str(p)] + script_args, str(inst), args.timeout, child_env(args.gpu, str(inst)))
 
     verdict = (f"timed out after {args.timeout}s — no exit code, so this is not a pass or a fail"
                if timed else f"exit code {rc}")

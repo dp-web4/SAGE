@@ -35,7 +35,8 @@ def test_every_path_in_the_units_comes_from_the_account_or_the_deploy(tmp_path):
     files = eu.render(lay)
     home, code = lay["home"], lay["code"]
     assert set(os.path.basename(p) for p in files) == {SETTINGS, "sage-heartbeat.service", "sage-heartbeat.timer",
-                                                       "sage-daemon.service", "membot.service", "50-sage-caps.conf"}
+                                                       "sage-daemon.service", "membot.service", "sage-seat-runner.service",
+                                                       "50-sage-caps.conf"}
     for path, text in files.items():
         assert "/home/dp" not in text and "ai-workspace" not in text, path         # nobody else's home
         assert "User=" not in text and "sudo" not in text, path                    # user units; no privilege
@@ -55,7 +56,7 @@ def test_each_unit_is_capped_and_the_slice_cap_is_their_sum(tmp_path):
     files = eu.render(lay)
     total = 0
     for unit, name in (("sage-heartbeat", "sage-heartbeat.service"), ("sage-daemon", "sage-daemon.service"),
-                       ("membot", "membot.service")):
+                       ("membot", "membot.service"), ("sage-heartbeat", "sage-seat-runner.service")):
         s = _unit(files[os.path.join(lay["unit_dir"], name)])["Service"]
         high, mx = eu.CAPS[unit]
         assert s["MemoryHigh"] == f"{high}M" and s["MemoryMax"] == f"{mx}M" and high < mx
@@ -95,7 +96,7 @@ def test_install_writes_the_beings_files_as_its_own_and_starts_nothing(tmp_path,
     owned, ran = [], []
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
     did = eu.install(eu.render(lay), lay, chown=lambda p, u, g: owned.append((str(p), u, g)))
-    assert len(did) == 6 and all(os.path.exists(p) for p in did) and not ran
+    assert len(did) == 7 and all(os.path.exists(p) for p in did) and not ran
     assert all(u == g == 3000 for _, u, g in owned)
     paths = {p for p, _, _ in owned}
     assert lay["env_file"] in paths and lay["unit_dir"] in paths and lay["home"] in paths
@@ -178,3 +179,10 @@ def test_before_the_account_is_made_check_answers_for_the_planned_one(tmp_path, 
     assert rc == 1 and "No account yet" in out and "widget-planned-acct, uid" in out
     assert "/home/widget-planned-acct/instance" in out and "BLOCKED" in out
     assert not (tmp_path / "entities.json").exists()                     # a check writes nothing
+
+
+def test_the_runner_unit_serves_only_the_seats_named_and_listens_in_the_beings_home(tmp_path):
+    lay = _lay(tmp_path, seat_uids=[2002, 2002])
+    unit = _unit(eu.render(lay)[os.path.join(lay["unit_dir"], "sage-seat-runner.service")])["Service"]
+    assert f"--socket {lay['home']}/.local/state/sage/seat-run.sock --root {lay['home']}/instance --allow-uid 2002" in unit["ExecStart"]
+    assert unit["ExecStart"].count("--allow-uid") == 1
