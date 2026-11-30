@@ -16,7 +16,9 @@ window opened after), and answers with what happened.
 WHO MAY SPEAK. The kernel names the caller's uid (SO_PEERCRED); only the uids given are served. The words are
 cleaned and length-capped here too, whatever the caller did: this side is the one that makes the sound.
 
-One request per connection, one utterance at a time: a JSON line in, a JSON line out.
+One request per connection, one utterance at a time: a JSON line in, a JSON line out. While an utterance
+plays (up to a minute), another caller's question waits and may time out as "not answering". That is accepted
+for one being per machine.
   {"op": "provider"}                 -> {"live": bool, "why": str}
   {"op": "speaker"}                  -> {"name": str}
   {"op": "speak", "text": "..."}     -> {"chars", "seconds", "engine"} or {"error": str}
@@ -74,11 +76,19 @@ def handle(req: dict, caller: int, allow: Iterable[int], body=None) -> dict:
 def serve(sock_path: str, allow: Iterable[int], once: bool = False, body=None) -> None:
     allow = set(allow)
     Path(sock_path).parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if Path(sock_path).is_socket():
+    if Path(sock_path).is_socket():
+        # A socket file left by a service that ended is replaced. One that still answers is another instance:
+        # taking it over would silently leave two services, so this one stops (nomad on #879).
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(2)
+        try:
+            probe.connect(sock_path)
+        except OSError:
             os.unlink(sock_path)
-    except OSError:
-        pass
+        else:
+            raise RuntimeError(f"a speak service is already answering at {sock_path}")
+        finally:
+            probe.close()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     # 0666: who may connect is not decided by the file's mode (an entity is in no group of the machine's
     # account) but by the kernel's word on the caller's uid, checked on every request.
@@ -93,6 +103,11 @@ def serve(sock_path: str, allow: Iterable[int], once: bool = False, body=None) -
         with conn:
             try:
                 caller = peer_uid(conn)
+                if caller not in allow:
+                    # Before anything is read: the socket is open to every local uid, and one that is not
+                    # served must not hold the single line for the read timeout (nomad and hub on #879).
+                    conn.sendall(json.dumps(handle({}, caller, allow, body)).encode("utf-8") + b"\n")
+                    continue
                 conn.settimeout(READ_TIMEOUT_S)
                 data = b""
                 while b"\n" not in data and len(data) < MAX_REQUEST:
@@ -126,9 +141,12 @@ def ask(sock_path: str, req: dict, timeout: float) -> dict:
             if not chunk:
                 break
             data += chunk
-    got = json.loads(data.decode("utf-8"))
+    try:
+        got = json.loads(data.decode("utf-8"))
+    except ValueError:
+        got = None
     if not isinstance(got, dict):
-        raise ValueError("the body's voice gave no answer")
+        raise ConnectionError("the body's voice service closed without an answer")
     return got
 
 
@@ -145,7 +163,11 @@ def main(argv=None) -> int:
         print("SAGE_SPEAK_SOCKET is set here: this process would send every utterance to a speak service, and it "
               "is the speak service. Unset it for this unit.", file=sys.stderr)
         return 2
-    serve(a.socket, a.allow_uid)
+    try:
+        serve(a.socket, a.allow_uid)
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     return 0
 
 

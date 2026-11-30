@@ -23,6 +23,10 @@ This slice only makes the account. Nothing runs as it yet: the being's beats and
 - **Registry.** `/etc/sage/entities.json`, root-owned and world-readable: LCT, digest, name, uid, state.
 - **hestia's caller map** (optional, `--hestia-home` with `--member`): the uid is added to
   `<hestia home>/caller-uids.json`, so a unix-socket caller of that uid can connect only as that member.
+- **What the group grants.** Beyond read on the home, the entity's own units open two places to its group: the
+  wake door and the seat runner's socket. So the reader is also the account that can wake the being and hand
+  it approved runs. A process has a new group only if it started after the change: a long-running user manager
+  (where the presence feeder lives) needs a restart before its knocks are accepted.
 - **A reader** (optional, `--reader <account>`): that account joins the entity's group, which gives it read on the
   home. The entity never joins anyone else's group.
 
@@ -181,8 +185,14 @@ home (`~/.local/state/sage/wake`, mode `2770`, so its group can write). A waker 
 `SAGE_WAKE_DOOR=<that directory>`, and waking becomes creating an empty file there. The being's manager then
 runs `sage.gateway.wake_door`, which empties the door and starts a beat, or queues one behind a running beat.
 
-A knock carries no words, sender or authority. What happened is recorded in the pending set as before, and
-that file is now in the body's directory (`SAGE_BODY_DIR`), where both accounts read it.
+A knock carries no words, sender or authority. What happened is recorded in the pending set as before. The
+being's units are given `SAGE_PENDING_EVENTS=<body dir>/pending_events.json`; give the machine's side the same
+value, or the two keep separate sets and events written to one are never read. Its default is unchanged.
+
+The door is made by `install`, with group traverse on each directory from the home down to it. The being's
+side removes everything it finds there, not only knocks, so a stray file cannot keep it firing. If the watcher
+ever fails, the door is shut and looks the same as a quiet one from outside:
+`systemctl --user -M <name>@ status sage-heartbeat-wake.path` shows it.
 
 After a cutover, set `SAGE_WAKE_DOOR` for the presence feeder's unit and in the seat's environment. Do not set
 it for the being's own units. Unset, waking is exactly as it was.

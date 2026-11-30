@@ -129,10 +129,12 @@ def _gui(label: str) -> str:
     return f"gui/{os.getuid()}/{label}"
 
 
-# In the body's directory, as body.py reads it: the feeder (the machine's account) and the beat (the being's,
-# once it has one) both write this file, and each has its own "~".
-PENDING_PATH = os.path.expanduser(os.getenv("SAGE_PENDING_EVENTS") or os.path.join(
-    os.environ.get("SAGE_BODY_DIR") or "~/.sprout", "pending_events.json"))
+# The feeder (the machine's account) and the beat (the being's, once it has one) both write this file, and each
+# has its own "~". The default is unchanged; a being's own units are given SAGE_PENDING_EVENTS explicitly
+# (entity_units), and after a cutover the machine's side is given the same value. It does not follow
+# SAGE_BODY_DIR by itself: on a machine that sets that variable for some units and not others, two processes
+# would then keep two pending sets, and events written to one would never be read (nomad and hub on #879).
+PENDING_PATH = os.path.expanduser(os.getenv("SAGE_PENDING_EVENTS", "~/.sprout/pending_events.json"))
 
 # THE WAKE DOOR (SAGE #834). A beat is started by asking the user manager that owns the beat unit. While the
 # being runs as the operator, every waker (the presence feeder, a seat answering, the daemon) asks its own
@@ -158,21 +160,48 @@ def _knock() -> dict:
 
 
 def answer_door(door: str) -> dict:
-    """The being's side: empty the door, then start a beat or queue one behind the running beat."""
-    n = 0
-    try:
-        for name in os.listdir(door):
-            if name.startswith("wake-"):
-                try:
-                    os.unlink(os.path.join(door, name))
-                    n += 1
-                except OSError:
-                    pass
-    except OSError as e:
-        return {"knocks": 0, "error": f"{type(e).__name__}: {e}"}
-    if not n:
-        return {"knocks": 0}
-    return {"knocks": n, **({"next": arm_next()} if beat_running() else _start_wake())}
+    """The being's side: empty the door, then start a beat or queue one behind the running beat.
+
+    EVERYTHING IS REMOVED, NOT ONLY THE KNOCKS (nomad and hub on #879). The being's manager runs this whenever
+    the directory is not empty, and checks again the moment it finishes. An entry left behind (a stray file, a
+    subdirectory, a knock that could not be unlinked) would start it again at once, with nothing to do, until
+    systemd's start limit failed the watcher and the door stayed shut with nothing to say so. So every entry
+    goes, only `wake-*` files count as knocks, and what could not be removed is named in the reply.
+    Knocks that land while this runs are taken in the same run (a few passes), so a burst is one start.
+    """
+    import shutil
+    n, stuck = 0, []
+    for _ in range(DOOR_PASSES):
+        try:
+            names = os.listdir(door)
+        except OSError as e:
+            return {"knocks": n, "error": f"{type(e).__name__}: {e}"}
+        if not names:
+            break
+        stuck = []
+        for name in names:
+            path = os.path.join(door, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+                n += name.startswith("wake-")
+            except OSError:
+                stuck.append(name)
+        if stuck:
+            break
+        time.sleep(DOOR_SETTLE_S)
+    out = {"knocks": n}
+    if stuck:
+        out["could_not_remove"] = sorted(stuck)[:8]
+    if n:
+        out.update({"next": arm_next()} if beat_running() else _start_wake())
+    return out
+
+
+DOOR_PASSES = 5
+DOOR_SETTLE_S = 0.2
 
 # How long the successor may take to be collected after it fired, before a new one is armed.
 # Firing is a single `systemctl start --no-block`; it is gone in well under a second.

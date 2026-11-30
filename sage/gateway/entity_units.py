@@ -73,7 +73,7 @@ def render(lay: dict) -> Dict[str, str]:
     env = [f"HOME={L['home']}", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1",
            f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={BEAT_TIMEOUT_S}",
            f"SAGE_MACHINE={L['machine']}", f"SAGE_MODEL={L['model']}", f"SAGE_BEING_INSTANCE={L['instance']}",
-           f"OLLAMA_HOST={L['model_url']}"]
+           f"OLLAMA_HOST={L['model_url']}", f"SAGE_PENDING_EVENTS={os.path.join(L['body_dir'], 'pending_events.json')}"]
     if L["hestia_socket"]:
         env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
     if L["speak_socket"]:
@@ -114,8 +114,6 @@ Description=The wake door of {L['member']}: a waker of another account leaves a 
 
 [Path]
 DirectoryNotEmpty={L['wake_door']}
-MakeDirectory=yes
-DirectoryMode=2770
 Unit=sage-heartbeat-wake.service
 
 [Install]
@@ -123,6 +121,11 @@ WantedBy=default.target
 """
     out[os.path.join(u, "sage-heartbeat-wake.service")] = head + f"""[Unit]
 Description=Answer the wake door of {L['member']}: start a beat, or queue one behind the running beat
+# The watcher starts this again whenever the door is not empty when it ends. A run takes every knock that is
+# there, so a burst is a few starts; the limit is sized well above that. If it is ever hit the watcher fails
+# with it and the door is shut: `systemctl --user status sage-heartbeat-wake.path` shows that.
+StartLimitIntervalSec=60
+StartLimitBurst=30
 
 [Service]
 Type=oneshot
@@ -226,6 +229,19 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": "hestia's socket (it is known there by its uid)", "where": "(none given)", "ok": False,
                      "why": "no --hestia-socket: over TCP hestia cannot tell which uid is calling",
                      "fix": "hestia serve --unix, then pass --hestia-socket"})
+    # The wake door: made by install with its parents (an existing ~/.local at 0700 would shut it), and written
+    # by each seat's account through the being's group. Answered here for that account AS a member of the group;
+    # whether it really is one is `id <account>`, and a running user manager has it only after it restarts.
+    for seat in lay["seat_uids"] or [None]:
+        if seat is None:
+            rows.append({"what": WAKE_DOOR_ROW, "where": lay["wake_door"], "ok": False,
+                         "why": "no --seat-uid: nobody outside the account is named to wake it",
+                         "fix": "pass --seat-uid for the account the presence feeder and the seat run as"})
+            continue
+        ok, why = ea.can_reach(lay["wake_door"], seat, {uid}, os.R_OK | os.W_OK)
+        rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
+                     "ok": ok, "why": why,
+                     "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
     if lay["speak_socket"]:
         path("the body's voice (it speaks through the machine's speak service)", lay["speak_socket"], os.R_OK | os.W_OK,
              fix="run sage.embodiment.speak_service as the machine's account, with --allow-uid for this account")
@@ -252,6 +268,24 @@ def describe(rows: List[dict]) -> str:
     return "\n".join(out)
 
 
+WAKE_DOOR_ROW = "its wake door (a waker of another account leaves a file there)"
+
+
+def make_door(lay: dict, chown=os.chown) -> str:
+    """Make the wake door and open the way to it: each directory from the home down gets group traverse, and the
+    door itself is setgid and group-writable. Made here, not by the path unit, because the unit cannot open a
+    parent that already exists closed (nomad on #879)."""
+    home, door = Path(lay["home"]), Path(lay["wake_door"])
+    chain = [d for d in reversed(door.parents) if d != home and home in d.parents] + [door]
+    for d in chain:
+        fresh = not d.exists()
+        d.mkdir(exist_ok=True)
+        if fresh:
+            chown(d, lay["uid"], lay["uid"])
+        os.chmod(d, 0o2770 if d == door else (os.stat(d).st_mode & 0o7777) | 0o050)
+    return str(door)
+
+
 def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
     """Write the rendered files: the being's under its home and owned by it, the slice drop-in root's."""
     did = []
@@ -266,6 +300,7 @@ def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
             for d in made + [p]:
                 chown(d, lay["uid"], lay["uid"])
         did.append(path)
+    did.append(make_door(lay, chown))
     return did
 
 

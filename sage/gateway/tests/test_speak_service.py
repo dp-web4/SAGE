@@ -101,9 +101,59 @@ def test_an_unreachable_voice_service_means_the_body_cannot_speak_and_nothing_pl
     monkeypatch.setattr("subprocess.run", lambda *a, **k: played.append(a))
     prov = body.speak_provider()
     assert prov["live"] is False and "voice service is not answering" in prov["why"]
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError, match="voice service is not answering"):
         body.speak("hello")
     assert body.speaker_name() == "a speaker" and not played
+
+
+def test_a_service_that_closes_without_an_answer_is_named_as_not_answering(monkeypatch):
+    def closed(req, timeout=5.0):
+        raise ConnectionError("the body's voice service closed without an answer")
+    monkeypatch.setattr(body, "SPEAK_SOCKET", "/x.sock")
+    monkeypatch.setattr(body, "_voice_service", closed)
+    with pytest.raises(RuntimeError, match="not answering"):
+        body.speak("hello")
+    assert body.speak_provider()["live"] is False
+
+
+def test_a_uid_that_is_not_served_is_answered_before_anything_is_read(tmp_path):
+    """nomad and hub on #879: the socket is open to every local uid, so one not on the list must not hold the
+    single line for the read timeout. It connects, sends nothing, and is answered at once."""
+    import json
+    import socket
+    sock = str(tmp_path / "s.sock")
+    t = threading.Thread(target=ss.serve, args=(sock, [os.getuid() + 1]), kwargs={"once": True, "body": _Body()}, daemon=True)
+    t.start()
+    for _ in range(100):
+        if Path(sock).is_socket():
+            break
+        time.sleep(0.05)
+    t0 = time.time()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+        c.settimeout(ss.READ_TIMEOUT_S)
+        c.connect(sock)
+        got = json.loads(c.recv(4096).decode())
+    assert "is not an entity this body speaks for" in got["error"] and time.time() - t0 < 2
+    t.join(5)
+
+
+def test_a_second_service_does_not_take_over_a_socket_that_still_answers(tmp_path):
+    import socket
+    sock = str(tmp_path / "s.sock")
+    live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    live.bind(sock)
+    live.listen(1)
+    try:
+        with pytest.raises(RuntimeError, match="already answering"):
+            ss.serve(sock, [3000], once=True, body=_Body())
+    finally:
+        live.close()
+    assert Path(sock).is_socket()                                       # left alone
+    t = threading.Thread(target=ss.serve, args=(sock, [os.getuid()]), kwargs={"once": True, "body": _Body()}, daemon=True)
+    t.start()                                                           # a dead one is replaced
+    time.sleep(0.3)
+    assert ss.ask(sock, {"op": "speaker"}, 5) == {"name": "Kitchen Speaker"}
+    t.join(5)
 
 
 def test_a_refusal_from_the_service_is_raised_with_its_reason(monkeypatch):
@@ -178,9 +228,14 @@ def test_the_beings_side_empties_the_door_and_starts_a_beat_or_queues_one(tmp_pa
     assert arousal.answer_door(str(door)) == {"knocks": 0}              # nothing left: nothing started
     for n in ("wake-1-1", "wake-2-2", "not-a-knock"):
         (door / n).write_text("")
+    (door / "a-subdirectory").mkdir()
+    (door / "a-subdirectory" / "inside").write_text("x")
+    monkeypatch.setattr(arousal, "DOOR_SETTLE_S", 0)
     monkeypatch.setattr(arousal, "beat_running", lambda: False)
     assert arousal.answer_door(str(door)) == {"knocks": 2, "start_accepted": True}
-    assert [p.name for p in door.iterdir()] == ["not-a-knock"]
+    assert list(door.iterdir()) == []                                   # nothing is left to fire the watcher again
+    (door / "only-a-stray").write_text("")
+    assert arousal.answer_door(str(door)) == {"knocks": 0} and list(door.iterdir()) == []      # removed, no beat
     (door / "wake-3-3").write_text("")
     monkeypatch.setattr(arousal, "beat_running", lambda: True)
     assert arousal.answer_door(str(door)) == {"knocks": 1, "next": {"armed": True}}
@@ -203,20 +258,94 @@ def test_the_beings_units_watch_its_door_and_its_own_units_do_not_carry_the_door
     lay = eu.layout(acct, "widget-being", "m:4b", body_dir=str(tmp_path / "body"), code=str(tmp_path / "opt"), machine="host")
     files = eu.render(lay)
     path_unit = files[os.path.join(lay["unit_dir"], "sage-heartbeat-wake.path")]
-    assert f"DirectoryNotEmpty={lay['home']}/.local/state/sage/wake" in path_unit and "DirectoryMode=2770" in path_unit
+    assert f"DirectoryNotEmpty={lay['home']}/.local/state/sage/wake" in path_unit
     svc = files[os.path.join(lay["unit_dir"], "sage-heartbeat-wake.service")]
     assert f"-m sage.gateway.wake_door {lay['wake_door']}" in svc
+    assert "StartLimitBurst=30" in svc and "StartLimitIntervalSec=60" in svc
     assert "SAGE_WAKE_DOOR" not in files[lay["env_file"]]
+    assert f"SAGE_PENDING_EVENTS={tmp_path / 'body'}/pending_events.json\n" in files[lay["env_file"]]
 
 
-def test_the_pending_set_is_in_the_bodys_directory(monkeypatch):
+def test_knocks_that_land_while_the_door_is_answered_are_taken_in_the_same_run(tmp_path, monkeypatch):
+    from sage.gateway import arousal
+    door = tmp_path / "wake"
+    door.mkdir()
+    (door / "wake-1-1").write_text("")
+    monkeypatch.setattr(arousal, "WAKE_DOOR", "")
+    monkeypatch.setattr(arousal, "beat_running", lambda: False)
+    monkeypatch.setattr(arousal, "_start_wake", lambda: {"start_accepted": True})
+    late = iter(["wake-2-2", "wake-3-3"])
+
+    def settle(_s):
+        name = next(late, None)
+        if name:
+            (door / name).write_text("")
+    monkeypatch.setattr(arousal.time, "sleep", settle)
+    assert arousal.answer_door(str(door)) == {"knocks": 3, "start_accepted": True}       # one start for the burst
+    assert list(door.iterdir()) == []
+
+
+def test_an_entry_that_cannot_be_removed_is_named_and_does_not_loop(tmp_path, monkeypatch):
+    from sage.gateway import arousal
+    door = tmp_path / "wake"
+    door.mkdir()
+    (door / "wake-1-1").write_text("")
+    (door / "held").write_text("")
+    real = os.unlink
+
+    def unlink(path, *a, **k):
+        if str(path).endswith("held"):
+            raise PermissionError(13, "held")
+        return real(path, *a, **k)
+    monkeypatch.setattr(arousal, "WAKE_DOOR", "")
+    monkeypatch.setattr(arousal.os, "unlink", unlink)
+    monkeypatch.setattr(arousal, "beat_running", lambda: False)
+    monkeypatch.setattr(arousal, "_start_wake", lambda: {"start_accepted": True})
+    got = arousal.answer_door(str(door))
+    assert got == {"knocks": 1, "could_not_remove": ["held"], "start_accepted": True}
+
+
+def test_install_makes_the_door_and_opens_the_way_to_it_even_past_a_closed_parent(tmp_path):
+    from collections import namedtuple
+    from sage.gateway import entity_units as eu
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True, mode=0o700)                    # as pip and others leave it
+    os.chmod(home / ".local", 0o700)
+    acct = namedtuple("PW", "pw_name pw_uid pw_gecos pw_dir")("widget-01", 3000, "", str(home))
+    lay = eu.layout(acct, "widget-being", "m:4b", body_dir=str(tmp_path / "body"), code=str(tmp_path / "opt"), machine="host")
+    owned = []
+    door = Path(eu.make_door(lay, chown=lambda p, u, g: owned.append(str(p))))
+    assert door.is_dir() and oct(door.stat().st_mode & 0o7777) == "0o2770"
+    assert (home / ".local").stat().st_mode & 0o050 == 0o050             # the group can pass through it now
+    assert (home / ".local").stat().st_mode & 0o007 == 0                 # and nobody else gained anything
+    assert str(home / ".local") not in owned and str(door) in owned       # what already existed keeps its owner
+
+
+def test_readiness_has_a_row_for_the_door_for_each_account_that_wakes(tmp_path):
+    from collections import namedtuple
+    from sage.gateway import entity_units as eu
+    acct = namedtuple("PW", "pw_name pw_uid pw_gecos pw_dir")("widget-01", 3000, "", str(tmp_path / "home"))
+    none = eu.layout(acct, "widget-being", "m:4b", body_dir=str(tmp_path / "body"), code=str(tmp_path / "opt"), machine="host")
+    row = next(r for r in eu.readiness(none) if r["what"] == eu.WAKE_DOOR_ROW)
+    assert not row["ok"] and "no --seat-uid" in row["why"]
+    lay = eu.layout(acct, "widget-being", "m:4b", body_dir=str(tmp_path / "body"), code=str(tmp_path / "opt"),
+                    machine="host", seat_uids=[2002])
+    row = next(r for r in eu.readiness(lay) if r["what"] == eu.WAKE_DOOR_ROW)
+    assert "for uid 2002, in the being's group" in row["where"] and not row["ok"]      # not made yet
+
+
+def test_the_pending_sets_default_does_not_move_with_the_bodys_directory():
+    """nomad and hub on #879: a machine that sets SAGE_BODY_DIR for some units and not others would otherwise
+    keep two pending sets. Only SAGE_PENDING_EVENTS moves it, and a being's units are given that explicitly."""
     import subprocess
     import sys
     probe = "from sage.gateway import arousal; print(arousal.PENDING_PATH)"
     env = {k: v for k, v in os.environ.items() if k not in ("SAGE_PENDING_EVENTS", "SAGE_BODY_DIR")}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
-    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env).stdout.strip()
-    assert out == os.path.expanduser("~/.sprout/pending_events.json")
+    was = os.path.expanduser("~/.sprout/pending_events.json")
+    assert subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env).stdout.strip() == was
     env["SAGE_BODY_DIR"] = "/var/lib/sage/body"
+    assert subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env).stdout.strip() == was
+    env["SAGE_PENDING_EVENTS"] = "/var/lib/sage/body/pending_events.json"
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env).stdout.strip()
     assert out == "/var/lib/sage/body/pending_events.json"

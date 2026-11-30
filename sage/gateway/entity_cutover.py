@@ -44,7 +44,7 @@ from sage.gateway import entity_units as eu  # noqa: E402
 
 OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat-wake.path",
              "sage-heartbeat.timer"]
-CREATED_BY_CUTOVER = "its instance directory (its own, to write)"
+CREATED_BY_CUTOVER = ("its instance directory (its own, to write)", eu.WAKE_DOOR_ROW)   # made as it runs
 
 
 def _user(account: str, *args: str) -> List[str]:
@@ -108,7 +108,7 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
     if os.path.lexists(dest):
         why.append(f"{dest} already exists: it will not be written over")
     for r in rows:
-        if not r["ok"] and r["what"] != CREATED_BY_CUTOVER:
+        if not r["ok"] and (r["what"] not in CREATED_BY_CUTOVER or "no --seat-uid" in r["why"]):
             why.append(f"not reachable by the account: {r['what']} at {r['where']}" + (f" (needs: {r['fix']})" if r["fix"] else ""))
     if not grant_moved:
         why.append(f"hestia's grant for the being's home must name {dest} first; say so with --grant-moved")

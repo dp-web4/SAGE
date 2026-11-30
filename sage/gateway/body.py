@@ -546,7 +546,10 @@ def speak(text: str, timeout: float = SPEAK_TIMEOUT_S) -> Dict:
     import subprocess
     import tempfile
     if SPEAK_SOCKET:
-        got = _voice_service({"op": "speak", "text": text}, timeout + 15)
+        try:
+            got = _voice_service({"op": "speak", "text": text}, timeout + 15)
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"the body's voice service is not answering ({type(e).__name__})") from e
         if "error" in got:
             raise RuntimeError(str(got["error"]))
         return got

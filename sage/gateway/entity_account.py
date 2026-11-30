@@ -310,7 +310,9 @@ def apply(p: dict, registry: dict, registry_path: Path = REGISTRY, run: Callable
     run(["chmod", "0750", p["home"]])
     if reader:
         run(["usermod", "--append", "--groups", p["name"], reader])
-        did.append(f"{reader} joined group {p['name']} (read-only on the home; takes effect at {reader}'s next login)")
+        did.append(f"{reader} joined group {p['name']}: read on the home, and write where the entity's own units "
+                   f"open a place to its group (its wake door, its seat runner's socket). A process of {reader}'s "
+                   f"has the group only once started after this, so a running user manager needs a restart")
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     row = {"lct": p["lct"], "digest": p["digest"], "name": p["name"], "uid": p["uid"], "state": "live", "created": stamp}
     ents = [e for e in registry["entities"] if e.get("digest") != p["digest"]]
@@ -355,7 +357,8 @@ def main(argv=None) -> int:
     who.add_argument("--instance", help="a SAGE instance directory; its own record names the LCT")
     ap.add_argument("--alias", default="", help="the name the entity goes by (required to create)")
     ap.add_argument("--prefix", default="", help="this machine's convention prefix for the entity's kind, if any")
-    ap.add_argument("--reader", default="", help="an account to add to the entity's group, to read its home")
+    ap.add_argument("--reader", default="", help="an account to add to the entity's group: read on its home, and write where its own "
+                                                  "units open a place to the group (wake door, seat runner)")
     ap.add_argument("--hestia-home", default="", help="hestia's home; the uid is added to its caller map")
     ap.add_argument("--member", default="", help="the entity's hestia member id, for the caller map")
     ap.add_argument("--reach", action="append", default=[], help="a path the new uid must be able to read (repeatable)")
