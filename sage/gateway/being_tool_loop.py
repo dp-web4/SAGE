@@ -1172,6 +1172,32 @@ SERVER_CUT_RATIO = 0.75
 _TAIL_USER = "user"
 
 
+# A REPLY THAT RAN TO THE OUTPUT CAP REPEATING ITSELF (SAGE #275, pub 11-08..11-21). `looped` names identical
+# CALLS repeated; a generate that degenerates into one phrase until num_predict stops it set nothing. 19 such
+# cuts on pub-being in ten days (2-5 a day, 4-9% of beats), 17 of them one physical line, so a line count misses
+# them: 6 distinct words in 335; 11 in 998; 159 distinct word 8-grams in 1,518. Judged only on a reply the cap
+# cut, on the share of distinct 8-word sequences in its tail: prose and code sit near 1.0, these at 0.02-0.11.
+REPEAT_TAIL_WORDS = 600
+REPEAT_MIN_WORDS = 200
+REPEAT_DISTINCT_BELOW = 0.3
+
+
+def repeat_loop(text: str) -> Optional[dict]:
+    """{"words", "tail_ngrams", "distinct"} when `text`'s tail is mostly repeated 8-word sequences, else None."""
+    import re as _re
+    words = _re.findall(r"\w+", text or "")
+    if len(words) < REPEAT_MIN_WORDS:
+        return None
+    tail = [w.lower() for w in words[-REPEAT_TAIL_WORDS:]]
+    grams = [tuple(tail[i:i + 8]) for i in range(len(tail) - 7)]
+    if not grams:
+        return None
+    distinct = len(set(grams))
+    if distinct / len(grams) >= REPEAT_DISTINCT_BELOW:
+        return None
+    return {"words": len(words), "tail_ngrams": len(grams), "distinct": distinct}
+
+
 def _tail_kind(llm, msgs) -> Optional[str]:
     """None for a template whose prompt has the same parts whatever comes last (one anchor, as
     before); else whether the last message is a user turn (tools sent) or not (tools dropped)."""
@@ -1951,6 +1977,12 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
                  "attempts": [dict(a) for a in attempts]}
         if retry_cause:
             entry["retry_cause"] = retry_cause   # what the FIRST attempt hit; the counts above are the retry's
+        if raw.get("done_reason") == "length":
+            _rep = repeat_loop(" ".join([str(resp.get("content") or "")] + [
+                json.dumps((c.get("function") or {}).get("arguments"), default=str)
+                for c in (resp.get("tool_calls") or [])]))
+            if _rep:
+                entry["repeat_loop"] = _rep
         # WHAT WAS SENT, IN THE PREFLIGHT'S OWN UNITS (#582 part 2). Beside the server's count of the same
         # prompt it is a measured chars-per-token for this model on this being's real seed, which the next
         # beat's preflight calibrates from (heartbeat.measured_preflight_cpt). The phase's first generate
