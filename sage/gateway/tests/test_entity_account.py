@@ -289,3 +289,28 @@ def test_the_account_fact_holds_when_the_running_uid_has_no_entry(tmp_path, monk
     monkeypatch.setattr(pwd, "getpwuid", gone)
     said = st.account_state(h)
     assert "sage-77, UID 3000" in said and f"running as UID {os.geteuid()}." in said and "planned" not in said
+
+
+def test_a_named_user_acl_entry_counts_cut_by_the_mask():
+    acl = "user::rwx\nuser:3000:rwx\ngroup::r-x\nmask::r-x\nother::---\n"
+    assert ea.acl_bits("/x", 3000, getfacl=lambda p: acl) == 5                 # rwx cut to r-x by the mask
+    assert ea.acl_bits("/x", 3001, getfacl=lambda p: acl) == 0                 # another uid has no entry
+    assert ea.acl_bits("/x", 3000, getfacl=lambda p: "user::rwx\ngroup::r-x\nother::---\n") == 0
+    assert ea.acl_bits("/x", 3000, getfacl=lambda p: "user:3000:rw-   #effective:r--\nmask::r--\n") == 4
+
+    def missing(p):
+        raise OSError("no getfacl here")
+    assert ea.acl_bits("/x", 3000, getfacl=missing) == 0
+
+
+def test_a_path_closed_by_mode_and_opened_by_acl_is_reachable(tmp_path, monkeypatch):
+    shut = tmp_path / "body"
+    shut.mkdir(mode=0o750)
+    (shut / "gaze.json").write_text("{}")
+    os.chmod(shut / "gaze.json", 0o640)
+    t = str(tmp_path)
+    assert not ea.can_reach(str(shut / "gaze.json"), 3000, {3000}, os.R_OK | os.W_OK, below=t)[0]
+    monkeypatch.setattr(ea, "acl_bits", lambda path, uid, getfacl=None: 7 if path == str(shut) else 6)
+    assert ea.can_reach(str(shut / "gaze.json"), 3000, {3000}, os.R_OK | os.W_OK, below=t)[0]
+    monkeypatch.setattr(ea, "acl_bits", lambda path, uid, getfacl=None: 7 if path == str(shut) else 4)
+    assert not ea.can_reach(str(shut / "gaze.json"), 3000, {3000}, os.R_OK | os.W_OK, below=t)[0]   # read-only entry

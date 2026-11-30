@@ -56,3 +56,123 @@ new entity. Running the create line again re-enables the same account.
 Before the account exists, the beat and the run note say it is planned. Once the passwd entry carries the being's
 LCT digest, both say instead that the account exists, its name, uid and home, and which account the beat is
 running as at that moment. The account is found by the digest, never by a name written in the code.
+
+# Running as the account (#834, S4 groundwork)
+
+These pieces are in place ahead of the cutover. None of them moves the being or starts anything.
+
+## The code, read-only, outside the operator's home
+
+An entity is not in the operator's group, so it cannot read a checkout under the operator's home. It runs from a
+root-owned copy of one commit:
+
+    sudo bash sage/gateway/systemd/deploy_code.sh            # dry run
+    sudo bash sage/gateway/systemd/deploy_code.sh --apply    # /opt/sage/<commit>, and /opt/sage/current -> it
+    bash sage/gateway/systemd/deploy_code.sh --verify        # is `current` still that commit, file for file?
+    sudo bash sage/gateway/systemd/deploy_code.sh --rollback # `current` back to the previous deploy
+
+The copy holds the tracked files under `sage/` and no instance's own files. The daemon's release binary is copied
+to `bin/` when it has been built; `--verify` covers the commit's files (contents, modes and links), not that
+binary.
+
+Git never runs as root in this script. The checkout's config belongs to the operator's uid, and `git archive`
+runs filter commands that config names. Under `sudo`, every git command runs as the checkout's owner, and root
+only unpacks the stream.
+
+## Is the account ready to run a beat?
+
+    python3 sage/gateway/entity_units.py check --instance sage/instances/<being> --member <id> --model <model> --body-dir <dir>
+
+One line per thing a beat needs (code, interpreter, daemon binary, its instance directory, the body's directory,
+the memory server, hestia's socket, the model server). Each says whether the account's uid can reach it, where it
+is refused, and what would fix that. File reach is computed for the account's uid from mode bits, and from a
+named-user ACL entry where the mode bits refuse, so the answer is the being's and not the operator's. Exit 1
+while anything is blocked. Before the account exists, add `--alias <name>` and it answers for the account the
+setup script would make.
+
+## The body's directory
+
+The cortex and the beat share one directory (perception, gaze, presence log, wake marker). Both sides now read
+`SAGE_BODY_DIR`, and with it unset every path is where it was (`~/.sprout`). Before the cutover the machine sets
+that variable, for the cortex and for the being's units, to a directory that is not under the operator's home.
+
+## Its units
+
+    python3 sage/gateway/entity_units.py render  ...          # prints them
+    sudo python3 sage/gateway/entity_units.py install ... --apply
+
+`install` writes, owned by the account, `~/.config/sage/entity.conf` (the settings its units share) and its user
+units (beat, timer, daemon, memory server) under `~/.config/systemd/user`. As root's file it writes the cap on
+`user-<uid>.slice`, which is the sum of the units' measured caps. It does not enable linger, move the being's
+files, or stop the operator's units.
+
+Undo: delete the files it printed, then `sudo systemctl daemon-reload`.
+
+## The cutover (`entity_cutover.py`)
+
+    sudo python3 sage/gateway/entity_cutover.py --instance sage/instances/<being> --member <id> --model <model> \
+        --body-dir <dir> --hestia-socket <path> --operator <you> --stop sage-heartbeat.timer --stop sage-daemon.service --stop <memory unit>
+
+Without `--apply` it prints the steps and every reason it would refuse. With `--apply`, as root, it stops the
+operator's units for the being, moves its directory to `<home>/instance`, gives it to the account, leaves a link
+at the old path, enables linger, and starts the being's own units. If a step fails, the earlier steps are put
+back in reverse order. `--undo --apply` reverses a finished cutover.
+
+It refuses, before changing anything, unless the beat unit is at rest (a state it cannot read counts as
+running), while any readiness line is blocked, until the operator confirms hestia's home grant names the new
+path (`--grant-moved`), and until the operator acknowledges that the being's record is still in its directory
+(`--record-still-in-home`). After the operator's units are stopped it asks about the beat once more, and a beat
+found running stops the cutover before anything has moved.
+
+What undo does not restore: every file comes back owned by the operator's uid and primary group, so a file
+that had another owner before the cutover loses it, and the group-write bit the cutover added stays. The unit
+files written into the being's home stay too; nothing starts them.
+
+## Seat-approved runs execute as the account
+
+When a being asks a seat to run one of its files, the seat still reads the file and decides. Once the being's
+account has its runner up (`sage-seat-runner.service`, one of its own units), `seat_run_requests.py run` hands
+the approved file to it over a unix socket in the being's home, and the code runs as the being's uid.
+
+- The kernel names the caller on that socket. Only the seat uids the unit lists are served, and the being's own
+  uid is always refused, so it cannot approve its own request.
+- The seat sends the hash of the bytes it read. If the file has changed, nothing runs.
+- Only a regular file inside the being's directory can be named.
+- The runner reads the file once into a sealed in-memory copy, hashes that, and runs that. A swap of the file
+  after the read changes nothing that runs.
+- **Which path a run takes is decided by who owns the being's directory.** If the directory belongs to another
+  account, the run goes through that account's runner. If the runner refuses, is not listening, or cannot be
+  found, the seat's command stops with that reason. It never falls back to running the file as the seat. The
+  being cannot change who owns its directory, so it cannot send a run down the old path.
+- With `--scope` (the unit sets it) each run is its own systemd scope, stopped when the run ends, so a child
+  that detached ends with it.
+
+The rule all of this rests on: **no directory the operator owns is writable by a being.** The seat's own run
+path is taken only for a directory the seat's account owns, reached without a link at the instance path, and
+only for a file that account owns. If a being could write into an operator-owned directory, it could place a
+file there for the seat to run. The cutover's `chmod g+rwX` applies only inside the being's directory.
+
+Limits to know:
+- **The hash covers the approved file only.** The being's directory is on the import path, so the file can
+  import other modules from it that the seat never read. That was already so when the seat ran the file.
+- **The reply is the account's word.** The exit code and output come from a process of the being's account.
+  The seat did not watch the run.
+- **One run at a time.** A long run holds every other request until it ends, and a caller that connects and
+  sends nothing holds the line for ten seconds.
+
+The receipt the being gets says the run was "as your own account (<name>)".
+
+## To check by hand on the first real run
+
+No test executes under a second uid or calls systemd, so these are unproven until done once on a real machine:
+- the runner's sealed in-memory file still opens inside `systemd-run --user --scope` (the interpreter is given
+  `/proc/self/fd/N`);
+- `deploy_code.sh --apply` under `sudo`, where git runs as the checkout's owner through `runuser`;
+- `ps -u <name>` shows the beat, the daemon, the memory server and a seat-approved run under the being's uid.
+
+## Still ahead before the cutover can run
+
+- hestia's unix socket (hestia #1751) and the gate client connecting through it.
+- The being's files moved to `<home>/instance` and given to the account, in a gap between beats.
+- The body's directory moved out of the operator's home, with an ACL entry for the account.
+- Speech: the beat plays audio through the operator's sound session today, which another uid cannot reach.
