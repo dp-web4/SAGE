@@ -4495,7 +4495,7 @@ def recall_uptake(record: dict, results: list) -> dict:
             elif eff == "recall":
                 recalled += 1
             elif eff == "say" and getattr(env, "ok", False) and terms:
-                text = str(args.get("text") or "").lower()
+                text = str(args.get("text") if "text" in args else args.get("body") or "").lower()  # say reads body when text is absent
                 if any(t in text for t in terms):
                     reuse += 1
     out["uptake"] = {"opened": opened, "recalled": recalled, "lexical_reuse": reuse}

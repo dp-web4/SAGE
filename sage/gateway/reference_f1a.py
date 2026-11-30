@@ -2239,7 +2239,7 @@ class ReferenceF1aDispatcher:
         # and no start of a range, text mode is complete; the lone end_line is set aside and the receipt says so.
         if old and "end_line" in a and not any(k in a for k in ("start_line", "line", "old_line", "delete_lines")):
             env = self._do_memory_edit(BeingIntent(intent.effector, {k: v for k, v in a.items() if k != "end_line"}))
-            note = (f" (Your end_line {a.get('end_line')!r} was set aside: with no start_line it names no "
+            note = (f" (Your end_line {a.get('end_line')} was set aside: with no start_line it names no "
                     f"range, and old already says what to replace.)")
             if env.ok and isinstance(env.result, str):
                 env.result = env.result + note
