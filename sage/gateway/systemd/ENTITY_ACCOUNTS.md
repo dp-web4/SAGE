@@ -133,14 +133,25 @@ The move, and the cutover below, need the beat unit at rest. Do not wait for tha
 sound and by seat replies, a wake is always pending when a beat ends, and the next beat starts within the same
 second. On the pilot machine a watcher polling every two seconds found no gap in nine hours. Make the gap:
 
-1. Pause mesh wakes for the being: `python3 sage/scripts/seat_run_requests.py pause --minutes 60 --reason "<why>"`.
-   It prints a `SEAT_PAUSE_TOKEN`; keep it, because `resume` is refused without it.
+1. Pause the mesh wakes that answer the being. A pause covers one seat's conversation with one being, and the
+   script takes both from the environment (it has no `--instance`; with no conversation named it pauses
+   `cbp-claude`'s). Name them on the command, once for each seat whose wakes answer this being:
+
+       SAGE_INSTANCE=sage/instances/<being> SAGE_SEAT_CONV=<seat> python3 sage/scripts/seat_run_requests.py pause --minutes 60 --reason "<why>"
+
+   It prints `wakes paused for <seat>` and a `SEAT_PAUSE_TOKEN`. Check that the seat it names is the one you
+   meant before going on, and keep the token: `resume` is refused without it.
 2. Stop the unit that feeds wakes from the senses (the presence feeder). The being hears nothing until it is
    started again, so keep this short.
 3. Wait until `systemctl --user is-active sage-heartbeat.service` has said `inactive` for several seconds in a
-   row. A beat already running finishes first, and one queued wake may start one more.
+   row. A beat already running finishes first, and one queued wake may start one more. Other things can still
+   wake the being (its timer, a message from another being, a seat that was not paused), which is why this
+   step waits on the unit itself, and why the move and the cutover check the beat again before they change
+   anything.
 4. Do the move (it restarts the units named by `--stop`), then start the feeder if it is not running, and
-   `resume` with the token.
+   hand each paused conversation back with the same two names and its token:
+
+       SAGE_INSTANCE=sage/instances/<being> SAGE_SEAT_CONV=<seat> SEAT_PAUSE_TOKEN=<token> python3 sage/scripts/seat_run_requests.py resume
 
 If no gap comes, start the feeder and resume anyway, and change nothing.
 
