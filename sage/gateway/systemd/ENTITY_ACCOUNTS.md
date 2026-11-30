@@ -120,7 +120,10 @@ Both print their steps and change nothing without `--apply`, and both take `--un
   place after the move and needs to name it.
 
 - On the first real run, check both directions: the entity reads a file the cortex wrote, and the operator
-  reads a file the entity wrote.
+  reads a file the entity wrote. For the first, read `perception.json` as the entity, wait a second, and read it
+  again: the cortex replaces that file four times a second, so one read right after the grant proves nothing
+  about the files that follow. The cortex must be running the code from this change (restart it after
+  deploying), or its new files carry no entry for the entity.
 
 Both sides read `SAGE_BODY_DIR`; with it unset every path is where it was.
 

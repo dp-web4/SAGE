@@ -166,3 +166,52 @@ def test_the_command_prints_and_changes_nothing_without_apply(tmp_path, capsys):
     assert bm.main(["grant", "--dir", str(src), "--entity", me, "--operator", ""]) == 2      # the cortex's account is needed
     assert bm.main(["move", "--from", str(tmp_path / "absent"), "--to", str(dst), "--operator", me]) == 1
     assert "Not started. Nothing changed" in capsys.readouterr().out
+
+
+def test_no_writer_of_the_bodys_directory_leaves_a_0600_temp_file_for_the_replace():
+    """nomad on #880: a file made by mkstemp is 0600, and under the grant's default ACL that empties the mask, so
+    the being's entry does not apply. The cortex's perception write did this. Any mkstemp in the body's writers
+    must be followed by a chmod before its os.replace."""
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    files = sorted((root / "embodiment").glob("*.py")) + [root / "gateway" / n for n in ("body.py", "arousal.py", "being_join.py")]
+    seen = 0
+    for f in files:
+        src = f.read_text()
+        for m in re.finditer(r"tempfile\.mkstemp\(", src):
+            seen += 1
+            after = src[m.end():]
+            cut = after.find("os.replace(")
+            assert cut != -1, f"{f.name}: mkstemp with no os.replace after it"
+            assert re.search(r"\bos\.f?chmod\(", after[:cut]), f"{f.name}: mkstemp then os.replace with no chmod between"
+    assert seen >= 1                                                      # the cortex's perception write is one
+
+
+def test_a_file_written_the_way_the_cortex_writes_perception_is_not_left_0600(tmp_path):
+    import json
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=str(tmp_path))
+    assert os.fstat(fd).st_mode & 0o777 == 0o600                          # what mkstemp gives
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"at": 1}, f)
+    os.replace(tmp, tmp_path / "perception.json")
+    assert (tmp_path / "perception.json").stat().st_mode & 0o777 == 0o644
+    src = (__import__("pathlib").Path(__file__).resolve().parents[2] / "embodiment" / "visual_cortex.py").read_text()
+    emit = src[src.index("def _emit("):src.index("def _sense_blind(")]
+    assert emit.index("os.fchmod(fd, 0o644)") < emit.index("os.fdopen(fd")  # set before anything is written
+
+
+def test_the_grant_refuses_a_directory_the_named_operator_does_not_own(tmp_path, monkeypatch):
+    import pwd
+    me = pwd.getpwuid(os.getuid())
+    real = tmp_path / "body"
+    real.mkdir()
+    os.chmod(tmp_path, 0o755)
+    other = pwd.struct_passwd(("someone-else", "x", me.pw_uid + 1, me.pw_gid, "", "/nonexistent", ""))
+    real_getpwnam = pwd.getpwnam
+    monkeypatch.setattr(pwd, "getpwnam", lambda n: other if n == "someone-else" else real_getpwnam(n))
+    why = bm.grant_refusals(str(real), me.pw_name, "someone-else")
+    assert any("is not owned by someone-else" in w for w in why)
+    assert not any("not owned" in w for w in bm.grant_refusals(str(real), me.pw_name, me.pw_name))

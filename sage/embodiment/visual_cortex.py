@@ -721,6 +721,11 @@ class VisualCortex:
             state["eyes_resting"] = list(self.resting)   # closed by the body's config, not dark
         os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE_PATH))
+        # mkstemp makes the file 0600. Under a default ACL (the body's directory granted to a being's account,
+        # SAGE #834) the mask is taken from that mode and comes out empty, so the being's entry would not apply
+        # and it would read its senses as offline, four times a second, with nothing logged (nomad on #880).
+        # Setting the mode sets the mask; who may enter the directory is still the directory's own mode and ACL.
+        os.fchmod(fd, 0o644)
         with os.fdopen(fd, "w") as f:
             json.dump(state, f)
         os.replace(tmp, STATE_PATH)  # atomic

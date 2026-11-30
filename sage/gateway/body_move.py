@@ -120,8 +120,9 @@ def grant_steps(directory: str, entity: str, operator: str) -> List[dict]:
     THE DEFAULT IS SET ON EVERY DIRECTORY, not only the top one (nomad): a file created later in an existing
     subdirectory takes that subdirectory's default.
     A WRITER THAT CREATES ITS FILE 0600 DEFEATS THIS: under a default ACL the mask comes from the create mode, so
-    a tempfile.mkstemp file gets mask --- and neither named entry applies. The body's writers open their temp
-    files with the ordinary mode today. One changed to mkstemp must chmod before the replace.
+    a tempfile.mkstemp file gets mask --- and neither named entry applies. The cortex's perception write used
+    mkstemp and now sets the mode before it writes; the other writers open their temp files with the ordinary
+    mode. test_body_move.py scans the body's writers so a new mkstemp without a chmod fails there.
     """
     acl = f"u:{entity}:rwX"
     both = f"u:{entity}:rwX,u:{operator}:rwX,m::rwX"
@@ -147,7 +148,11 @@ def grant_refusals(directory: str, entity: str, operator: str = "") -> List[str]
     if operator:
         try:
             import pwd
-            pwd.getpwnam(operator)
+            op_uid = pwd.getpwnam(operator).pw_uid
+            if not why and os.stat(directory).st_uid != op_uid:
+                # The access entries leave the operator out because the operator owns the directory.
+                why.append(f"{directory} is not owned by {operator}: the grant gives the operator no entry of its "
+                           f"own on existing files, on the grounds that it owns them")
         except KeyError:
             why.append(f"no account named {operator}")
     if shutil.which("setfacl") is None:
