@@ -101,20 +101,26 @@ The cortex and the beat share one directory (perception, gaze, presence log, wak
 place of the machine's, and the old path stays as a link:
 
     sudo python3 sage/gateway/body_move.py move --from ~/.sprout --to /var/lib/sage/body --operator <you> --stop <cortex unit> --stop <presence unit>
-    sudo python3 sage/gateway/body_move.py grant --dir /var/lib/sage/body --entity <name>
+    sudo python3 sage/gateway/body_move.py grant --dir /var/lib/sage/body --entity <name> --operator <you>
 
 Both print their steps and change nothing without `--apply`, and both take `--undo`.
 
 - **`move`** renames the directory (same filesystem only, so open files stay the same files), keeps it the
   operator's at `0750`, and leaves a link at the old path. Everything the operator's account runs keeps working
   through the link, so none of its units change. `--stop` names the units that write the directory; they are
-  stopped for the moment between the rename and the link.
-- **`grant`** gives one entity's account read, write and traverse by ACL, with a default entry so files created
-  later carry it. The entity joins no group of the operator's. It refuses a directory that still sits under
+  stopped for the moment between the rename and the link. A move with no `--stop` is refused unless you pass
+  `--nothing-writes-it`: a writer that runs in that moment recreates the old path, the link step then fails,
+  and the move is put back.
+- **`grant`** gives one entity's account read, write and traverse by ACL. Default entries on every directory
+  name both the entity and the operator, so a file either side creates later is readable by the other. (The
+  being writes by temp file and replace, so its files are new files it owns.) The entity joins no group of the operator's. It refuses a directory that still sits under
   one closed to others, since the entity could not reach it there.
 - The being's units are then rendered with `--body-dir /var/lib/sage/body`.
 - A gate grant that names the old path by its spelling (for example a seat's `~/.sprout`) resolves to the new
   place after the move and needs to name it.
+
+- On the first real run, check both directions: the entity reads a file the cortex wrote, and the operator
+  reads a file the entity wrote.
 
 Both sides read `SAGE_BODY_DIR`; with it unset every path is where it was.
 
