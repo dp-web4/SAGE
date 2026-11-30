@@ -1147,6 +1147,27 @@ def uncounted_chars(tools, act_form: str = "native") -> int:
 IMAGE_TOKENS = 591
 
 
+def prompt_images(msgs) -> int:
+    """How many images a message list carries (what `preflight_tokens` charges IMAGE_TOKENS for)."""
+    return sum(len(m.get("images") or ()) for m in msgs if isinstance(m, dict))
+
+
+def text_tokens(prompt_eval_count, images) -> Optional[int]:
+    """The server's count of a prompt less its images: the tokens its TEXT cost, or None if nothing is left.
+
+    CALIBRATION IS OF TEXT, BECAUSE THE PREFLIGHT CHARGES IMAGES ON TOP (Nova, post-merge on SAGE #850).
+    A ratio learned as text chars / WHOLE count already holds the images in its denominator; dividing a
+    seed's chars by it and then adding IMAGE_TOKENS per image charges them twice. Nova's fixture: 20,000
+    chars, two images, a whole count of 7,000, estimated at 8,399 against a send line of 7,936, so the
+    seed was refused and its pictures withheld though it fit. Taken out here, a seed shaped like the
+    sample estimates back to the server's own count (chars / (chars / text) + images * IMAGE_TOKENS)."""
+    try:
+        t = int(prompt_eval_count) - int(images or 0) * IMAGE_TOKENS
+    except (TypeError, ValueError):
+        return None
+    return t if t > 0 else None
+
+
 def preflight_tokens(msgs, uncounted: int, llm) -> float:
     """The step-1 preflight's estimate of a prompt with no server count yet: whole prompt over this
     model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN.
@@ -1154,9 +1175,10 @@ def preflight_tokens(msgs, uncounted: int, llm) -> float:
     AN IMAGE IS PROMPT TOO. `_convo_chars` counts text and tool arguments, so a seed carrying images
     estimated the same with or without them: Nova on SAGE #850 measured 7,900 tokens either way for a
     seed with two, at num_ctx 8,192, where the images add ~1,182. Each attached image is charged
-    IMAGE_TOKENS here, so the whole-seed fitter sees them; the server's count anchors every later step."""
-    images = sum(len(m.get("images") or ()) for m in msgs if isinstance(m, dict))
-    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm) + images * IMAGE_TOKENS
+    IMAGE_TOKENS here, so the whole-seed fitter sees them; the server's count anchors every later step.
+    The ratio it divides by is therefore a TEXT ratio: both calibrators take the images out of the
+    server's count first (text_tokens)."""
+    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm) + prompt_images(msgs) * IMAGE_TOKENS
 
 
 def preflight_refuses(est: float, num_ctx) -> bool:
@@ -1973,6 +1995,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
                 and not retried and not response_from_json_act
                 and not generates and _tail in (None, _TAIL_USER)):
             entry["prompt_chars"] = _convo_chars(msgs) + uncounted
+            # the images in that same count, so calibration can take them out (text_tokens; Nova on #850)
+            entry["prompt_images"] = prompt_images(msgs)
         if _server_cut:
             entry["server_cut"] = _server_cut
             entry["window_full"] = "server_cut"

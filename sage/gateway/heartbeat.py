@@ -1783,7 +1783,7 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
     """{"value": float|None, "samples": n, "rejected": n, "min": .., "median": ..} from this being's own
     recent beats on `model`: explore's first generate, with prompt_chars and a whole server count. None below
     MEASURED_CPT_MIN_SAMPLES, and the caller keeps the declared or default ratio (`prior`)."""
-    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN, text_tokens
     out = {"value": None, "samples": 0, "rejected": 0}
     path = Path(instance) / "heartbeats.jsonl"
     try:
@@ -1809,7 +1809,21 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
         chars, toks = g.get("prompt_chars"), g.get("prompt_eval_count")
         if not (isinstance(chars, int) and isinstance(toks, int) and toks > 0) or g.get("server_cut"):
             continue
-        ratio = chars / toks
+        # A TEXT RATIO: the images in that count are taken out (text_tokens; Nova, post-merge on #850).
+        # Samples from before step 1 recorded `prompt_images` fall back to the record's `images_attached`,
+        # which counts the images on that same seed. A record that shows frames but neither count is not
+        # guessed at: it is rejected, since its images may be inside the count.
+        imgs = g.get("prompt_images")
+        if imgs is None:
+            imgs = r.get("images_attached")
+        if imgs is None and r.get("frames"):
+            out["rejected"] += 1
+            continue
+        text = text_tokens(toks, imgs if isinstance(imgs, int) and not isinstance(imgs, bool) else 0)
+        if text is None:
+            out["rejected"] += 1
+            continue
+        ratio = chars / text
         ctx = r.get("num_ctx")
         if (not 1.5 <= ratio <= 8.0
                 or (prior and ratio > prior * MEASURED_CPT_MAX_OVER_PRIOR)
@@ -1913,7 +1927,7 @@ def probe_seed_count(llm, msgs, tools, *, num_ctx, prior: float = None, act_form
     else "error"; none of them says anything about the seed, and none sets a value."""
     import socket
     import urllib.error
-    from sage.gateway.being_tool_loop import _convo_chars, uncounted_chars
+    from sage.gateway.being_tool_loop import _convo_chars, uncounted_chars, prompt_images, text_tokens
     out = {"result": None}
     if act_form == "json":
         out["result"] = "skipped_json_form"       # the JSON form sends another prompt shape (see #774)
@@ -1977,8 +1991,15 @@ def probe_seed_count(llm, msgs, tools, *, num_ctx, prior: float = None, act_form
     if not isinstance(toks, int) or isinstance(toks, bool) or toks <= 0:
         out["result"] = "no_count"
         return out
-    ratio = chars / toks
-    out.update(prompt_eval_count=toks, ratio=round(ratio, 3))
+    # a TEXT ratio, as measured_preflight_cpt's: the seed's images are out of the count (Nova, post-merge #850)
+    imgs = prompt_images(msgs)
+    out.update(prompt_eval_count=toks, prompt_images=imgs)
+    text = text_tokens(toks, imgs)
+    if text is None:
+        out["result"] = "implausible"
+        return out
+    ratio = chars / text
+    out["ratio"] = round(ratio, 3)
     if not 1.5 <= ratio <= 8.0 or (prior and ratio > prior * MEASURED_CPT_MAX_OVER_PRIOR):
         out["result"] = "implausible"
         return out
@@ -4747,8 +4768,10 @@ def looked_file_paths(last: Optional[dict], instance: Path) -> list:
         for t in (rec or {}).get("trace") or [] if isinstance(rec, dict) else []:
             if not (isinstance(t, dict) and t.get("effector") == "memory_read" and t.get("ok")):
                 continue
-            rel = str(t.get("looked") or "").strip()
-            if not rel or Path(rel).is_absolute():
+            # BYTE FOR BYTE, never trimmed: " image.png" is a valid name and a different file from
+            # "image.png" (Nova, post-merge on #850: a trimmed red " image.png" rode as a blue "image.png").
+            rel = t.get("looked")
+            if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
                 continue
             try:
                 p = (home / rel).resolve()
