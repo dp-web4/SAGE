@@ -5205,7 +5205,17 @@ def _record_line(i, e) -> str:
         verdict = "failed, and nothing said why (a harness defect, not something you did)"
     else:
         verdict = ("error " + str(e.error))[:200]
-    return f"- {i.effector} {json.dumps(i.args, default=str)[:200]} -> {verdict}"
+    # A CUT ARGUMENT MUST SAY IT WAS CUT. Measured on cbp-being 2026-11-30 01:53Z: a settle was
+    # refused ("evidence holds at most 200 characters") and retried at once, and the retry landed.
+    # The refused call's args, cut at 200 inside the answer string, ran straight into its verdict:
+    # `"answer": "0.3635 (approximately 0.36, which -> error evidence holds at most ...`. Reflect
+    # quoted that whole run to the seat as the entry's stored answer, said the entry "does NOT
+    # match", and promised the settle it had already made. 91 such splices sit in its journal and
+    # todo files since October. An ellipsis and a closed brace mark where the call's text stops.
+    args = json.dumps(i.args, default=str)
+    if len(args) > 200:
+        args = args[:200] + "…(cut)}"
+    return f"- {i.effector} {args} -> {verdict}"
 
 
 REFLECT_SYSTEM = HEAD + " " + STEPS + """
