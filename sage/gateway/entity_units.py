@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""The units a being runs as itself, and whether its account can reach what they need (SAGE #834, S4 groundwork).
+
+Once a being has an account (entity_account.py), its beat, daemon and memory server become user units under its
+own user manager, started from a read-only code deploy outside the operator's home. This file renders those
+units from the account's own passwd entry, and checks, before anything is moved, that the account's uid can
+reach each thing a beat needs. It changes nothing unless `install` is run as root with --apply.
+
+    python3 sage/gateway/entity_units.py check   --instance <dir> --member <id> --model <m>
+    python3 sage/gateway/entity_units.py render  --instance <dir> --member <id> --model <m>      # prints the units
+    sudo python3 sage/gateway/entity_units.py install --instance <dir> --member <id> --model <m> --apply
+
+No path is spelled twice: the home is the account's pw_dir, the code is CODE_ROOT's `current` link, the body's
+directory and the endpoints are the machine's, given once on the command line and written into one environment
+file the units share. `install` writes unit files and the slice cap and stops there. It does not move the being's
+files, enable linger, or stop the operator's units: that cutover is a later slice, in a gap between beats.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Dict, List, Tuple
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from sage.gateway import entity_account as ea  # noqa: E402
+
+CODE_ROOT = "/opt/sage"
+PYTHON = "/usr/bin/python3"
+BEAT_TIMEOUT_S = 1500
+#: Per-unit caps, from sage/gateway/systemd/caps (measured on Sprout 2026-11-28). The slice cap is their sum: it
+#: bounds everything the being's account runs, its own jobs included, and no unit alone can spend it all.
+CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256, 400)}
+TASKS_MAX = 64
+
+
+def _caps(unit: str) -> str:
+    high, mx = CAPS[unit]
+    return (f"MemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nMemorySwapMax={64 if mx < 1000 else 256}M\n"
+            f"TasksMax={TASKS_MAX}\n")
+
+
+def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
+           model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "") -> dict:
+    """Every path and name the units use, derived from the account. `acct` is a passwd entry."""
+    code = code or os.path.join(CODE_ROOT, "current")
+    home = acct.pw_dir
+    return {"name": acct.pw_name, "uid": acct.pw_uid, "home": home, "member": member, "model": model,
+            "machine": machine or socket.gethostname(), "code": code, "python": PYTHON,
+            "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
+            "model_url": model_url, "membot_dir": membot_dir or os.path.join(code, "membot"),
+            "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
+            "unit_dir": os.path.join(home, ".config", "systemd", "user"),
+            "slice_dropin": f"/etc/systemd/system/user-{acct.pw_uid}.slice.d/50-sage-caps.conf"}
+
+
+def render(lay: dict) -> Dict[str, str]:
+    """{path: text} for the environment file, the user units, and root's slice drop-in."""
+    L = lay
+    env = [f"HOME={L['home']}", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1",
+           f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={BEAT_TIMEOUT_S}",
+           f"SAGE_MACHINE={L['machine']}", f"SAGE_MODEL={L['model']}", f"SAGE_BEING_INSTANCE={L['instance']}",
+           f"OLLAMA_HOST={L['model_url']}"]
+    if L["hestia_socket"]:
+        env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
+    head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
+            f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
+    u = L["unit_dir"]
+    out = {L["env_file"]: head + "\n".join(env) + "\n"}
+    out[os.path.join(u, "sage-heartbeat.service")] = head + f"""[Unit]
+Description=SAGE being heartbeat ({L['member']}): one governed exploration beat
+After=membot.service
+Wants=membot.service
+
+[Service]
+Type=oneshot
+WorkingDirectory={L['code']}
+EnvironmentFile={L['env_file']}
+ExecStart={L['python']} -m sage.gateway.heartbeat --member {L['member']} --model {L['model']} --instance {L['instance']} --max-steps 8
+TimeoutStartSec={BEAT_TIMEOUT_S}
+StandardOutput=append:{L['instance']}/heartbeat.log
+StandardError=inherit
+{_caps('sage-heartbeat')}"""
+    out[os.path.join(u, "sage-heartbeat.timer")] = head + """[Unit]
+Description=SAGE being heartbeat after 30 minutes of inactivity
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=30min
+RandomizedDelaySec=2min
+Persistent=false
+Unit=sage-heartbeat.service
+
+[Install]
+WantedBy=timers.target
+"""
+    out[os.path.join(u, "sage-daemon.service")] = head + f"""[Unit]
+Description=SAGE daemon ({L['member']})
+
+[Service]
+Type=simple
+WorkingDirectory={L['code']}
+EnvironmentFile={L['env_file']}
+Environment=SAGE_EXPERIENCE_PATH={L['instance']}/experience_buffer_rs.jsonl
+Environment=SAGE_TRUST_PATH={L['instance']}/peer_trust_rs.json
+Environment=SAGE_CHAT_HISTORY_PATH={L['instance']}/chat_history.jsonl
+ExecStart={L['code']}/bin/sage-daemon
+Restart=on-failure
+RestartSec=30
+{_caps('sage-daemon')}
+[Install]
+WantedBy=default.target
+"""
+    out[os.path.join(u, "membot.service")] = head + f"""[Unit]
+Description=Memory server for {L['member']} (its own cartridges, in its home)
+
+[Service]
+Type=simple
+WorkingDirectory={L['home']}/membot
+EnvironmentFile={L['env_file']}
+Environment=MEMBOT_EMBED_BACKEND=auto
+ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --port 8010 --writable --mount {L['member']}
+Restart=on-failure
+RestartSec=5
+{_caps('membot')}
+[Install]
+WantedBy=default.target
+"""
+    high, mx = (sum(v[i] for v in CAPS.values()) for i in (0, 1))
+    out[L["slice_dropin"]] = (f"# Everything {L['name']} (uid {L['uid']}) runs, together: the sum of its units' caps (SAGE #834).\n"
+                              f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={TASKS_MAX * 4}\n")
+    return out
+
+
+def _tcp(url: str) -> Tuple[bool, str]:
+    u = urlparse(url)
+    try:
+        with socket.create_connection((u.hostname or "127.0.0.1", u.port or 80), timeout=3):
+            return True, ""
+    except OSError as e:
+        return False, str(e)
+
+
+def readiness(lay: dict) -> List[dict]:
+    """One row per thing a beat needs: what it is, where, and whether the account's uid can reach it now.
+
+    File reach is computed from mode bits for the account's uid and its one group (entity_account.can_reach), so
+    it answers for the being and not for whoever runs the check. A loopback endpoint answers any local uid, so
+    it is only tried.
+    """
+    uid, gids = lay["uid"], {lay["uid"]}
+    rows = []
+
+    def path(what, p, want=os.R_OK, fix=""):
+        ok, why = ea.can_reach(p, uid, gids, want)
+        rows.append({"what": what, "where": p, "ok": ok, "why": why, "fix": "" if ok else fix})
+
+    path("the code it runs", os.path.join(lay["code"], "sage", "gateway", "heartbeat.py"),
+         fix="deploy the code read-only outside the operator's home (deploy_code.sh)")
+    path("the interpreter", lay["python"], os.R_OK | os.X_OK)
+    path("the daemon binary", os.path.join(lay["code"], "bin", "sage-daemon"), os.R_OK | os.X_OK,
+         fix="deploy_code.sh copies it when the release build exists")
+    path("its instance directory (its own, to write)", lay["instance"], os.R_OK | os.W_OK,
+         fix="the cutover moves the being's files here and gives them to the account")
+    path("the body's perception (read)", os.path.join(lay["body_dir"], "perception.json"),
+         fix="set SAGE_BODY_DIR for the cortex to a directory outside the operator's home")
+    path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
+         fix="a group for the body's directory that the account is in, or a body API")
+    path("the memory server's code", os.path.join(lay["membot_dir"], "membot_server.py"),
+         fix="deploy membot read-only beside the SAGE code")
+    if lay["hestia_socket"]:
+        path("hestia's socket (it is known there by its uid)", lay["hestia_socket"], os.R_OK | os.W_OK,
+             fix="hestia serve --unix, and the uid in hestia's caller map (setup_entity_user.sh --hestia-home)")
+    else:
+        rows.append({"what": "hestia's socket (it is known there by its uid)", "where": "(none given)", "ok": False,
+                     "why": "no --hestia-socket: over TCP hestia cannot tell which uid is calling",
+                     "fix": "hestia serve --unix, then pass --hestia-socket"})
+    ok, why = _tcp(lay["model_url"])
+    rows.append({"what": "the model server", "where": lay["model_url"], "ok": ok, "why": why,
+                 "fix": "" if ok else "start the model server"})
+    return rows
+
+
+def describe(rows: List[dict]) -> str:
+    out = []
+    for r in rows:
+        out.append(f"{'ok     ' if r['ok'] else 'BLOCKED'}  {r['what']}: {r['where']}")
+        if not r["ok"]:
+            out.append(f"         refused at {r['why']}")
+            if r["fix"]:
+                out.append(f"         needs: {r['fix']}")
+    n = sum(not r["ok"] for r in rows)
+    out.append(f"\n{n} of {len(rows)} blocked." if n else f"\nAll {len(rows)} reachable by the account.")
+    return "\n".join(out)
+
+
+def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
+    """Write the rendered files: the being's under its home and owned by it, the slice drop-in root's."""
+    did = []
+    for path, text in files.items():
+        mine = path.startswith(lay["home"] + os.sep)
+        p = Path(path)
+        made = [d for d in reversed(p.parents) if not d.exists()]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        os.chmod(p, 0o644)
+        if mine:
+            for d in made + [p]:
+                chown(d, lay["uid"], lay["uid"])
+        did.append(path)
+    return did
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Units for a being that runs as its own account (SAGE #834 S4).")
+    ap.add_argument("verb", choices=("check", "render", "install"))
+    ap.add_argument("--instance", required=True, help="the being's instance directory today; its record names the LCT")
+    ap.add_argument("--member", required=True, help="the being's hestia member id")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--body-dir", default=os.environ.get("SAGE_BODY_DIR", ""), help="the machine body's directory")
+    ap.add_argument("--code", default="", help=f"the read-only code deploy (default {CODE_ROOT}/current)")
+    ap.add_argument("--hestia-socket", default="")
+    ap.add_argument("--model-url", default="http://127.0.0.1:11434")
+    ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args(argv)
+    lct = ea.instance_lct(a.instance)
+    acct = ea.find_account(lct)
+    if acct is None:
+        print(f"no account is made for {lct or a.instance} yet: run setup_entity_user.sh first", file=sys.stderr)
+        return 2
+    if not a.body_dir:
+        print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes", file=sys.stderr)
+        return 2
+    lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir)
+    if a.verb == "check":
+        rows = readiness(lay)
+        print(describe(rows))
+        return 0 if all(r["ok"] for r in rows) else 1
+    files = render(lay)
+    if a.verb == "render" or not a.apply:
+        for path, text in files.items():
+            print(f"### {path}\n{text}")
+        if a.verb == "install":
+            print("dry run: nothing written. Add --apply (as root).")
+        return 0
+    if os.geteuid() != 0:
+        print("run with sudo: the slice cap is root's file", file=sys.stderr)
+        return 1
+    for path in install(files, lay):
+        print("wrote " + path)
+    print("Nothing was started, moved or enabled.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -56,3 +56,55 @@ new entity. Running the create line again re-enables the same account.
 Before the account exists, the beat and the run note say it is planned. Once the passwd entry carries the being's
 LCT digest, both say instead that the account exists, its name, uid and home, and which account the beat is
 running as at that moment. The account is found by the digest, never by a name written in the code.
+
+# Running as the account (#834, S4 groundwork)
+
+These pieces are in place ahead of the cutover. None of them moves the being or starts anything.
+
+## The code, read-only, outside the operator's home
+
+An entity is not in the operator's group, so it cannot read a checkout under the operator's home. It runs from a
+root-owned copy of one commit:
+
+    sudo bash sage/gateway/systemd/deploy_code.sh            # dry run
+    sudo bash sage/gateway/systemd/deploy_code.sh --apply    # /opt/sage/<commit>, and /opt/sage/current -> it
+    bash sage/gateway/systemd/deploy_code.sh --verify        # is `current` still that commit, file for file?
+    sudo bash sage/gateway/systemd/deploy_code.sh --rollback # `current` back to the previous deploy
+
+The copy holds the tracked files under `sage/` and no instance's own files. The daemon's release binary is copied
+to `bin/` when it has been built; `--verify` covers the commit's files, not that binary.
+
+## Is the account ready to run a beat?
+
+    python3 sage/gateway/entity_units.py check --instance sage/instances/<being> --member <id> --model <model> --body-dir <dir>
+
+One line per thing a beat needs (code, interpreter, daemon binary, its instance directory, the body's directory,
+the memory server, hestia's socket, the model server). Each says whether the account's uid can reach it, where it
+is refused, and what would fix that. File reach is computed for the account's uid from mode bits, so the answer is
+the being's and not the operator's. ACLs are not read. Exit 1 while anything is blocked.
+
+## The body's directory
+
+The cortex and the beat share one directory (perception, gaze, presence log, wake marker). Both sides now read
+`SAGE_BODY_DIR`, and with it unset every path is where it was (`~/.sprout`). Before the cutover the machine sets
+that variable, for the cortex and for the being's units, to a directory that is not under the operator's home.
+
+## Its units
+
+    python3 sage/gateway/entity_units.py render  ...          # prints them
+    sudo python3 sage/gateway/entity_units.py install ... --apply
+
+`install` writes, owned by the account, `~/.config/sage/entity.conf` (the settings its units share) and its user
+units (beat, timer, daemon, memory server) under `~/.config/systemd/user`. As root's file it writes the cap on
+`user-<uid>.slice`, which is the sum of the units' measured caps. It does not enable linger, move the being's
+files, or stop the operator's units.
+
+Undo: delete the files it printed, then `sudo systemctl daemon-reload`.
+
+## Still ahead, in the cutover slice
+
+- hestia's unix socket (hestia #1751) and the gate client connecting through it.
+- The being's files moved to `<home>/instance` and given to the account, in a gap between beats.
+- The body's directory moved and shared by a group of its own.
+- Speech: the beat plays audio through the operator's sound session today, which another uid cannot reach.
+- Seat-approved runs executing as the account.
