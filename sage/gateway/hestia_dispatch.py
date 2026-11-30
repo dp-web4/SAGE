@@ -475,7 +475,10 @@ class HestiaF1aDispatcher:
                  # game_stepper); both composition sites carry it, so judged == run.
                  game_stepper: Optional[str] = None,
                  # instance.json camera_source; "cortex" = frames from the running cortex (look.py)
-                 camera_source: Optional[str] = None):
+                 camera_source: Optional[str] = None,
+                 # () -> None when the being's model reads images, else why not (heartbeat.image_refusal_for).
+                 # memory_read of a picture promises it only when this says yes (cbp-being, 2026-11-30).
+                 image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.plugin_id = plugin_id
         self.game_stepper = game_stepper
         self.camera_source = camera_source
@@ -518,7 +521,8 @@ class HestiaF1aDispatcher:
         self._mcp_factory = mcp_factory or _Mcp
         self._local = ReferenceF1aDispatcher(
             memory_root=memory_root,
-            witness_fn=make_hestia_witness_fn(plugin_id, endpoint) if mcp_factory is None else None)
+            witness_fn=make_hestia_witness_fn(plugin_id, endpoint) if mcp_factory is None else None,
+            image_refusal=image_refusal)
         self._c = None
         self._session_id: Optional[str] = None
 

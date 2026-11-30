@@ -159,7 +159,8 @@ def lookable_kind(p: Path) -> str:
     return ""
 
 
-def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False) -> str:
+def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False,
+                 cannot_show: Optional[str] = None) -> str:
     try:
         st = p.stat()
         when = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%MZ")
@@ -173,7 +174,10 @@ def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False) -> str:
     # afternoon asking dp for an image channel binding so the picture could go somewhere. Its model
     # reads images; nothing ever showed it a file it had made. A read of a still image in the home
     # is now the request to see that file, the way `camera` is the request to see the room.
-    if in_home and lookable_kind(p):
+    if in_home and lookable_kind(p) and cannot_show:
+        line += (f" It will NOT be shown to you as a picture: {cannot_show}. Nothing about what it "
+                 "shows is known from this read, and reading it again will not change that.")
+    elif in_home and lookable_kind(p):
         line += (" You see images as pictures, not as bytes, so because you read it, this file is "
                  "attached to your NEXT beat as a picture you can look at. It will be named there as "
                  "a file you read, not as a look through your eyes.")
@@ -1445,8 +1449,12 @@ class ReferenceF1aDispatcher:
     def __init__(self, memory_root: str,
                  witness_log: Optional[str] = None,
                  witness_fn: Optional[Callable[[str], str]] = None,
-                 max_read_chars: int = 8000):
+                 max_read_chars: int = 8000,
+                 image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.memory_root = Path(memory_root).resolve()
+        # () -> None if the being's model reads images, else the reason it does not (or that nobody
+        # could say). None here = not known to this dispatcher: the read promises, as before.
+        self.image_refusal = image_refusal
         self.witness_log = Path(witness_log) if witness_log else self.memory_root / "witness_log.jsonl"
         self._witness_fn = witness_fn  # optional real hestia witness: (event) -> witness_id
         self.max_read_chars = max_read_chars
@@ -2027,8 +2035,19 @@ class ReferenceF1aDispatcher:
         kind = _binary_kind(p)
         if kind:
             in_home = p == self.memory_root or self.memory_root in p.parents
-            looked = str(p.relative_to(self.memory_root)) if in_home and lookable_kind(p) else None
-            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home), looked=looked,
+            # THE PROMISE IS MADE ONLY IF IT CAN BE KEPT (cbp-being, 2026-11-30 09:06Z): its read of its
+            # own png was told "attached to your NEXT beat", and the next beat withheld it because the
+            # model server lists no vision for its model. A read that cannot ride says so now.
+            refusal = None
+            if in_home and lookable_kind(p) and self.image_refusal is not None:
+                try:
+                    refusal = self.image_refusal()
+                except Exception as e:
+                    refusal = f"whether your model reads images could not be checked ({type(e).__name__})"
+            looked = (str(p.relative_to(self.memory_root))
+                      if in_home and lookable_kind(p) and not refusal else None)
+            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home,
+                                                               cannot_show=refusal), looked=looked,
                                   witness_id=self._witness(f"memory_read {p.name} (binary: {kind})"))
         whole = p.read_text(errors="replace")
         if not whole:

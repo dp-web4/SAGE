@@ -5007,6 +5007,22 @@ def model_reads_images(model: str, host: Optional[str] = None, timeout: float = 
     return False
 
 
+def image_refusal_for(model: str, reads=None) -> Optional[str]:
+    """None when `model` reads images, else why a picture it reads cannot be shown to it: memory_read's
+    question before it promises a file "attached to your NEXT beat" (cbp-being, 2026-11-30 09:06Z: promised,
+    then withheld one beat later with "your model cannot read images").
+
+    Only a DEFINITE no refuses. An unanswered question (a busy server; model_reads_images's _VISION_UNKNOWN) is
+    not a fact about the model: the read keeps its promise, and the next beat asks again and, if it still cannot
+    attach the picture, says why (vision_withheld_why)."""
+    if (reads or model_reads_images)(model):
+        return None
+    if reads is None and model in _VISION_UNKNOWN:
+        return None
+    return (f"the model server lists no vision for your model ({model}), and a picture is only ever shown "
+            f"to a model it says reads images")
+
+
 def vision_withheld_why(model: str) -> str:
     """Why a frame was not attached when model_reads_images said no: a fact about the model, or that the question
     went unanswered."""
