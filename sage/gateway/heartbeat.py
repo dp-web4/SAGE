@@ -5168,13 +5168,53 @@ def _script_exit(i, e):
     return None
 
 
+# A CLEAN RUN'S STDOUT KEEPS ITS END, AND SAYS WHERE IT WAS CUT. Measured 2026-11-30 on
+# cbp-being: scratch/power-iter-drops.py exited 0 with 2,912 chars of stdout, 20 lines
+# "rates[i] = ..." rising 0.1662 -> 0.3587 and then a summary line. The JSON-head cut above
+# spent ~100 of its 240 chars on "script"/"files"/"exit" keys and stopped at "rates[5] = …".
+# Four beats in a row journaled "rates[5]=..." and the 02:01Z beat concluded the rate was
+# "~0.27-0.28, slower than 0.36": the mean of rates[1..4], the only rows it was shown. A script
+# prints its conclusion LAST, so a head-only cut drops exactly the lines a run is for.
+RECORD_STDOUT_HEAD = 100
+RECORD_STDOUT_TAIL = 220
+
+
+def _clean_run_verdict(i, e):
+    """'ok: ...' for a run that exited 0 with string stdout (head + tail, cut named), else None."""
+    if getattr(i, "effector", None) != "run":
+        return None
+    res = getattr(e, "result", None)
+    if not isinstance(res, dict) or type(res.get("exit")) is not int or res.get("exit") != 0:
+        return None
+    out = res.get("stdout")
+    if not isinstance(out, str):
+        return None
+    flat = " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())
+    if not flat:
+        shown = "no stdout"
+    elif len(flat) <= RECORD_STDOUT_HEAD + RECORD_STDOUT_TAIL:
+        shown = f"stdout: {flat}"
+    else:
+        cut = len(flat) - RECORD_STDOUT_HEAD - RECORD_STDOUT_TAIL
+        shown = (f"stdout begins: {flat[:RECORD_STDOUT_HEAD]} [… {cut} chars of stdout not shown here …]"
+                 f" stdout ends: {flat[-RECORD_STDOUT_TAIL:]}")
+    err = [ln.strip() for ln in str(res.get("stderr") or "").splitlines() if ln.strip()]
+    if err:
+        shown += f" (stderr ends: {err[-1][:120]})"
+    script = res.get("script")
+    return f"ok: ran{' ' + str(script) if script else ''}, exit 0. {shown}"
+
+
 def _record_line(i, e) -> str:
     code = _script_exit(i, e) if e.ok else None
+    clean = _clean_run_verdict(i, e) if e.ok and code is None else None
     if code is not None:
         res = e.result
         tail = [ln.strip() for ln in str(res.get("stderr") or res.get("stdout") or "").splitlines() if ln.strip()]
         why = tail[-1][:RECORD_RESULT_CHARS] if tail else "no output"
         verdict = f"ran, and the script FAILED (exit {code}): {why}"
+    elif clean is not None:
+        verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
