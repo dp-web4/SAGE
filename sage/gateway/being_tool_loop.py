@@ -636,11 +636,32 @@ EMPTY_THINKING_NAME_MIN_CHARS = 4000
 # drafted", it was read, then journaled as "Results confirmed ... (exit code 0)" and stored as
 # remember #7968 -- the script had exited 1 at the seat 4 min earlier. legion-being's drafts
 # (smallest 7,203 chars) clear the size bar unaided, so size alone decides.
+# A REPEATED LINE IS NOT A DRAFT EITHER (2026-11-30). Size was counted with repeats in it. cbp-being
+# 19:43Z: a `length` cut of 7,880 chars was a premise list, then "The last run ... printed:" and
+# ~95 alternating `"Predicted: 0.0000000000000000"` / `"Predicted: 1.0000000000000000"` lines no
+# run ever printed (the script has no such print). Named as "what you drafted", it was read, and
+# the next say answered the seat's "what is the last line that run prints?" with that invented
+# line. Each distinct line once, it is 392 chars. Of the instance's 73 kept files at or over the
+# bar that day, 15 fall under it once repeated lines are dropped. So the bar is measured on the
+# distinct lines (first occurrence each, in order): a real draft repeats few whole lines.
+def _distinct_line_chars(text: str) -> int:
+    seen, total = set(), 0
+    for line in text.splitlines():
+        key = line.strip()
+        if key and key not in seen:
+            seen.add(key)
+            total += len(line) + 1
+    return total
+
+
 def empty_thinking_worth_naming(raw: dict, thinking: str) -> bool:
     """Whether the stopped-thinking nudge should point the being at its kept thinking:
-    only when the returned text is long enough to hold a draft. `raw` is unused, kept for
-    the call signature (a `length` cut with little text returned is a restatement)."""
-    return len(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
+    only when the returned text, each distinct line counted once, is long enough to hold a
+    draft. `raw` is unused, kept for the call signature (a `length` cut with little text
+    returned is a restatement; one that loops on a line is a loop, not a draft)."""
+    if len(thinking) < EMPTY_THINKING_NAME_MIN_CHARS:
+        return False
+    return _distinct_line_chars(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
 
 
 def keep_empty_thinking(root: Optional[str], raw: dict, msg: dict) -> Optional[str]:
