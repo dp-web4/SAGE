@@ -146,8 +146,10 @@ second. On the pilot machine a watcher polling every two seconds found no gap in
 3. Wait until `systemctl --user is-active sage-heartbeat.service` has said `inactive` for several seconds in a
    row. A beat already running finishes first, and one queued wake may start one more. Other things can still
    wake the being (its timer, a message from another being, a seat that was not paused), which is why this
-   step waits on the unit itself, and why the move and the cutover check the beat again before they change
-   anything.
+   step waits on the unit itself. Only the cutover checks the beat again on its own, before it changes anything
+   and once more after the operator's units are stopped. `body_move.py` does not look at the beat at all: it
+   stops the units named by `--stop` and renames. So for the move, look at the unit once more right before
+   you run it, and run it at once.
 4. Do the move (it restarts the units named by `--stop`), then start the feeder if it is not running, and
    hand each paused conversation back with the same two names and its token:
 
