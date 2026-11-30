@@ -159,8 +159,38 @@ def test_the_deploy_is_one_commit_without_instance_records_and_can_be_checked_an
     v = _deploy(repo, root, "--verify")
     assert v.returncode == 1 and "DIFFERS" in v.stderr
 
+    second = os.readlink(cur)
     assert _deploy(repo, root, "--rollback").returncode == 0
     assert os.readlink(cur) == first and (cur / "sage" / "gateway" / "heartbeat.py").read_text() == "v1\n"
+    assert os.readlink(root / "previous") == second
+    assert _deploy(repo, root, "--rollback").returncode == 0               # a second rollback returns
+    assert os.readlink(cur) == second
+
+
+def test_verify_sees_a_changed_mode_and_a_deploy_does_not_build_on_leftovers(tmp_path):
+    repo, root = tmp_path / "repo", tmp_path / "opt"
+    (repo / "sage").mkdir(parents=True)
+    (repo / "sage" / "a.py").write_text("v1\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "one")
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    left = root / (sha[:12] + ".partial") / "sage"
+    left.mkdir(parents=True)
+    (left / "planted.py").write_text("left by an interrupted deploy\n")
+    assert _deploy(repo, root, "--apply").returncode == 0
+    assert not (root / "current" / "sage" / "planted.py").exists()
+    assert _deploy(repo, root, "--verify").returncode == 0
+    os.chmod((root / "current").resolve() / "sage" / "a.py", 0o666)       # same bytes, writable by all
+    assert _deploy(repo, root, "--verify").returncode == 1
+
+
+def test_the_script_never_runs_git_as_root_or_turns_off_gits_ownership_check():
+    src = DEPLOY.read_text()
+    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+    assert "safe.directory" not in code
+    assert 'runuser -u "$owner" -- git' in code
+    assert code.count("git ") == 2                                         # only the two forms of g()
 
 
 def test_a_real_deploy_needs_root():
@@ -185,5 +215,5 @@ def test_before_the_account_is_made_check_answers_for_the_planned_one(tmp_path, 
 def test_the_runner_unit_serves_only_the_seats_named_and_listens_in_the_beings_home(tmp_path):
     lay = _lay(tmp_path, seat_uids=[2002, 2002])
     unit = _unit(eu.render(lay)[os.path.join(lay["unit_dir"], "sage-seat-runner.service")])["Service"]
-    assert f"--socket {lay['home']}/.local/state/sage/seat-run.sock --root {lay['home']}/instance --allow-uid 2002" in unit["ExecStart"]
+    assert f"--socket {lay['home']}/.local/state/sage/seat-run.sock --root {lay['home']}/instance --scope --allow-uid 2002" in unit["ExecStart"]
     assert unit["ExecStart"].count("--allow-uid") == 1

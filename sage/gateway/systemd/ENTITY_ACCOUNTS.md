@@ -72,7 +72,12 @@ root-owned copy of one commit:
     sudo bash sage/gateway/systemd/deploy_code.sh --rollback # `current` back to the previous deploy
 
 The copy holds the tracked files under `sage/` and no instance's own files. The daemon's release binary is copied
-to `bin/` when it has been built; `--verify` covers the commit's files, not that binary.
+to `bin/` when it has been built; `--verify` covers the commit's files (contents, modes and links), not that
+binary.
+
+Git never runs as root in this script. The checkout's config belongs to the operator's uid, and `git archive`
+runs filter commands that config names. Under `sudo`, every git command runs as the checkout's owner, and root
+only unpacks the stream.
 
 ## Is the account ready to run a beat?
 
@@ -113,9 +118,15 @@ operator's units for the being, moves its directory to `<home>/instance`, gives 
 at the old path, enables linger, and starts the being's own units. If a step fails, the earlier steps are put
 back in reverse order. `--undo --apply` reverses a finished cutover.
 
-It refuses, before changing anything, while a beat is running, while any readiness line is blocked, until the
-operator confirms hestia's home grant names the new path (`--grant-moved`), and until the operator
-acknowledges that the being's record is still in its directory (`--record-still-in-home`).
+It refuses, before changing anything, unless the beat unit is at rest (a state it cannot read counts as
+running), while any readiness line is blocked, until the operator confirms hestia's home grant names the new
+path (`--grant-moved`), and until the operator acknowledges that the being's record is still in its directory
+(`--record-still-in-home`). After the operator's units are stopped it asks about the beat once more, and a beat
+found running stops the cutover before anything has moved.
+
+What undo does not restore: every file comes back owned by the operator's uid and primary group, so a file
+that had another owner before the cutover loses it, and the group-write bit the cutover added stays. The unit
+files written into the being's home stay too; nothing starts them.
 
 ## Seat-approved runs execute as the account
 
@@ -127,8 +138,22 @@ the approved file to it over a unix socket in the being's home, and the code run
   uid is always refused, so it cannot approve its own request.
 - The seat sends the hash of the bytes it read. If the file has changed, nothing runs.
 - Only a regular file inside the being's directory can be named.
-- If the runner refuses or does not answer, the seat's command stops with that reason. It never falls back to
-  running the file as the seat.
+- The runner reads the file once into a sealed in-memory copy, hashes that, and runs that. A swap of the file
+  after the read changes nothing that runs.
+- **Which path a run takes is decided by who owns the being's directory.** If the directory belongs to another
+  account, the run goes through that account's runner. If the runner refuses, is not listening, or cannot be
+  found, the seat's command stops with that reason. It never falls back to running the file as the seat. The
+  being cannot change who owns its directory, so it cannot send a run down the old path.
+- With `--scope` (the unit sets it) each run is its own systemd scope, stopped when the run ends, so a child
+  that detached ends with it.
+
+Limits to know:
+- **The hash covers the approved file only.** The being's directory is on the import path, so the file can
+  import other modules from it that the seat never read. That was already so when the seat ran the file.
+- **The reply is the account's word.** The exit code and output come from a process of the being's account.
+  The seat did not watch the run.
+- **One run at a time.** A long run holds every other request until it ends, and a caller that connects and
+  sends nothing holds the line for ten seconds.
 
 The receipt the being gets says the run was "as your own account (<name>)".
 

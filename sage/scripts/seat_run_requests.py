@@ -441,18 +441,38 @@ def run_child(argv: list[str], cwd: str, timeout: float, env: dict):
 
 
 def entity_runner_socket(inst) -> str:
-    """The socket of the being's own runner (#834 S4), or "" when the being has no account or no runner is
-    listening. Found from the account made for the instance's LCT; no path is written here."""
+    """The socket of the being's own runner (#834 S4), or "" when this being's directory is the seat's own, which
+    is every being that has not been moved onto an account.
+
+    DECIDED BY WHO OWNS THE DIRECTORY, WHICH THE BEING CANNOT CHANGE (pub, hub and nomad on #878). The first
+    version asked whether an account was found for the instance's LCT and whether the socket existed. Both are
+    the being's to change once it has an account: the LCT is read from files in its directory, and the socket is
+    in its home. Removing either sent its next approved run down the old path, as the operator, with nothing in
+    the receipt to show it. A process cannot give its directory to another uid, so the owner is the test: a
+    directory owned by another account is a being on that account, and its runs go through that account's
+    runner or do not happen. A missing socket, an owner with no account entry, or any error here exits with the
+    reason. Nothing is run as the seat.
+    """
     try:
-        from sage.gateway import entity_account as ea
-        from sage.gateway import entity_runner as er
-        acct = ea.find_account(ea.instance_lct(inst))
-        if acct is None:
-            return ""
-        path = er.socket_path(acct.pw_dir)
-        return path if Path(path).is_socket() else ""
-    except Exception:
+        owner = Path(inst).resolve().stat().st_uid
+    except OSError as e:
+        sys.exit(f"could not read who owns {inst} ({e}). Nothing was run.")
+    if owner == os.geteuid():
         return ""
+    try:
+        import pwd
+        from sage.gateway import entity_runner as er
+        home = pwd.getpwuid(owner).pw_dir
+        path = er.socket_path(home)
+        up = Path(path).is_socket()
+    except Exception as e:
+        sys.exit(f"{inst} belongs to uid {owner}, so its runs go through that account's runner, and the runner "
+                 f"could not be found ({e}). Nothing was run.")
+    if not up:
+        sys.exit(f"{inst} belongs to uid {owner}, so its runs go through that account's runner, and no runner is "
+                 f"listening at {path}. Nothing was run. It is the unit sage-seat-runner.service in that account's "
+                 f"own user manager.")
+    return path
 
 
 def run_as_entity(sock: str, rel: str, sha256: str, script_args: list, timeout: float, gpu: bool):

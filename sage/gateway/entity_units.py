@@ -145,7 +145,7 @@ Description=Runs seat-approved files as {L['name']} ({L['member']})
 Type=simple
 WorkingDirectory={L['code']}
 EnvironmentFile={L['env_file']}
-ExecStart={L['python']} -m sage.gateway.entity_runner serve --socket {L['runner_socket']} --root {L['instance']} {' '.join(f'--allow-uid {n}' for n in L['seat_uids'])}
+ExecStart={L['python']} -m sage.gateway.entity_runner serve --socket {L['runner_socket']} --root {L['instance']} --scope {' '.join(f'--allow-uid {n}' for n in L['seat_uids'])}
 Restart=on-failure
 RestartSec=5
 {_caps('sage-heartbeat')}

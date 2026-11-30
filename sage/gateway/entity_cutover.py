@@ -22,8 +22,12 @@ IT REFUSES BEFORE CHANGING ANYTHING unless every one of these holds:
     for as long as the record groups have not moved into hestia. After this step the being's uid can rewrite
     those files; before it, only the gateway's own checks kept them apart.
 
-IF A STEP FAILS, the steps already done are undone in reverse order, and it says which step failed.
-The old path stays as a link to the new one, so every tool that names the old path keeps working.
+IF A STEP FAILS, that step and the steps already done are undone in reverse order, and it says which step
+failed. The old path stays as a link to the new one, so every tool that names the old path keeps working.
+
+WHAT UNDO DOES NOT RESTORE. Undo gives every file back to the operator's uid and primary group. A file that
+had some other owner before the cutover comes back as the operator's, and the group-write bit the cutover
+added stays. The unit files written into the being's home stay too; they are inert once its units are disabled.
 """
 from __future__ import annotations
 
@@ -47,9 +51,17 @@ def _user(account: str, *args: str) -> List[str]:
     return ["systemctl", "--user", "-M", f"{account}@", *args]
 
 
-def steps(lay: dict, old: str, operator: str, stop_units: List[str]) -> List[dict]:
+def no_beat(operator: str, beat_unit: str) -> List[str]:
+    """A command that succeeds only when the operator's beat unit is at rest. `is-active` prints the state; any
+    answer but inactive or failed, or no answer at all, fails the step."""
+    return ["sh", "-c", " ".join(_user(operator, "is-active", beat_unit)) + " | grep -qxE 'inactive|failed'"]
+
+
+def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: str = "sage-heartbeat.service",
+          operator_ids: str = "") -> List[dict]:
     """The cutover as an ordered list. Each step has what it does, the command, and the command that undoes it."""
     name, uid, dest = lay["name"], str(lay["uid"]), lay["instance"]
+    back_to = operator_ids or f"{operator}:"       # "name:" is chown's spelling of that account's own primary group
     timers = [u for u in stop_units if u.endswith(".timer")]
     out = []
     if stop_units:
@@ -58,11 +70,14 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str]) -> List[dic
     if timers:
         out.append({"what": f"keep {operator}'s timers from starting it again", "do": [_user(operator, "disable", *timers)],
                     "undo": [_user(operator, "enable", *timers)]})
+    # A timer can fire between the first check and the stop above. Asked again here, after nothing of the
+    # operator's can start a beat any more; a beat found running fails this step and the stops are put back.
+    out.append({"what": "confirm no beat started in the meantime", "do": [no_beat(operator, beat_unit)], "undo": []})
     out += [
         {"what": f"move the being's files to {dest}", "do": [["mv", "-T", old, dest]], "undo": [["mv", "-T", dest, old]]},
         {"what": f"give them to {name}, writable by its group", "do": [["chown", "-R", f"{uid}:{uid}", dest],
                                                                       ["chmod", "-R", "g+rwX", dest]],
-         "undo": [["chown", "-R", f"{operator}:{operator}", dest]]},
+         "undo": [["chown", "-R", back_to, dest]]},
         {"what": "leave the old path as a link to the new one", "do": [["ln", "-s", dest, old]], "undo": [["rm", old]]},
         {"what": f"let {name}'s user manager run without a login", "do": [["loginctl", "enable-linger", name]],
          "undo": [["loginctl", "disable-linger", name]]},
@@ -78,8 +93,9 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
     """Every reason not to start. Empty means go."""
     why = []
     dest = lay["instance"]
-    if beat_state in ("active", "activating", "deactivating"):
-        why.append(f"a beat is running (the unit is {beat_state}): wait for the gap between beats")
+    if beat_state not in ("inactive", "failed"):      # not knowing is not "no beat" (nomad on #878)
+        why.append(f"a beat is running or its state could not be read (the unit is {beat_state}): wait for the "
+                   f"gap between beats")
     if undo:
         if not os.path.islink(old):
             why.append(f"{old} is not a link: the cutover was not done here, so there is nothing to undo")
@@ -102,7 +118,8 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
 
 
 def run_steps(todo: List[dict], run: Callable[[List[str]], None], key: str = "do", say=print) -> Optional[str]:
-    """Run each step. On a failure, undo what was done, newest first, and return the failed step's name."""
+    """Run each step. On a failure, undo the failed step (some of its commands may have run) and then what
+    was done before it, newest first, and return the failed step's name."""
     done = []
     for st in todo:
         try:
@@ -111,7 +128,7 @@ def run_steps(todo: List[dict], run: Callable[[List[str]], None], key: str = "do
         except (subprocess.CalledProcessError, OSError) as e:
             say(f"FAILED at: {st['what']} ({e})")
             back = "undo" if key == "do" else "do"
-            for prev in reversed(done):
+            for prev in [st] + list(reversed(done)):
                 say(f"putting back: {prev['what']}")
                 for argv in prev[back]:
                     try:
@@ -169,7 +186,8 @@ def main(argv=None) -> int:
         return 2
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
                     seat_uids=[seat_uid])
-    todo = steps(lay, old, a.operator, a.stop)
+    op = pwd.getpwnam(a.operator)
+    todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
                    a.grant_moved, a.record_still_in_home, undo=a.undo)
     order = list(reversed(todo)) if a.undo else todo
@@ -194,7 +212,8 @@ def main(argv=None) -> int:
         eu.install(eu.render(lay), lay)
     failed = run_steps(order, _run, key)
     if failed:
-        print(f"\nStopped at '{failed}'. The steps before it were put back; read the lines above before trying again.")
+        print(f"\nStopped at '{failed}'. It and the steps before it were put back; read the lines above before "
+              f"trying again. The unit files written under {lay['unit_dir']} were left in place; nothing starts them.")
         return 1
     print("\nThe being is back under the operator's units." if a.undo else
           f"\n{a.member} is running as {lay['name']}. Check: systemctl --user -M {lay['name']}@ list-units ; ps -u {lay['name']}")

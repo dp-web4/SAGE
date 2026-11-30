@@ -21,7 +21,7 @@ set -euo pipefail
 
 ROOT=${SAGE_CODE_ROOT:-/opt/sage}
 here=$(cd "$(dirname "$0")" && pwd)
-repo=${SAGE_CODE_REPO:-$(git -C "$here" rev-parse --show-toplevel)}
+repo=${SAGE_CODE_REPO:-$(cd "$here/../../.." && pwd)}     # this script sits at sage/gateway/systemd/
 mode=dry
 rev=HEAD
 for a in "$@"; do
@@ -34,9 +34,19 @@ for a in "$@"; do
   esac
 done
 
-# git refuses a repository owned by another user; root reading the operator's checkout says so explicitly.
-g() { git -c safe.directory="$repo" -C "$repo" "$@"; }
-manifest() { (cd "$1" && find sage -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); }
+# GIT NEVER RUNS AS ROOT HERE (nomad on #878). The checkout's own config belongs to the operator's uid, and
+# `git archive` applies attribute filters: a filter command in that config, selected by a .gitattributes line in
+# the commit, would run as whoever runs git. So when this script is root, every git command runs as the
+# checkout's owner, and root only unpacks the stream it produces. git's own refusal to read another user's
+# repository is left on.
+owner=$(stat -c %U "$repo")
+if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then
+  g() { runuser -u "$owner" -- git -C "$repo" "$@"; }
+else
+  g() { git -C "$repo" "$@"; }
+fi
+# File contents, file modes, and where each link points.
+manifest() { (cd "$1" && { find sage -type f -print0 | sort -z | xargs -0 sha256sum; find sage \( -type f -o -type l \) -printf '%p %m %l\n' | sort; } | sha256sum | cut -d' ' -f1); }
 archive() { g archive "$1" sage ':(exclude)sage/instances/*/*'; }
 
 if [ "$mode" = verify ]; then
@@ -45,6 +55,7 @@ if [ "$mode" = verify ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   archive "$sha" | tar -x -C "$tmp"
+  chmod -R u=rwX,go=rX "$tmp"          # the modes a deploy sets, so modes compare like for like
   want=$(manifest "$tmp")
   have=$(manifest "$cur")
   if [ "$want" = "$have" ]; then echo "ok: $cur is commit $sha, file for file"; exit 0; fi
@@ -57,8 +68,10 @@ if [ "$mode" = rollback ]; then
   [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
   [ -L "$ROOT/previous" ] || { echo "no previous deploy to go back to" >&2; exit 1; }
   prev=$(readlink "$ROOT/previous")
+  was=$(readlink "$ROOT/current")
   ln -sfn "$prev" "$ROOT/current.new" && mv -T "$ROOT/current.new" "$ROOT/current"
-  echo "current -> $prev"
+  ln -sfn "$was" "$ROOT/previous.new" && mv -T "$ROOT/previous.new" "$ROOT/previous"    # a second rollback returns
+  echo "current -> $prev (previous -> $was)"
   exit 0
 fi
 
@@ -77,6 +90,7 @@ if [ "$(id -u)" != 0 ]; then
   echo "not root: a trial deploy under $ROOT, owned by $(id -un). Not a deploy an entity should run from."
 fi
 if [ ! -d "$dest" ]; then
+  rm -rf "$dest.partial"               # what an interrupted deploy left is not built on
   mkdir -p "$dest.partial"
   archive "$sha" | tar -x -C "$dest.partial"
   if [ -x "$bin" ]; then mkdir -p "$dest.partial/bin" && install -m 0755 "$bin" "$dest.partial/bin/sage-daemon"; fi

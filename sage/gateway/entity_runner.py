@@ -14,12 +14,24 @@ WHO MAY ASK. The kernel names the caller's uid on the socket (SO_PEERCRED). Only
 approved, and the being cannot approve its own request by connecting to its own socket.
 
 WHAT MAY RUN. One file, inside the instance directory, named relative to it. The service resolves the name
-itself and refuses anything that leaves the directory or is not a regular file. The seat sends the sha256 of
-the bytes it read; if the file no longer hashes to that, nothing runs, so what executes is what was approved.
-The interpreter is chosen here (python for .py, bash otherwise), never sent by the caller.
+itself and refuses anything that leaves the directory or is not a regular file. The interpreter is chosen here
+(python for .py, bash otherwise), never sent by the caller.
 
-One request per connection: a JSON line in, a JSON line out. The timeout is enforced here and kills the run's
-whole process group.
+THE BYTES THAT RUN ARE THE BYTES THAT WERE HASHED (pub, hub and nomad on #878). The seat sends the sha256 of
+what it read. The file is read here once, into a sealed in-memory file; the hash is taken of that, and the
+interpreter is given that, never the path. The being's directory is writable by the being, so a check of the
+path followed by a run of the path could run something else. This covers the approved file only: it can still
+import other modules from the being's directory, which nobody hashed. That was so before this service too.
+
+WHAT THE REPLY IS. The exit code and output come from a process of the being's account. The seat is told what
+that account's runner said happened; it did not see the run itself.
+
+One request per connection, one run at a time: a JSON line in, a JSON line out. A long run holds every other
+request until it ends, and a caller that connects and sends nothing holds the line for the read timeout. That
+is acceptable for one seat. Output is read as it comes and only the last MAX_STREAM bytes of each stream are
+kept. The timeout is enforced here. When the run ends, on time or not, whatever is left in its process group
+is killed; with --scope each run is also its own systemd scope, which is stopped at the end, so a child that
+left the process group ends too.
 """
 from __future__ import annotations
 
@@ -32,11 +44,13 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional
 
 MAX_REQUEST = 64 * 1024
 MAX_STREAM = 4 * 1024 * 1024        # per stream, returned to the seat; more than a receipt ever shows
+MAX_SCRIPT = 8 * 1024 * 1024         # an approved file larger than this is refused, not read
 MAX_TIMEOUT_S = 3600
 SOCKET_NAME = "seat-run.sock"
 
@@ -67,18 +81,56 @@ def resolve(root: str, rel: str) -> Optional[Path]:
     return p if p.is_file() else None
 
 
-def child_environment(root: str, gpu: bool) -> dict:
+def child_environment(root: str, gpu: bool, script_dir: str = "") -> dict:
     """The run's environment: this service's own (the being's unit environment), devices hidden unless --gpu was
-    the seat's choice, the being's directory first on the import path. Nothing comes from the caller."""
+    the seat's choice, the being's directory first on the import path, then the script's own directory (which
+    python would have added itself had it been given the path). Nothing comes from the caller."""
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     if not gpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
-    env["PYTHONPATH"] = os.pathsep.join(x for x in (root, env.get("PYTHONPATH")) if x)
+    env["PYTHONPATH"] = os.pathsep.join(x for x in dict.fromkeys((root, script_dir, env.get("PYTHONPATH"))) if x)
     return env
 
 
-def handle(req: dict, root: str, caller: int, allow: Iterable[int], own_uid: Optional[int] = None) -> dict:
+def sealed_copy(p: Path) -> Optional[tuple]:
+    """(fd, sha256) of the file's bytes, read once into an in-memory file that can no longer be changed. None when
+    the file is larger than MAX_SCRIPT."""
+    with open(p, "rb") as f:
+        data = f.read(MAX_SCRIPT + 1)
+    if len(data) > MAX_SCRIPT:
+        return None
+    fd = os.memfd_create("approved", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        os.write(fd, data)
+        import fcntl
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, hashlib.sha256(data).hexdigest()
+
+
+def scope_prefix(unit: str, timeout: float) -> List[str]:
+    """The run as its own systemd scope in the account's user manager, so everything it starts can be ended."""
+    return ["systemd-run", "--user", "--scope", "--collect", "--quiet", f"--unit={unit}",
+            "-p", f"RuntimeMaxSec={int(timeout) + 30}", "--"]
+
+
+def _tail(stream, keep: list) -> None:
+    """Read a pipe to its end, keeping only its last MAX_STREAM bytes."""
+    buf = b""
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        buf = (buf + chunk)[-MAX_STREAM:]
+    keep.append(buf)
+
+
+def handle(req: dict, root: str, caller: int, allow: Iterable[int], own_uid: Optional[int] = None,
+           scope: bool = False, run=subprocess.run) -> dict:
     """Decide and run one request. Returns the reply."""
     own_uid = os.geteuid() if own_uid is None else own_uid
     if caller == own_uid:
@@ -99,29 +151,53 @@ def handle(req: dict, root: str, caller: int, allow: Iterable[int], own_uid: Opt
     p = resolve(root, rel)
     if p is None:
         return refuse(f"{rel!r} is not a file inside the being's directory")
-    if hashlib.sha256(p.read_bytes()).hexdigest() != sha:
-        return refuse("the file changed after the seat read it; nothing ran")
-    interp = [sys.executable] if p.suffix == ".py" else ["bash"]
-    proc = subprocess.Popen(interp + [str(p)] + args, cwd=root, env=child_environment(root, bool(req.get("gpu"))),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        copy = sealed_copy(p)
+    except OSError as e:
+        return refuse(f"{rel!r} could not be read ({e.strerror or e}); nothing ran")
+    if copy is None:
+        return refuse(f"{rel!r} is larger than {MAX_SCRIPT} bytes; nothing ran")
+    fd, have = copy
+    try:
+        if have != sha:
+            return refuse("the file changed after the seat read it; nothing ran")
+        interp = [sys.executable] if p.suffix == ".py" else ["bash"]
+        unit = f"sage-seat-run-{os.getpid()}-{fd}.scope"
+        argv = (scope_prefix(unit, timeout) if scope else []) + interp + [f"/proc/self/fd/{fd}"] + args
+        proc = subprocess.Popen(argv, cwd=root, env=child_environment(root, bool(req.get("gpu")), str(p.parent)),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=(fd,))
+    finally:
+        os.close(fd)
+    out, err = [], []
+    readers = [threading.Thread(target=_tail, args=(proc.stdout, out), daemon=True),
+               threading.Thread(target=_tail, args=(proc.stderr, err), daemon=True)]
+    for t in readers:
+        t.start()
     timed = False
     try:
-        out, err = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed = True
+    try:                                   # on time or not: nothing of this run's process group outlives it
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+    if scope:                              # and nothing that left the group outlives its scope
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
             pass
-        out, err = proc.communicate()
+    for t in readers:
+        t.join(10)
 
-    def text(b):
-        return b[-MAX_STREAM:].decode("utf-8", "replace")
+    def text(got):
+        return (got[0] if got else b"").decode("utf-8", "replace")
     return {"rc": None if timed else proc.returncode, "stdout": text(out), "stderr": text(err), "timed_out": timed,
             "ran_as_uid": own_uid}
 
 
-def serve(sock_path: str, root: str, allow: Iterable[int], once: bool = False) -> None:
+def serve(sock_path: str, root: str, allow: Iterable[int], once: bool = False, scope: bool = False) -> None:
     allow = set(allow)
     Path(sock_path).parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -151,7 +227,7 @@ def serve(sock_path: str, root: str, allow: Iterable[int], once: bool = False) -
                 conn.settimeout(None)
                 try:
                     req = json.loads(data.split(b"\n")[0].decode("utf-8"))
-                    reply = handle(req, root, caller, allow) if isinstance(req, dict) else refuse("not a request")
+                    reply = handle(req, root, caller, allow, scope=scope) if isinstance(req, dict) else refuse("not a request")
                 except ValueError:
                     reply = refuse("not a request")
                 conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
@@ -183,11 +259,12 @@ def main(argv=None) -> int:
     ap.add_argument("--socket", required=True)
     ap.add_argument("--root", required=True, help="the being's instance directory")
     ap.add_argument("--allow-uid", action="append", type=int, default=[], help="a seat's uid (repeatable)")
+    ap.add_argument("--scope", action="store_true", help="each run in its own systemd scope of this user manager")
     a = ap.parse_args(argv)
     if not a.allow_uid:
         print("--allow-uid is required: with no seat named, nobody could be served", file=sys.stderr)
         return 2
-    serve(a.socket, a.root, a.allow_uid)
+    serve(a.socket, a.root, a.allow_uid, scope=a.scope)
     return 0
 
 
