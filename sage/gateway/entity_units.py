@@ -37,10 +37,16 @@ CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256
 TASKS_MAX = 64
 
 
+#: What the being's processes create is writable by its own group. Until the record moves into hestia (S2a), a
+#: seat still writes into the being's directory (its answers, its notes), and it does so as a member of the
+#: being's group. The being is in no one else's group, so this opens nothing of anyone's to it.
+UMASK = "0007"
+
+
 def _caps(unit: str) -> str:
     high, mx = CAPS[unit]
-    return (f"MemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nMemorySwapMax={64 if mx < 1000 else 256}M\n"
-            f"TasksMax={TASKS_MAX}\n")
+    return (f"UMask={UMASK}\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\n"
+            f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={TASKS_MAX}\n")
 
 
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",

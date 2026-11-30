@@ -59,6 +59,7 @@ def test_each_unit_is_capped_and_the_slice_cap_is_their_sum(tmp_path):
         s = _unit(files[os.path.join(lay["unit_dir"], name)])["Service"]
         high, mx = eu.CAPS[unit]
         assert s["MemoryHigh"] == f"{high}M" and s["MemoryMax"] == f"{mx}M" and high < mx
+        assert s["UMask"] == "0007"                      # its group (the seat, until S2a) can write what it makes
         total += mx
     sl = _unit(files[lay["slice_dropin"]])["Slice"]
     assert sl["MemoryMax"] == f"{total}M"
