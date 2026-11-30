@@ -69,6 +69,7 @@ def test_the_suffix_grows_only_for_the_newcomer_and_the_name_stays_within_the_li
 def test_a_uid_is_never_reused_not_even_a_retired_ones():
     ents = [_ent("lct://a", "a", 3000, state="retired"), _ent("lct://b", "b", 3001)]
     assert ea.next_uid(ents, [3002, 1000], (3000, 3003)) == 3003
+    assert ea.next_uid([], [], (3000, 3003), group_gids=[3000, 3001]) == 3002      # a group already has that number
     with pytest.raises(ValueError):
         ea.next_uid(ents, [3002, 3003], (3000, 3003))
 
@@ -121,8 +122,9 @@ def test_apply_creates_a_locked_nologin_account_with_no_other_groups_and_records
     hh.mkdir()
     p = ea.plan(LCT, "widget", reg, [], [], "host")
     did = ea.apply(p, reg, reg_path, run=ran.append, hestia_home=str(hh), member="widget-being", now=0)
-    add = ran[0]
-    assert add[0] == "useradd" and add[-1] == "widget" and "--user-group" in add
+    assert ran[0] == ["groupadd", "--gid", "3000", "widget"]                       # its group's number is ensured
+    add = ran[1]
+    assert add[0] == "useradd" and add[-1] == "widget" and add[add.index("--gid") + 1] == "3000"
     assert add[add.index("--shell") + 1].endswith("nologin") and add[add.index("--comment") + 1] == p["gecos"]
     assert not any(a in ("--groups", "-G", "--system") for a in add)
     assert ["passwd", "--lock", "--quiet", "widget"] in ran and ["chmod", "0750", "/home/widget"] in ran
@@ -135,7 +137,8 @@ def test_apply_creates_a_locked_nologin_account_with_no_other_groups_and_records
     ran.clear()                                                        # a second apply creates nothing
     p2 = ea.plan(LCT, "widget", reg, [_pw("widget", 3000, p["gecos"])], [], "host")
     ea.apply(p2, reg, reg_path, run=ran.append, now=5)
-    assert not any(c[0] == "useradd" for c in ran)
+    assert not any(c[0] in ("useradd", "groupadd") for c in ran)
+    assert ["usermod", "--expiredate", "", "widget"] in ran            # cleared whenever it exists, whatever the registry says
     assert json.loads(reg_path.read_text())["entities"][0]["created"] == "1970-01-01T00:00:00Z"
 
 
@@ -263,3 +266,26 @@ def test_a_run_reaching_for_the_account_list_is_told_the_made_accounts_fact(tmp_
     note = _run_note(0, "", ["acct.py"], "uid=65534(nobody)", instance=str(h))
     assert "sage-77, UID 3000" in note and st.ACCOUNT_PLANNED not in note
     assert "sage-77" not in _run_note(0, "", ["plot.py"], "saved True", instance=str(h))
+
+
+def test_a_registry_rebuilt_from_the_comment_field_still_clears_an_old_expiry(tmp_path):
+    """legion on #876: the registry lost, the account retired by an earlier undo. The plan calls it live, so only
+    an unconditional clear re-enables it."""
+    ran = []
+    reg = _reg()
+    p = ea.plan(LCT, "widget", reg, [_pw("widget", 3000, ea.gecos(ea.lct_digest(LCT)))], [], "host")
+    assert p["exists"] and p["state"] == "live"
+    ea.apply(p, reg, tmp_path / "entities.json", run=ran.append)
+    assert ["usermod", "--expiredate", "", "widget"] in ran
+
+
+def test_the_account_fact_holds_when_the_running_uid_has_no_entry(tmp_path, monkeypatch):
+    h = _home(tmp_path)
+    made = _pw("sage-77", 3000, ea.gecos(ea.lct_digest(LCT)))
+    monkeypatch.setattr(st, "_own_account", lambda instance: made)
+
+    def gone(uid):
+        raise KeyError(uid)
+    monkeypatch.setattr(pwd, "getpwuid", gone)
+    said = st.account_state(h)
+    assert "sage-77, UID 3000" in said and f"running as UID {os.geteuid()}." in said and "planned" not in said

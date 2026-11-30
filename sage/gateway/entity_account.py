@@ -106,9 +106,12 @@ def resolve_name(alias: str, digest: str, taken: Iterable[str], entities: List[d
     raise ValueError(f"no free name for {alias!r}")     # a sha256 collision; not reachable in practice
 
 
-def next_uid(entities: List[dict], passwd_uids: Iterable[int], uid_range: Tuple[int, int]) -> int:
-    """The lowest uid in the range that no account has and no entity, live or retired, ever had."""
-    spent = set(passwd_uids) | {int(e["uid"]) for e in entities if "uid" in e}
+def next_uid(entities: List[dict], passwd_uids: Iterable[int], uid_range: Tuple[int, int],
+             group_gids: Iterable[int] = ()) -> int:
+    """The lowest uid in the range that no account has, no entity, live or retired, ever had, and no group uses
+    as its gid. The account's own group takes the same number (useradd is told so), and useradd would pick
+    another gid if that one were taken (legion on #876)."""
+    spent = set(passwd_uids) | set(group_gids) | {int(e["uid"]) for e in entities if "uid" in e}
     for u in range(uid_range[0], uid_range[1] + 1):
         if u not in spent:
             return u
@@ -197,7 +200,7 @@ def _write_json(path: Path, obj: dict, mode: int = 0o644, owner: Optional[Tuple[
 
 
 def plan(lct: str, alias: str, registry: dict, passwd, group_names: Iterable[str], hostname: str,
-         prefix: str = "", reach: Iterable[str] = ()) -> dict:
+         prefix: str = "", reach: Iterable[str] = (), group_gids: Iterable[int] = ()) -> dict:
     """What creating the account for `lct` would do on this machine. Reads only; changes nothing."""
     digest = lct_digest(lct)
     ents = registry["entities"]
@@ -210,7 +213,8 @@ def plan(lct: str, alias: str, registry: dict, passwd, group_names: Iterable[str
     if known:
         taken.discard(known["name"])
     name = resolve_name(alias, digest, taken, ents, prefix=prefix)
-    uid = int(known["uid"]) if known else next_uid(ents, [p.pw_uid for p in passwd], tuple(registry["uid_range"]))
+    uid = int(known["uid"]) if known else next_uid(ents, [p.pw_uid for p in passwd], tuple(registry["uid_range"]),
+                                                   group_gids)
     exists = next((p for p in passwd if p.pw_name == name), None)
     if exists is not None and gecos_digest(exists.pw_gecos) != digest:
         raise ValueError(f"an account named {name} exists and is not this LCT's; nothing changed")
@@ -265,12 +269,16 @@ def apply(p: dict, registry: dict, registry_path: Path = REGISTRY, run: Callable
     """Create (or re-enable) the account the plan names, then record it. Returns what was done, one line each."""
     did = []
     if not p["exists"]:
-        run(["useradd", "--uid", str(p["uid"]), "--user-group", "--home-dir", p["home"], "--create-home",
+        run(["groupadd", "--gid", str(p["uid"]), p["name"]])            # its group has its number, ensured
+        run(["useradd", "--uid", str(p["uid"]), "--gid", str(p["uid"]), "--home-dir", p["home"], "--create-home",
              "--shell", p["shell"], "--comment", p["gecos"], p["name"]])
-        did.append(f"created account {p['name']} (uid {p['uid']})")
-    elif p["state"] == "retired":
+        did.append(f"created account {p['name']} (uid and gid {p['uid']})")
+    else:
+        # Always, not only when the registry says retired: a registry lost and rebuilt from the comment field
+        # calls the account live while it is still expired from an undo (legion on #876). Clearing is idempotent.
         run(["usermod", "--expiredate", "", p["name"]])
-        did.append(f"re-enabled account {p['name']}")
+        if p["state"] == "retired":
+            did.append(f"re-enabled account {p['name']}")
     run(["passwd", "--lock", "--quiet", p["name"]])
     run(["chmod", "0750", p["home"]])
     if reader:
@@ -351,7 +359,7 @@ def main(argv=None) -> int:
             print("--alias is required to create: the name the entity goes by", file=sys.stderr)
             return 2
         p = plan(lct, a.alias, reg, pwd.getpwall(), [g.gr_name for g in grp.getgrall()], socket.gethostname(),
-                 prefix=a.prefix, reach=a.reach)
+                 prefix=a.prefix, reach=a.reach, group_gids=[g.gr_gid for g in grp.getgrall()])
     except ValueError as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1
