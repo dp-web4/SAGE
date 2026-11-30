@@ -160,7 +160,7 @@ WorkingDirectory={L['membot_dir']}
 EnvironmentFile={L['env_file']}
 Environment=MEMBOT_EMBED_BACKEND=auto
 Environment=MEMBOT_DATA_DIR={L['home']}/membot
-ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --port 8010 --writable --mount {L['member']}
+ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --host 127.0.0.1 --port 8010 --writable --mount {L['member']}
 Restart=on-failure
 RestartSec=5
 {_caps('membot')}

@@ -104,6 +104,7 @@ def test_the_entitys_memory_unit_runs_the_copy_and_writes_only_in_its_home(tmp_p
     assert "WorkingDirectory=/opt/sage/membot/current\n" in unit          # a directory that exists before it starts
     assert f"Environment=MEMBOT_DATA_DIR={acct.pw_dir}/membot\n" in unit
     assert "ExecStart=/opt/sage/membot/current/.venv/bin/python /opt/sage/membot/current/membot_server.py " in unit
+    assert " --host 127.0.0.1 " in unit      # the server defaults to every interface; a writable store must not
     named = eu.layout(acct, "widget-being", "m", body_dir="b", code="/opt/sage/current", membot_dir="/srv/mem")
     assert named["membot_dir"] == "/srv/mem"
     whats = [r["what"] for r in eu.readiness(lay)]
