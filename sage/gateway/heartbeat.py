@@ -1844,6 +1844,20 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
     return out
 
 
+def seed_estimates(seed, uncounted: int, used: float, prior: float) -> tuple:
+    """(estimate at the ratio used, estimate at the prior) for the sent seed: the calibration record's
+    `seed_est_used` / `seed_est_prior`, beside the server's own count of the same prompt.
+
+    THE SAME ARITHMETIC AS THE PREFLIGHT, IMAGES INCLUDED (Nova, post-merge on #872). Since #850/#872 the
+    preflight charges IMAGE_TOKENS per image on top of a text ratio; this record divided chars only, so on an
+    image-bearing beat it read low against the count and against the line, and `admitted_by_calibration`
+    could claim calibration let in a seed the preflight itself had measured as heavier."""
+    from sage.gateway.being_tool_loop import _convo_chars, prompt_images, IMAGE_TOKENS
+    chars = _convo_chars(seed) + uncounted
+    images = prompt_images(seed) * IMAGE_TOKENS
+    return int(chars / used + images), int(chars / prior + images)
+
+
 def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
     """The provisional measured ratio to re-fit with, or None.
 
@@ -5969,7 +5983,7 @@ def main(argv=None) -> int:
     # third of the working room at a 24k window — un-budgeted it pushes the beat over the wall
     # and the conversation block takes the blame.
     from sage.gateway.being_tool_loop import uncounted_chars, preflight_tokens, preflight_cpt
-    from sage.gateway.being_tool_loop import _convo_chars as btl_convo_chars, WINDOW_SEND_MARGIN as _WSM
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN as _WSM
     # the step-1 ratio, measured on this being's own recent beats when there are enough (#582 part 2)
     try:
         llm.preflight_cpt_measured = None      # the prior is the declared/default ratio, never last beat's
@@ -6104,9 +6118,8 @@ def main(argv=None) -> int:
     # and at the prior, so a beat the measured ratio admitted (or a cut it caused) is visible against the
     # server's own count of the same prompt, explore.generates[0].prompt_eval_count.
     try:
-        _seed_chars = btl_convo_chars(seed) + _seed_uncounted
-        _cpt_cal["seed_est_used"] = int(_seed_chars / _cpt_cal["used"])
-        _cpt_cal["seed_est_prior"] = int(_seed_chars / _cpt_prior)
+        _cpt_cal["seed_est_used"], _cpt_cal["seed_est_prior"] = seed_estimates(
+            seed, _seed_uncounted, _cpt_cal["used"], _cpt_prior)
         _cpt_cal["admitted_by_calibration"] = bool(
             _cpt_cal["source"] in ("measured", "measured_provisional", "probe") and isinstance(_num_ctx, int)
             and _cpt_cal["seed_est_prior"] > _num_ctx - _WSM >= _cpt_cal["seed_est_used"])
