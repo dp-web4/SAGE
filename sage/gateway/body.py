@@ -476,9 +476,28 @@ import shutil
 SPEAK_MAX_CHARS = 400
 SPEAK_TIMEOUT_S = 60
 
+# THE VOICE IS THE MACHINE'S WHEN THE BEING IS NOT (SAGE #834). Sound is played through the audio session of the
+# account the desktop and the cortex run as. A being with an account of its own is another uid and cannot reach
+# that session. On such a machine SAGE_SPEAK_SOCKET names the body's speak service
+# (embodiment/speak_service.py), which runs where the audio is; `speak`, and the two questions asked before and
+# after it, go there. The service plays the words exactly as this module would have, ear marks included.
+# NO LOCAL FALLBACK: with the socket named, a service that cannot be reached means the body cannot speak now,
+# and says so. Playing locally would fail anyway as this uid, with an error about audio that is not the cause.
+SPEAK_SOCKET = os.environ.get("SAGE_SPEAK_SOCKET", "").strip()
+
+
+def _voice_service(req: dict, timeout: float = 5.0) -> Dict:
+    from sage.embodiment import speak_service
+    return speak_service.ask(SPEAK_SOCKET, req, timeout)
+
 
 def speaker_name(inv: Optional[Dict] = None) -> str:
     """The sink a voice would come out of, for the being's own sentence about it."""
+    if SPEAK_SOCKET:
+        try:
+            return str(_voice_service({"op": "speaker"}).get("name") or "a speaker")
+        except (OSError, ValueError):
+            return "a speaker"
     if SPEAK_SINK:
         sink = required_sink({"sinks": (inv or {}).get("audio_sinks")} if inv else None)
         if sink:
@@ -492,6 +511,14 @@ def speaker_name(inv: Optional[Dict] = None) -> str:
 def speak_provider(audio: Optional[Dict] = None) -> Dict:
     """Can this body speak? Needs an audio sink and both halves of the engine.
     {'live': bool, 'why': str} — `why` names the missing piece, never a guess."""
+    if SPEAK_SOCKET:      # the machine's voice answers; this account's own view of audio is not the body's
+        try:
+            got = _voice_service({"op": "provider"})
+        except (OSError, ValueError) as e:
+            return {"live": False, "why": f"the body's voice service is not answering ({type(e).__name__})"}
+        if "error" in got:
+            return {"live": False, "why": str(got["error"])}
+        return {"live": bool(got.get("live")), "why": str(got.get("why") or "")}
     audio = _pw_audio() if audio is None else audio
     if not (audio or {}).get("sinks"):
         return {"live": False, "why": "no audio output is connected"}
@@ -518,6 +545,11 @@ def speak(text: str, timeout: float = SPEAK_TIMEOUT_S) -> Dict:
     Returns {'chars': n, 'seconds': elapsed}. The caller validates length and emptiness."""
     import subprocess
     import tempfile
+    if SPEAK_SOCKET:
+        got = _voice_service({"op": "speak", "text": text}, timeout + 15)
+        if "error" in got:
+            raise RuntimeError(str(got["error"]))
+        return got
     t0 = time.time()
     # Mute the ear for our own voice, then open the listening window once the sound has ended
     # (listening.py). Best-effort: a failed mark must not stop the being from speaking.

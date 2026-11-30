@@ -52,7 +52,7 @@ def _caps(unit: str) -> str:
 
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
-           seat_uids: Iterable[int] = ()) -> dict:
+           seat_uids: Iterable[int] = (), speak_socket: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry."""
     code = code or os.path.join(CODE_ROOT, "current")
     home = acct.pw_dir
@@ -62,6 +62,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(code, "membot"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
+            "speak_socket": speak_socket,
             "unit_dir": os.path.join(home, ".config", "systemd", "user"),
             "slice_dropin": f"/etc/systemd/system/user-{acct.pw_uid}.slice.d/50-sage-caps.conf"}
 
@@ -75,6 +76,8 @@ def render(lay: dict) -> Dict[str, str]:
            f"OLLAMA_HOST={L['model_url']}"]
     if L["hestia_socket"]:
         env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
+    if L["speak_socket"]:
+        env.append(f"SAGE_SPEAK_SOCKET={L['speak_socket']}")
     head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
     u = L["unit_dir"]
@@ -201,6 +204,13 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": "hestia's socket (it is known there by its uid)", "where": "(none given)", "ok": False,
                      "why": "no --hestia-socket: over TCP hestia cannot tell which uid is calling",
                      "fix": "hestia serve --unix, then pass --hestia-socket"})
+    if lay["speak_socket"]:
+        path("the body's voice (it speaks through the machine's speak service)", lay["speak_socket"], os.R_OK | os.W_OK,
+             fix="run sage.embodiment.speak_service as the machine's account, with --allow-uid for this account")
+    else:
+        rows.append({"what": "the body's voice (it speaks through the machine's speak service)", "where": "(none given)",
+                     "ok": False, "why": "no --speak-socket: this account cannot reach the machine's audio session itself",
+                     "fix": "run sage.embodiment.speak_service as the machine's account, then pass --speak-socket"})
     ok, why = _tcp(lay["model_url"])
     rows.append({"what": "the model server", "where": lay["model_url"], "ok": ok, "why": why,
                  "fix": "" if ok else "start the model server"})
@@ -248,6 +258,7 @@ def main(argv=None) -> int:
     ap.add_argument("--hestia-socket", default="")
     ap.add_argument("--model-url", default="http://127.0.0.1:11434")
     ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--speak-socket", default="", help="the machine's speak service socket")
     ap.add_argument("--seat-uid", action="append", type=int, default=[],
                     help="a seat's uid, allowed to hand approved files to the being's runner (repeatable)")
     ap.add_argument("--alias", default="", help="with `check`, before the account is made: answer for the account "
@@ -277,7 +288,7 @@ def main(argv=None) -> int:
         print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes", file=sys.stderr)
         return 2
     lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir,
-                 seat_uids=a.seat_uid)
+                 seat_uids=a.seat_uid, speak_socket=a.speak_socket)
     if a.verb == "check":
         rows = readiness(lay)
         print(describe(rows))

@@ -170,9 +170,24 @@ No test executes under a second uid or calls systemd, so these are unproven unti
 - `deploy_code.sh --apply` under `sudo`, where git runs as the checkout's owner through `runuser`;
 - `ps -u <name>` shows the beat, the daemon, the memory server and a seat-approved run under the being's uid.
 
+## The body's voice
+
+Sound is played through the audio session of the account the desktop and the cortex run as. A being's account
+cannot reach that session, so on a machine where a being has its own account the voice is a service of the
+machine:
+
+    python3 -m sage.embodiment.speak_service serve --socket <body dir>/speak.sock --allow-uid <the being's uid>
+
+It runs as the machine's account (a user unit beside the cortex; `sage-speak.service.example`). The being's units
+get `SAGE_SPEAK_SOCKET` (pass `--speak-socket` to `entity_units.py` and the cutover), and its `speak` then hands
+the words to the service, which plays them as before: the chosen voice, the required speaker, the ear muted for
+its own voice. The kernel names the caller; only the uids listed are served. With the socket named there is no
+local fallback: an unreachable service means the body cannot speak now, and the being is told that.
+
+Unset, `speak` is exactly as it was.
+
 ## Still ahead before the cutover can run
 
 - hestia's unix socket (hestia #1751) and the gate client connecting through it.
 - The being's files moved to `<home>/instance` and given to the account, in a gap between beats.
 - The body's directory moved out of the operator's home, with an ACL entry for the account.
-- Speech: the beat plays audio through the operator's sound session today, which another uid cannot reach.

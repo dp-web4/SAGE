@@ -157,6 +157,7 @@ def main(argv=None) -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--body-dir", required=True)
     ap.add_argument("--hestia-socket", default="")
+    ap.add_argument("--speak-socket", default="")
     ap.add_argument("--code", default="")
     ap.add_argument("--membot-dir", default="")
     ap.add_argument("--operator", default=os.environ.get("SUDO_USER", ""), help="the account that runs the being today")
@@ -185,7 +186,7 @@ def main(argv=None) -> int:
         print(f"no account named {a.operator}", file=sys.stderr)
         return 2
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
-                    seat_uids=[seat_uid])
+                    seat_uids=[seat_uid], speak_socket=a.speak_socket)
     op = pwd.getpwnam(a.operator)
     todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
