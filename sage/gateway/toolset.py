@@ -250,6 +250,7 @@ LEAN_KEEP = frozenset({("run", "data"), ("request_run", "rerun"), ("memory_read"
     ("tune", "name"),              # picks which parameter `value` sets or resets
     ("skill", "name"),             # the anchor for a rewrite ("writing it again replaces it") and retire
     ("retire_thread", "settled"),  # picks which settled entries leave with the thread; 'all' takes every one named
+    ("search", "names"),           # a closed set (true or absent) that changes what pattern means
     ("say", "answers"),            # closes the turns it names; a misfilled seq closes a question nobody answered
 })
 # Every other optional parameter was REVIEWED and its prose may go: free text the being writes in
@@ -264,7 +265,8 @@ LEAN_DROP_REVIEWED = frozenset({
     ("memory_read", "end_line"), ("memory_read", "start_line"), ("pr_read", "repo"),
     ("pr_read", "last"), ("pr_sync", "message"), ("recall", "query"), ("recall", "top_k"),
     ("recall", "idx"), ("remember", "tags"), ("request_run", "why"), ("retire_thread", "reason"),
-    ("search", "path"), ("search", "n"), ("settle", "question"), ("settle", "answer"),
+    ("search", "path"), ("search", "n"), ("search", "context"), ("search", "skip"),
+    ("settle", "question"), ("settle", "answer"),
     ("settle", "evidence"), ("settle", "why"), ("skill", "query"),
     ("skill", "description"), ("skill", "when"), ("skill", "body"), ("skill", "why"),
     ("tune", "why"),

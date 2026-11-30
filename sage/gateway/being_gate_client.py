@@ -1030,6 +1030,28 @@ def pr_attribution(member_id: str, action_id: Optional[str], being_lct: Optional
 
 
 SEARCH_MAX_N = 60        # matches returned at most; a search is a pointer, not a read
+SEARCH_MAX_CONTEXT = 5   # lines shown each side of a match, at most
+
+
+def search_page(args: dict) -> tuple:
+    """(context, skip, names): the optional `search` arguments a being asked for on 2026-11-27
+    ("capped at 40 with no paging and no context", "I keep hunting for files via content search").
+
+    Handled like `n`: a value that is not a number is refused, one out of range is clamped. Every
+    schema value arrives as a string, and a small model fills optional slots with "", so an empty
+    value is the default. Only `context` and `names` change the composed command. `skip`, and the
+    name pattern, are applied by the dispatcher to the output of the command the law judged, so
+    paging never changes what is judged and nothing the being typed reaches a names command."""
+    out = []
+    for key, top in (("context", SEARCH_MAX_CONTEXT), ("skip", None)):
+        raw = args.get(key)
+        try:
+            v = int(raw) if str(raw if raw is not None else "").strip() else 0
+        except (TypeError, ValueError):
+            raise ValueError(f"search '{key}' must be a number, got {raw!r}")
+        out.append(max(0, v if top is None else min(v, top)))
+    names = str(args.get("names", "")).strip().lower() in ("true", "1", "yes")
+    return out[0], out[1], names
 
 
 
@@ -1240,7 +1262,16 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
     THE PATTERN IS QUOTED, not banned from having spaces. The judged string must
     shlex.split into exactly the argv that runs (GPT on #56, point 6) — the earlier verbs
     bought that invariant by rejecting whitespace, which would make a search verb useless.
-    shlex.quote round-trips instead, so `def compose(` is judged and run as ONE argv."""
+    shlex.quote round-trips instead, so `def compose(` is judged and run as ONE argv.
+
+    CONTEXT, SKIP, NAMES (see search_page). `context` adds `--context=N --heading --break`, only
+    when N > 0, so a plain search composes the string it always did. The heading form is there
+    because `file-12-text` cannot be told from a file named `file-12-...`; under a heading a
+    match is `12:text` and a context line `12-text`. `skip` is not in the command: the dispatcher
+    pages the output. `--max-count` caps each FILE, so skip pages across files and cannot reach
+    past n in one file; the receipt names a file that hit the cap. `names` lists the files git
+    tracks or would track (not ignored ones, never .git) under the path and the dispatcher
+    matches the pattern against them as a glob, so the pattern is not in the judged string."""
     import os
     import shlex
     worktree = (ctx or {}).get("worktree")
@@ -1258,8 +1289,10 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
     except (TypeError, ValueError):
         raise ValueError(f"search 'n' must be a number, got {args.get('n')!r}")
     n = max(1, min(n, SEARCH_MAX_N))
+    context, _, names = search_page(args)
     if not worktree:
-        return _reach_search_command(pattern, n, str(args.get("path", "")).strip(), ctx or {})
+        return _reach_search_command(pattern, n, str(args.get("path", "")).strip(), ctx or {},
+                                     context, names)
 
     path = str(args.get("path", "")).strip()
     target = os.path.realpath(worktree)
@@ -1278,9 +1311,18 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
     # directory names. A worktree path containing a space would split into two argv elements
     # and the law would have judged a command that is not the one executed (GPT review of
     # #83). Fleet paths are simple today; the invariant must not depend on that staying true.
+    if names:
+        return (f"git --no-pager -C {shlex.quote(worktree)} ls-files -z --cached --others "
+                f"--exclude-standard -- {shlex.quote(target)}")
     mode, ran, _ = search_regex(pattern)
-    return (f"git --no-pager -C {shlex.quote(worktree)} grep -n -I {mode} --max-count={n} "
+    around = f"--context={context} --heading --break " if context else ""
+    return (f"git --no-pager -C {shlex.quote(worktree)} grep -n -I {mode} --max-count={n} {around}"
             f"-e {shlex.quote(ran)} -- {shlex.quote(target)}")
+
+
+# A names listing outside a worktree: everything under the target that is not a directory, .git
+# pruned. find walks without following links, so a link is listed and never entered.
+_REACH_NAMES_EXPR = ("-name", ".git", "-prune", "-o", "-not", "-type", "d", "-print")
 
 
 def reach_search_target(cmd: str) -> Optional[str]:
@@ -1289,13 +1331,16 @@ def reach_search_target(cmd: str) -> Optional[str]:
     taken from the string the law judged rather than recomposed."""
     import shlex
     argv = shlex.split(cmd)
+    if argv[:1] == ["find"] and argv[2:] == list(_REACH_NAMES_EXPR):
+        return argv[1]
     if not argv or argv[0] != "grep" or "--" not in argv:
         return None
     rest = argv[argv.index("--") + 1:]
     return rest[0] if len(rest) == 1 else None
 
 
-def _reach_search_command(pattern: str, n: int, path: str, ctx: dict) -> str:
+def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
+                          context: int = 0, names: bool = False) -> str:
     """SEARCH WITH NO WORKTREE READS A GRANT OUTSIDE THE HOME (CBP, 2026-10-21).
 
     cbp-being holds read grants on the governance snapshot and has no worktree, so `search` had
@@ -1327,8 +1372,13 @@ def _reach_search_command(pattern: str, n: int, path: str, ctx: dict) -> str:
     if not os.path.exists(target):
         raise ValueError(f"search 'path' {path!r} does not exist, so there is nothing there to "
                          f"search. Name a folder or file that exists, by its absolute path.")
+    if names:
+        return f"find {shlex.quote(target)} " + " ".join(_REACH_NAMES_EXPR)
     mode, ran, _ = search_regex(pattern)
-    return (f"grep -r -n -I {mode} -s --max-count={n} --exclude-dir=.git "
+    # --null with context: `path NUL 12:text` is a match and `path NUL 12-text` a context line,
+    # whatever the path contains. Only when context > 0, so a plain search composes as before.
+    around = f"--context={context} --null " if context else ""
+    return (f"grep -r -n -I {mode} -s --max-count={n} {around}--exclude-dir=.git "
             f"-e {shlex.quote(ran)} -- {shlex.quote(target)}")
 
 
@@ -3294,14 +3344,19 @@ _TOOL_SCHEMAS = {
                  ["op"]),
     "search": ("Find where something IS, without reading the file it is in. Give a pattern "
                "(text, or an extended regex) and optionally a path to narrow it; you get "
-               "back file:line:text for each match. Use this BEFORE memory_read: reading a "
+               "back file:line:text for each match, 40 at a time. Use this BEFORE memory_read: reading a "
                "long file in ranges costs you the earlier ranges, because your window is "
                "smaller than the file. Search first, then read the lines it points at.",
                {"pattern": "the text or extended-regex to look for, e.g. 'def compose(' ",
                 "path": ("a path inside your worktree to narrow the search to; with no worktree, "
                          "required: the absolute path of a folder or file outside your home "
                          "that you hold a grant for"),
-                "n": "optional: maximum matches per file (default 30)"},
+                "n": "optional: maximum matches per file (default 30)",
+                # One line and one example each: these cost prompt tokens every beat (SAGE #582).
+                "context": "optional: lines to show around each match (0-5), e.g. 3",
+                "skip": "optional: matches to skip, e.g. 40 for the second page",
+                "names": ("optional: true makes pattern a FILE NAME glob, e.g. '*gate*.py' "
+                          "('*' lists the folder at path)")},
                ["pattern"]),
     "run": ("RUN a Python file you wrote, in a sandbox on COPIES of your files, and read what "
             "it printed: nothing it changes is kept, in your home or your worktree. The sandbox "
