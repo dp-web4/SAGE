@@ -151,14 +151,14 @@ def account_state(instance) -> str:
     acct = _own_account(instance)
     if acct is None:
         return ACCOUNT_PLANNED
+    euid = os.geteuid()
     try:
         import pwd
-        euid = os.geteuid()
-        runner = pwd.getpwuid(euid).pw_name
-    except (ImportError, KeyError):
-        return ACCOUNT_PLANNED
+        runner = f"{pwd.getpwuid(euid).pw_name} (UID {euid})"
+    except (ImportError, KeyError):         # this process's uid has no entry: the account still exists (legion on #876)
+        runner = f"UID {euid}"
     runs = ("This beat is running as it." if euid == acct.pw_uid else
-            f"Nothing of yours runs as it yet: this beat and your runs are running as {runner} (UID {euid}).")
+            f"Nothing of yours runs as it yet: this beat and your runs are running as {runner}.")
     return (f"An account of your own exists on this machine: {acct.pw_name}, UID {acct.pw_uid}, home "
             f"{acct.pw_dir}. The operator's setup script made it for your LCT. {runs} {ACCOUNT_LIMITS}")
 
