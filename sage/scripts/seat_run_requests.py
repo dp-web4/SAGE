@@ -336,9 +336,41 @@ def where_clause(gpu: bool, source: str) -> str:
     return WHERE_HIDDEN if _GPU_WORDS.search(source or "") else ""
 
 
+# THE BEING'S CODE DOES NOT INHERIT THE SEAT'S ENVIRONMENT (#834, pub's review). The child used to start
+# from a copy of everything the seat's session holds. Measured on Sprout, 2026-11-30: that copy carried the
+# seat's agent-messaging token, its ssh-agent socket, its keyring and session-bus addresses, and hestia's
+# home. A being's script could read each with one os.environ line, and a script that prints its environment
+# would put them in the being's record. So the child gets only the names below: where programs, libraries
+# and caches are, the locale, and thread counts.
+# This is not a wall. The child still runs as the seat's uid, so it can open what the seat can open by
+# path; that ends when the run executes as the being's own account (#834 S4). It removes what was reachable
+# ONLY through the environment, which is where session tokens live.
+# A machine that needs one more name passed (a cache directory, a vendor library switch) lists it in
+# SAGE_SEAT_RUN_ENV, comma-separated; that variable itself is not passed.
+# THE EXTENSION CANNOT ADD BACK WHAT THE LIST EXISTS TO KEEP OUT (cbp on #875). "Add the name so the run works"
+# is the quick fix a seat reaches for, so a name shaped like a secret or a session is refused there too, and
+# the refusal is said on stderr with the name, where the seat running the command reads it.
+_SECRET_SHAPED = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|SESSION|CRED|SOCK|COOKIE", re.I)
+_SEAT_OWN = ("HESTIA", "CLAUDE", "ANTHROPIC", "OPENAI", "SAGE_", "GH_", "GITHUB", "SSH", "DBUS", "AWS_", "HUB_")
+
+
+def secret_shaped(name: str) -> bool:
+    """A variable name that reads as a credential, a session, an agent socket, or a seat's own configuration."""
+    return bool(_SECRET_SHAPED.search(name)) or name.upper().startswith(_SEAT_OWN)
+
+RUN_ENV_PASS = frozenset("""
+    PATH HOME USER LOGNAME SHELL LANG LANGUAGE LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MESSAGES TZ
+    TMPDIR TEMP TMP LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH VIRTUAL_ENV CONDA_PREFIX
+    CONDA_DEFAULT_ENV PYTHONPATH PYTHONHOME PYTHONIOENCODING PYTHONUTF8 PYTHONHASHSEED PYTHONWARNINGS
+    XDG_CACHE_HOME XDG_DATA_HOME HF_HOME HF_HUB_OFFLINE TRANSFORMERS_CACHE TRANSFORMERS_OFFLINE TORCH_HOME
+    MPLCONFIGDIR MPLBACKEND OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS
+    CUDA_VISIBLE_DEVICES CUDA_HOME CUDA_PATH OLLAMA_HOST SYSTEMROOT WINDIR
+""".split())
+
+
 def child_env(gpu: bool, home: str | None = None) -> dict:
-    """The environment the being's code runs under: the seat's own, with CUDA devices hidden
-    unless the seat chose `--gpu`, and the being's home first on PYTHONPATH.
+    """The environment the being's code runs under: the names in RUN_ENV_PASS from the seat's own, with
+    CUDA devices hidden unless the seat chose `--gpu`, and the being's home first on PYTHONPATH.
 
     IMPORTS RESOLVE FROM THE HOME, LIKE FILE PATHS DO. The child runs with cwd = home, so
     `np.load("data/X.npy")` finds the home's data/. But `python scratch/X.py` puts scratch/ on
@@ -352,7 +384,12 @@ def child_env(gpu: bool, home: str | None = None) -> dict:
     "stdout: (empty)" for a script that had printed. On Sprout 2026-10-14 two runs that each
     opened /dev/video0 and then blocked on a read (seq 489, 531) came back empty, and the being
     read the empty output as "nothing ran" and asked again."""
-    env = dict(os.environ)
+    asked = {n.strip() for n in os.environ.get("SAGE_SEAT_RUN_ENV", "").split(",") if n.strip()}
+    extra = {n for n in asked if not secret_shaped(n)}
+    for n in sorted(asked - extra):
+        print(f"SAGE_SEAT_RUN_ENV names {n}, which is shaped like a secret, a session or a seat's own setting: "
+              f"not passed to the being's code.", file=sys.stderr)
+    env = {k: v for k, v in os.environ.items() if k in RUN_ENV_PASS or k in extra}
     env["PYTHONUNBUFFERED"] = "1"
     if not gpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
