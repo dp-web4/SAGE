@@ -231,10 +231,26 @@ def main(argv=None) -> int:
     ap.add_argument("--hestia-socket", default="")
     ap.add_argument("--model-url", default="http://127.0.0.1:11434")
     ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--alias", default="", help="with `check`, before the account is made: answer for the account "
+                                                 "the setup script would create for this alias")
+    ap.add_argument("--registry", default=str(ea.REGISTRY))
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
     lct = ea.instance_lct(a.instance)
     acct = ea.find_account(lct)
+    if acct is None and a.verb == "check" and a.alias and lct:
+        import collections
+        import grp
+        import pwd
+        try:
+            p = ea.plan(lct, a.alias, ea.load_registry(Path(a.registry)), pwd.getpwall(),
+                        [g.gr_name for g in grp.getgrall()], socket.gethostname())
+        except ValueError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 1
+        acct = collections.namedtuple("Planned", "pw_name pw_uid pw_gecos pw_dir")(p["name"], p["uid"], p["gecos"], p["home"])
+        print(f"No account yet. Answering for the one the setup script would make: {p['name']}, uid {p['uid']}, "
+              f"home {p['home']}.\n")
     if acct is None:
         print(f"no account is made for {lct or a.instance} yet: run setup_entity_user.sh first", file=sys.stderr)
         return 2

@@ -167,3 +167,14 @@ def test_a_real_deploy_needs_root():
     env = {k: v for k, v in os.environ.items() if k != "SAGE_CODE_ROOT"}
     r = subprocess.run(["bash", str(DEPLOY), "--apply"], capture_output=True, text=True, env=env)
     assert r.returncode == 1 and "run with sudo" in r.stdout
+
+
+def test_before_the_account_is_made_check_answers_for_the_planned_one(tmp_path, capsys):
+    (tmp_path / "instance.json").write_text('{"lct_id": "lct-with-no-account-on-this-machine"}')
+    rc = eu.main(["check", "--instance", str(tmp_path), "--member", "w", "--model", "m", "--body-dir", str(tmp_path / "b"),
+                  "--alias", "widget-planned-acct", "--registry", str(tmp_path / "entities.json"),
+                  "--model-url", "http://127.0.0.1:9"])
+    out = capsys.readouterr().out
+    assert rc == 1 and "No account yet" in out and "widget-planned-acct, uid" in out
+    assert "/home/widget-planned-acct/instance" in out and "BLOCKED" in out
+    assert not (tmp_path / "entities.json").exists()                     # a check writes nothing
