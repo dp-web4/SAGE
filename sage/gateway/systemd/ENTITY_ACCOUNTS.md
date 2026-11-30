@@ -96,9 +96,27 @@ setup script would make.
 
 ## The body's directory
 
-The cortex and the beat share one directory (perception, gaze, presence log, wake marker). Both sides now read
-`SAGE_BODY_DIR`, and with it unset every path is where it was (`~/.sprout`). Before the cutover the machine sets
-that variable, for the cortex and for the being's units, to a directory that is not under the operator's home.
+The cortex and the beat share one directory (perception, gaze, presence log, wake marker). By default it is
+`~/.sprout`, inside the operator's home, which an entity's account cannot enter. Before a cutover it moves to a
+place of the machine's, and the old path stays as a link:
+
+    sudo python3 sage/gateway/body_move.py move --from ~/.sprout --to /var/lib/sage/body --operator <you> --stop <cortex unit> --stop <presence unit>
+    sudo python3 sage/gateway/body_move.py grant --dir /var/lib/sage/body --entity <name>
+
+Both print their steps and change nothing without `--apply`, and both take `--undo`.
+
+- **`move`** renames the directory (same filesystem only, so open files stay the same files), keeps it the
+  operator's at `0750`, and leaves a link at the old path. Everything the operator's account runs keeps working
+  through the link, so none of its units change. `--stop` names the units that write the directory; they are
+  stopped for the moment between the rename and the link.
+- **`grant`** gives one entity's account read, write and traverse by ACL, with a default entry so files created
+  later carry it. The entity joins no group of the operator's. It refuses a directory that still sits under
+  one closed to others, since the entity could not reach it there.
+- The being's units are then rendered with `--body-dir /var/lib/sage/body`.
+- A gate grant that names the old path by its spelling (for example a seat's `~/.sprout`) resolves to the new
+  place after the move and needs to name it.
+
+Both sides read `SAGE_BODY_DIR`; with it unset every path is where it was.
 
 ## Its units
 
