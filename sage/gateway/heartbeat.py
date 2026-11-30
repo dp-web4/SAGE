@@ -5355,6 +5355,7 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
 # text over the bare "ok": journal, todo.md and memory #363 all record the edit as refused.
 # An act the being did is the one thing the record is sure of; let it say what happened.
 RECORD_RESULT_CHARS = 240
+RECORD_STDOUT_TAIL_CHARS = 160   # a failed run's last stdout line, shown beside its error
 
 
 # A RUN THAT EXITED NON-ZERO IS NOT "ok". A successful dispatch envelope means the run
@@ -5378,6 +5379,16 @@ def _record_line(i, e) -> str:
         tail = [ln.strip() for ln in str(res.get("stderr") or res.get("stdout") or "").splitlines() if ln.strip()]
         why = tail[-1][:RECORD_RESULT_CHARS] if tail else "no output"
         verdict = f"ran, and the script FAILED (exit {code}): {why}"
+        # WHAT IT PRINTED BEFORE IT FAILED IS STILL WHAT IT PRINTED. cbp-being 2026-11-30 15:26Z
+        # (beat heartbeat-3600cae71695): the seat asked which Final Accuracy line the run prints. The
+        # run trained, printed "Final Accuracy: 0.5000" as its last stdout line, then crashed in a
+        # plot call (exit 1). This record showed only the stderr line, the explore stub had elided
+        # stdout, and the say reported "0.9999999999999998 ... runs successfully": an answer with
+        # no line in view to read it from. A failed run's last stdout line rides beside its error.
+        if res.get("stderr"):
+            out = [ln.strip() for ln in str(res.get("stdout") or "").splitlines() if ln.strip()]
+            if out:
+                verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
