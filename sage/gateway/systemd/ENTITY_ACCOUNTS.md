@@ -80,8 +80,10 @@ to `bin/` when it has been built; `--verify` covers the commit's files, not that
 
 One line per thing a beat needs (code, interpreter, daemon binary, its instance directory, the body's directory,
 the memory server, hestia's socket, the model server). Each says whether the account's uid can reach it, where it
-is refused, and what would fix that. File reach is computed for the account's uid from mode bits, so the answer is
-the being's and not the operator's. ACLs are not read. Exit 1 while anything is blocked.
+is refused, and what would fix that. File reach is computed for the account's uid from mode bits, and from a
+named-user ACL entry where the mode bits refuse, so the answer is the being's and not the operator's. Exit 1
+while anything is blocked. Before the account exists, add `--alias <name>` and it answers for the account the
+setup script would make.
 
 ## The body's directory
 
@@ -101,10 +103,24 @@ files, or stop the operator's units.
 
 Undo: delete the files it printed, then `sudo systemctl daemon-reload`.
 
-## Still ahead, in the cutover slice
+## The cutover (`entity_cutover.py`)
+
+    sudo python3 sage/gateway/entity_cutover.py --instance sage/instances/<being> --member <id> --model <model> \
+        --body-dir <dir> --hestia-socket <path> --operator <you> --stop sage-heartbeat.timer --stop sage-daemon.service --stop <memory unit>
+
+Without `--apply` it prints the steps and every reason it would refuse. With `--apply`, as root, it stops the
+operator's units for the being, moves its directory to `<home>/instance`, gives it to the account, leaves a link
+at the old path, enables linger, and starts the being's own units. If a step fails, the earlier steps are put
+back in reverse order. `--undo --apply` reverses a finished cutover.
+
+It refuses, before changing anything, while a beat is running, while any readiness line is blocked, until the
+operator confirms hestia's home grant names the new path (`--grant-moved`), and until the operator
+acknowledges that the being's record is still in its directory (`--record-still-in-home`).
+
+## Still ahead before the cutover can run
 
 - hestia's unix socket (hestia #1751) and the gate client connecting through it.
 - The being's files moved to `<home>/instance` and given to the account, in a gap between beats.
-- The body's directory moved and shared by a group of its own.
+- The body's directory moved out of the operator's home, with an ACL entry for the account.
 - Speech: the beat plays audio through the operator's sound session today, which another uid cannot reach.
 - Seat-approved runs executing as the account.
