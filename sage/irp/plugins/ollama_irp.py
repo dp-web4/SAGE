@@ -55,6 +55,47 @@ def _strip_thought_reopens(thinking: str) -> str:
     return _THOUGHT_REOPEN.sub('', thinking)
 
 
+class Interrupted(Exception):
+    """The caller's should_stop said to stop: the reply was cut on purpose, not lost."""
+
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.why = why
+
+
+INTERRUPT_POLL_S = 0.5
+
+
+def _watch_for_stop(sock, should_stop, state: dict):
+    """Ask should_stop every INTERRUPT_POLL_S on a thread; the first time it gives a reason, record it in
+    state["why"] and shut the socket. Returns the function that ends the watch.
+
+    WHY A THREAD ON THE SOCKET, NOT A CHECK PER CHUNK: ollama sends nothing, not even the status line,
+    while it reads the prompt, and on Sprout that read took 2m42s (2026-11-29 03:25Z, a 40k-char explore
+    prompt). A check made as chunks arrive would see a person only after it. Shutting the connection is
+    how a client cancels a request; the blocked read in the calling thread then returns or raises."""
+    import socket as _socket
+    import threading as _threading
+    done = _threading.Event()
+
+    def _run():
+        while not done.wait(INTERRUPT_POLL_S):
+            try:
+                why = should_stop()
+            except Exception:
+                why = None
+            if why:
+                state["why"] = str(why)
+                try:
+                    sock.shutdown(_socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                return
+
+    _threading.Thread(target=_run, name="irp-interrupt", daemon=True).start()
+    return done.set
+
+
 def _read_stream(resp, on_chunk, timeout_s) -> Dict[str, Any]:
     """A streamed /api/chat reply, joined into the shape of a non-streamed one.
 
@@ -341,9 +382,17 @@ class OllamaIRP(IRPPlugin):
         tools: Optional[List[Dict[str, Any]]] = None,
         fmt: Optional[Any] = None,
         on_chunk: Optional[Any] = None,
+        should_stop: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Generate a response using Ollama /api/chat endpoint.
+
+        should_stop: with on_chunk (a streamed call), a callable asked about twice a second for as long as
+        the call runs, prompt reading included. The first time it returns a reason the connection is shut
+        and the call returns at once: no words, 'interrupted' set to that reason, raw done_reason
+        "interrupted". A person speaking to the being uses it, so the routine thought in progress gives way
+        (dp 2026-11-28: "biology prioritizes response to noise/auditory input"). Asked before sending too:
+        a stop that already stands sends nothing.
 
         on_chunk: when given, the reply is STREAMED and on_chunk(message) is called with each
         piece's "message" ({"content", "thinking", "tool_calls"}) as it arrives (being_stream:
@@ -380,11 +429,14 @@ class OllamaIRP(IRPPlugin):
                 headers={'Content-Type': 'application/json'},
                 method='POST',
             )
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                if on_chunk is None:
-                    result = json.loads(resp.read())
-                else:
-                    result = _read_stream(resp, on_chunk, self.timeout_seconds)
+            if on_chunk is not None and should_stop is not None:
+                result = self._stream_interruptible(data, on_chunk, should_stop)
+            else:
+                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                    if on_chunk is None:
+                        result = json.loads(resp.read())
+                    else:
+                        result = _read_stream(resp, on_chunk, self.timeout_seconds)
 
             message = result.get('message', {})
             content = message.get('content', '').strip()
@@ -397,6 +449,9 @@ class OllamaIRP(IRPPlugin):
                 'raw': result,
             }
 
+        except Interrupted as e:
+            return {'content': '', 'tool_calls': [], 'role': 'assistant', 'interrupted': e.why,
+                    'raw': {'done': True, 'done_reason': 'interrupted', 'sage_interrupted': e.why}}
         except urllib.error.URLError as e:
             self._ollama_available = False
             # an HTTP error carries Ollama's own reason in the body (template raise,
@@ -410,6 +465,61 @@ class OllamaIRP(IRPPlugin):
                     'tool_calls': [], 'role': 'assistant', 'raw': {}}
         except Exception as e:
             return {'content': f'[OllamaIRP: Error: {e}]', 'tool_calls': [], 'role': 'assistant', 'raw': {}}
+
+    def _stream_interruptible(self, data: bytes, on_chunk, should_stop) -> Dict[str, Any]:
+        """The streamed /api/chat call with should_stop watching its socket from before the request is sent.
+
+        http.client rather than urlopen because the socket must exist, and be watched, before the
+        response does (_watch_for_stop). Errors come out as urlopen's would: an HTTP status >= 400 as
+        HTTPError, a refused or dropped connection as URLError. A stop raises Interrupted."""
+        import http.client
+        import urllib.parse
+        why = should_stop()
+        if why:
+            raise Interrupted(str(why))
+        u = urllib.parse.urlsplit(self.ollama_host)
+        conn_cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
+        conn = conn_cls(u.hostname, u.port, timeout=self.timeout_seconds)
+        state: Dict[str, Any] = {}
+        stop_watch = None
+        url = f'{self.ollama_host}/api/chat'
+        sent = False
+        try:
+            try:
+                conn.connect()
+                stop_watch = _watch_for_stop(conn.sock, should_stop, state)
+                conn.request('POST', (u.path.rstrip('/') or '') + '/api/chat', body=data,
+                             headers={'Content-Type': 'application/json'})
+                sent = True
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, resp)
+                result = _read_stream(resp, on_chunk, self.timeout_seconds)
+            except urllib.error.URLError:
+                if state.get('why'):
+                    raise Interrupted(state['why'])
+                raise
+            except Exception as e:
+                if state.get('why'):
+                    raise Interrupted(state['why'])
+                # A refused or dropped connection reads as urlopen's URLError. A read that timed out after
+                # the request went out does not (mcnugget on #849): urlopen wraps only h.request() in
+                # URLError, so a timeout there (connecting) marks the server unavailable, while one from
+                # getresponse() onward was a plain error that left it available (#851 review).
+                if (isinstance(e, (OSError, http.client.HTTPException))
+                        and not (sent and isinstance(e, TimeoutError))):
+                    raise urllib.error.URLError(e)
+                raise
+            # A stop that landed after the whole reply arrived cuts nothing: the reply is kept, and the
+            # turn's own yield point (before its next generate) gives way to the person as it always has.
+            return result
+        finally:
+            if stop_watch is not None:
+                stop_watch()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def chat_payload(
         self,

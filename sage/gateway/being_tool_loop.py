@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+import contextvars
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -44,6 +45,7 @@ class ToolTurnResult:
     stay_awake: Optional[str] = None                       # the being asked for another beat right after this one; its reason
     looped: Optional[dict] = None                          # identical call repeated past the break: {effector, times}
     yielded: Optional[str] = None                          # the harness ended the turn for a higher-priority event: what
+    cut_mid_generate: bool = False                         # ...and it did so INSIDE a generate, cutting the model off mid-thought
     json_arg_failures: List[dict] = field(default_factory=list)  # act_form="json": chosen acts whose arguments failed (no act)
     placeholders: List[dict] = field(default_factory=list)   # a leaked-template reply retaken as a JSON act: original, basis, policy, retry-derived result
     window_full: Optional[dict] = None                     # the harness ended the tool phase: the next prompt would not fit the window
@@ -115,6 +117,37 @@ def _fingerprint(intents) -> Optional[str]:
         return None
 
 
+class _YieldWatch:
+    """A turn's should_yield, handed to the provider calls made inside one generate (generate_with_evidence
+    reads it from _YIELD_WATCH). `fired` keeps the first reason it gave there. `cut` says a provider call
+    actually came back interrupted (or was not sent): only that makes the generate a cut one. A stop that
+    fires after the whole reply arrived cuts nothing (legion + mcnugget on #849): the reply stands and the
+    turn's next yield point gives way to the person, as before #849."""
+
+    def __init__(self, should_yield: Callable[[], Optional[str]]):
+        self._should_yield = should_yield
+        self.fired: Optional[str] = None
+        self.cut = False
+
+    def check(self) -> Optional[str]:
+        if self.fired:
+            return self.fired
+        try:
+            why = self._should_yield()
+        except Exception:
+            why = None
+        if why:
+            self.fired = str(why)
+        return self.fired
+
+
+# THE YIELD REACHES INSIDE A GENERATE (dp 2026-11-28: "biology prioritizes response to noise/auditory input").
+# Before this, a person was seen only between generates: on Sprout 2026-11-29 03:26:48Z a voice arrived 1m41s
+# into an explore generate that ran until 03:29:35, and the answer was spoken at 03:30:19. Set by run_tool_turn
+# around each generate; generate_with_evidence passes it to an adapter that takes should_stop.
+_YIELD_WATCH: "contextvars.ContextVar[Optional[_YieldWatch]]" = contextvars.ContextVar("sage_yield_watch", default=None)
+
+
 def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
                   messages: List[Dict[str, Any]], max_steps: int = 3,
                   should_yield: Optional[Callable[[], Optional[str]]] = None) -> ToolTurnResult:
@@ -150,7 +183,17 @@ def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
             if why:
                 return ToolTurnResult(reply="", trace=trace, steps=step, duplicates=duplicates,
                                       stay_awake=stay_awake, yielded=str(why))
-        out = generate(convo)
+        watch = _YieldWatch(should_yield) if should_yield is not None else None
+        token = _YIELD_WATCH.set(watch)
+        try:
+            out = generate(convo)
+        finally:
+            _YIELD_WATCH.reset(token)
+        if watch is not None and watch.cut:
+            # Cut mid-generate: its words never finished, so none of them is acted on or spoken. What this
+            # turn already executed stands, exactly as at the yield point above.
+            return ToolTurnResult(reply="", trace=trace, steps=step, duplicates=duplicates,
+                                  stay_awake=stay_awake, yielded=watch.fired, cut_mid_generate=True)
         content = out.get("content") or ""
         intents = out.get("intents") or []
 
@@ -1287,9 +1330,13 @@ def _sent_budget(llm) -> Optional[int]:
 
 def _takes_on_chunk(llm) -> bool:
     """Whether this adapter's get_chat_response streams (OllamaIRP does; a test fake or another backend may not)."""
+    return _takes(llm, "on_chunk")
+
+
+def _takes(llm, name: str) -> bool:
     import inspect
     try:
-        return "on_chunk" in inspect.signature(llm.get_chat_response).parameters
+        return name in inspect.signature(llm.get_chat_response).parameters
     except (TypeError, ValueError, AttributeError):
         return False
 
@@ -1309,12 +1356,28 @@ def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
     # adapter that takes on_chunk is asked to; the response is the same either way.
     from sage.gateway import being_stream
     sink = being_stream.current()
-    if sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
+    watch = _YIELD_WATCH.get()
+    interruptible = (watch is not None and "on_chunk" not in kwargs and "should_stop" not in kwargs
+                     and _takes_on_chunk(llm) and _takes(llm, "should_stop"))
+    if watch is not None and watch.check():
+        # A person is already waiting: a retake or second call inside this generate is not sent at all.
+        response = {"content": "", "tool_calls": [], "role": "assistant", "interrupted": watch.fired,
+                    "raw": {"done": True, "done_reason": "interrupted", "sage_interrupted": watch.fired,
+                            "not_sent": True}}
+    elif sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
+        if interruptible:
+            kwargs["should_stop"] = watch.check
         sink.begin_call(phase)
         response = llm.get_chat_response(messages, on_chunk=sink.chunk, **kwargs)
         sink.end_call((response or {}).get("raw"), str((response or {}).get("content") or ""))
+    elif interruptible:
+        # NO LIVE VIEW, STILL INTERRUPTIBLE (legion + mcnugget on #849): the stop rides a streamed call, so a
+        # beat whose output file could not be opened streams to nowhere rather than losing the interrupt.
+        response = llm.get_chat_response(messages, on_chunk=lambda m: None, should_stop=watch.check, **kwargs)
     else:
         response = llm.get_chat_response(messages, **kwargs)
+    if watch is not None and (response or {}).get("interrupted"):
+        watch.cut = True
     raw = (response or {}).get("raw") or {}
     attempt = {
         "phase": phase, "num_predict": budget,
