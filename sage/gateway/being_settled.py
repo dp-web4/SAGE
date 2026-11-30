@@ -127,6 +127,42 @@ ACCOUNT_PLANNED = ("An account of your own on this machine is planned, not made:
                    "reach, and a reach outside your own space still goes through the gate.")
 
 
+#: THE ACCOUNT, ONCE MADE, IS READ, NOT REMEMBERED (SAGE #834, S2). The setup script makes the account for the
+#: being's LCT and writes the LCT's digest in the account's comment field, so the account is found by that, not by
+#: a name spelled here: the being chose its name, and another being on the machine may hold the obvious one. From
+#: then on the planned text would be false, so this replaces it in both places it was said. It states only what
+#: the machine shows at this moment: the entry, and which account this process is running as. "Made" and "what
+#: runs as it" are separate facts; between S2 and S4 the first is true and the second is not yet.
+ACCOUNT_LIMITS = ("It has no sudo or root, no interactive login and no new network reach, and a reach outside "
+                  "your own space still goes through the gate.")
+
+
+def _own_account(instance):
+    """The passwd entry made for this instance's LCT, or None."""
+    try:
+        from sage.gateway.entity_account import find_account, instance_lct
+        return find_account(instance_lct(instance)) if instance else None
+    except Exception:                         # an unreadable account list is no account read
+        return None
+
+
+def account_state(instance) -> str:
+    """The being's own account as this machine shows it now: the made account's fact, else the plan."""
+    acct = _own_account(instance)
+    if acct is None:
+        return ACCOUNT_PLANNED
+    try:
+        import pwd
+        euid = os.geteuid()
+        runner = pwd.getpwuid(euid).pw_name
+    except (ImportError, KeyError):
+        return ACCOUNT_PLANNED
+    runs = ("This beat is running as it." if euid == acct.pw_uid else
+            f"Nothing of yours runs as it yet: this beat and your runs are running as {runner} (UID {euid}).")
+    return (f"An account of your own exists on this machine: {acct.pw_name}, UID {acct.pw_uid}, home "
+            f"{acct.pw_dir}. The operator's setup script made it for your LCT. {runs} {ACCOUNT_LIMITS}")
+
+
 def _own_name(instance) -> str:
     stem = Path(str(instance)).name
     return stem[:-len("-being")] if stem.endswith("-being") else ""
@@ -136,23 +172,29 @@ def _accounts_named(instance, text: str) -> Tuple[List[str], List[str]]:
     """(names, uids) a text names, in order, each once."""
     names = []
     own = _own_name(instance)
-    if own and re.search(rf"\b{re.escape(own)}\s+(?:user|account)\b|\b(?:user|account)\s+(?:named\s+|called\s+)?"
-                         rf"[\"'`]?{re.escape(own)}\b", text, re.I):
-        names.append(own.lower())
+    acct = _own_account(instance)
+    for own in dict.fromkeys(n for n in (own, acct.pw_name if acct else "") if n):   # its made account's name too
+        if re.search(rf"\b{re.escape(own)}\s+(?:user|account)\b|\b(?:user|account)\s+(?:named\s+|called\s+)?"
+                     rf"[\"'`]?{re.escape(own)}\b", text, re.I):
+            names.append(own.lower())
     uids = [u for run in _UID_SAID.findall(text) for u in re.findall(r"\d+", run)]
     return list(dict.fromkeys(names)), list(dict.fromkeys(uids))
 
 
-def _account_fact(names, uids) -> str:
-    """What this machine's account list says, now, about `names` and `uids`; empty when it cannot be read."""
+def _account_fact(names, uids, instance=None) -> str:
+    """What this machine's account list says, now, about `names` and `uids`; empty when it cannot be read.
+    With `instance`, a name of its own (the absent one it asked about, or its made account's) brings its own
+    account's state: the made account's fact once it exists, the plan until then."""
     try:
         import pwd
     except ImportError:   # no account list to read on this platform
         return ""
     said, planned = [], False
+    acct = _own_account(instance)
     for n in names:
         try:
             said.append(f"an account named {n} exists, UID {pwd.getpwnam(n).pw_uid}")
+            planned = planned or (acct is not None and n == acct.pw_name)
         except KeyError:
             said.append(f"no account named {n} exists")
             planned = True
@@ -168,7 +210,7 @@ def _account_fact(names, uids) -> str:
     box = (" Inside a run, files and groups of accounts other than your own show as 65534 (nobody): that is how "
            "the run maps them, not an account." if "65534" in uids else "")
     return ("This machine's account list, read just now outside your runs: " + "; ".join(said) + "." + box
-            + (" " + ACCOUNT_PLANNED if planned else ""))
+            + (" " + account_state(instance) if planned else ""))
 
 
 #: A SCOPE REQUEST A SETTLED ENTRY NAMES IS LOOKED UP, BESIDE IT (sprout-being, 11-24). It settled an answer resting
@@ -734,7 +776,8 @@ def settle(instance, args: Dict, now: Optional[float] = None) -> Tuple[bool, str
         quoted = _quote_fact(instance, a.get("evidence", ""))
         if quoted:
             msg += " " + quoted
-        fact = _account_fact(*_accounts_named(instance, " ".join(a.get(k, "") for k in ("question", "answer", "evidence"))))
+        fact = _account_fact(*_accounts_named(instance, " ".join(a.get(k, "") for k in ("question", "answer", "evidence"))),
+                             instance=instance)
         if fact:
             msg += " " + fact
         fact = _scope_fact(instance, _scopes_named(" ".join(a.get(k, "") for k in ("question", "answer", "evidence"))))
@@ -1288,7 +1331,7 @@ def render(instance, scope_snap=None) -> str:
             acc_ids.append(e["id"])
             acc_names += [n for n in ns if n not in acc_names]
             acc_uids += [u for u in us if u not in acc_uids]
-    acc_fact = _account_fact(acc_names, acc_uids) if acc_ids else ""
+    acc_fact = _account_fact(acc_names, acc_uids, instance=instance) if acc_ids else ""
     if acc_fact:
         shown = ", ".join(acc_ids[:4]) + (f" +{len(acc_ids) - 4}" if len(acc_ids) > 4 else "")
         head += f"\n({shown} name{'s' if len(acc_ids) == 1 else ''} an account. {acc_fact})"
