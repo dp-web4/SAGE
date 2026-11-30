@@ -2956,11 +2956,22 @@ def skill_paths(args: dict, ctx: Optional[dict] = None) -> List[str]:
     retiring = str(a.get("retire") or "").strip().lower() in ("true", "yes", "1")
     if not (retiring or str(a.get("body") or "").strip() or str(a.get("description") or "").strip()):
         return []
-    from sage.gateway.being_skills import NAME, own_paths
+    from sage.gateway.being_skills import NAME, OWN_DIR, SKILL_FILE, name_problem, own_paths
     name = str(a.get("name") or "").strip().lower()
-    if not NAME.match(name):
-        raise ValueError(f"skill: {name!r} is not a skill name (lowercase letters, digits and dashes, 2-40)")
     root = (ctx or {}).get("memory_root")
+    if not NAME.match(name):
+        # Say WHICH character broke it and the spelling that passes (being_skills.name_problem). For a
+        # retire, also say whether that spelling is one of its skills, so the corrected call is not a
+        # second refusal (2026-11-30: nine underscore retires in one beat, none of them a skill it had).
+        why, fixed = name_problem(name)
+        msg = f"skill: {name!r} is not a skill name: {why}"
+        if fixed:
+            msg += f". Spelled as a skill name: {fixed!r}"
+            if retiring and root:
+                have = os.path.isfile(os.path.join(root, OWN_DIR, fixed, SKILL_FILE))
+                msg += (f", which is one of your skills" if have
+                        else f", and you have no skill called {fixed!r} either, so there is nothing to retire under that name")
+        raise ValueError(msg)
     if not root:
         raise ValueError("skill: no home to write a skill in")
     from sage.gateway.reference_f1a import HOME_LOCK   # taken, as memory_write takes it (#544)

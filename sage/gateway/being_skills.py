@@ -48,6 +48,43 @@ DESCRIPTION_MAX_CHARS = 300
 WHEN_MAX_CHARS = 300
 BODY_MAX_CHARS = 6000
 WHY_MAX_CHARS = 300
+
+
+def name_problem(name: str) -> Tuple[str, str]:
+    """What is wrong with a name that NAME refuses, and the spelling that would pass ("" if none can be built).
+
+    2026-11-30 03:55Z: cbp-being sent skill retire for 'verify_component_decay', then 'power_decay_verify'
+    and 'power_iter_decay', nine calls in one beat. Each refusal recited the rule ("lowercase letters, digits
+    and dashes, 2-40") and never said which character broke it, so it kept the underscores and filed a todo
+    item to "fix skill name validation". Across its heartbeats, 25 of 30 such refusals were underscores.
+    A refusal owes a way forward: name the character, give the spelling."""
+    name = name or ""
+    if not name.strip():
+        return "no name was given", ""
+    m = re.search(r"\.([A-Za-z0-9]{1,5})$", name)
+    stem = name[: m.start()] if m else name
+    fixed = re.sub(r"[^a-z0-9]+", "-", stem.lower()).strip("-")[:40].rstrip("-")
+    if not NAME.match(fixed):
+        fixed = ""
+    bad = sorted({c for c in name if not re.match(r"[a-z0-9-]", c)})
+    parts = []
+    if m:
+        parts.append(f"it is a file name (.{m.group(1)}), and a skill is not a file")
+    shown = [c for c in bad if not (m and c == ".")]
+    if shown:
+        parts.append("it has " + ", ".join(repr(c) for c in shown)
+                     + "; a skill name uses only lowercase letters, digits and dashes")
+    if len(name) > 40:
+        parts.append(f"it is {len(name)} characters; the most is 40")
+    if not parts:
+        parts.append("it must start with a letter or digit and be 2-40 characters")
+    return "; ".join(parts), fixed
+
+
+def name_refusal(name: str) -> str:
+    """One sentence for any refusal of a bad skill name: what is wrong, then the spelling that passes."""
+    why, fixed = name_problem(name)
+    return f"{name!r} is not a skill name: {why}" + (f". Spelled as a skill name: {fixed!r}" if fixed else "")
 #: The beat's block: every skill while it fits, else the matching ones and a count.
 INDEX_CHARS = 1400
 INDEX_DESC_CHARS = 140
@@ -218,7 +255,7 @@ def _retire(instance, name: str, why: str) -> Tuple[bool, str]:
     FIRST, so nothing is lost, and only a logged retirement removes the file: if the log line cannot be
     written, the skill stays. Writing the same name later starts a new skill."""
     if not NAME.match(name):
-        return False, f"{name!r} is not a skill name. Nothing was changed."
+        return False, f"{name_refusal(name)}. Nothing was changed."
     if any(s["name"] == name for s in _load(FLEET_DIR, "fleet")):
         return False, (f"{name!r} is a fleet skill (shipped with SAGE, read-only), so it is not yours to retire. "
                        "Nothing was changed. If it is wrong, say so to your seat.")
@@ -268,7 +305,7 @@ def own_paths(name: str) -> Tuple[str, ...]:
 def _write(instance, name: str, a: Dict[str, str]) -> Tuple[bool, str]:
     if not NAME.match(name):
         return False, ("a skill's name is 2-40 characters of lowercase letters, digits and dashes, starting "
-                       f"with a letter or digit (e.g. reading-a-refusal); {name!r} is not. Nothing was changed.")
+                       f"with a letter or digit (e.g. reading-a-refusal). {name_refusal(name)}. Nothing was changed.")
     if any(s["name"] == name for s in _load(FLEET_DIR, "fleet")):
         return False, (f"{name!r} is a fleet skill (shipped with SAGE, read-only). Give yours a name of its "
                        "own. Nothing was changed.")
