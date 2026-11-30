@@ -127,6 +127,23 @@ Both print their steps and change nothing without `--apply`, and both take `--un
 
 Both sides read `SAGE_BODY_DIR`; with it unset every path is where it was.
 
+### Making a gap between beats
+
+The move, and the cutover below, need the beat unit at rest. Do not wait for that: on a being that is woken by
+sound and by seat replies, a wake is always pending when a beat ends, and the next beat starts within the same
+second. On the pilot machine a watcher polling every two seconds found no gap in nine hours. Make the gap:
+
+1. Pause mesh wakes for the being: `python3 sage/scripts/seat_run_requests.py pause --minutes 60 --reason "<why>"`.
+   It prints a `SEAT_PAUSE_TOKEN`; keep it, because `resume` is refused without it.
+2. Stop the unit that feeds wakes from the senses (the presence feeder). The being hears nothing until it is
+   started again, so keep this short.
+3. Wait until `systemctl --user is-active sage-heartbeat.service` has said `inactive` for several seconds in a
+   row. A beat already running finishes first, and one queued wake may start one more.
+4. Do the move (it restarts the units named by `--stop`), then start the feeder if it is not running, and
+   `resume` with the token.
+
+If no gap comes, start the feeder and resume anyway, and change nothing.
+
 ## Its units
 
     python3 sage/gateway/entity_units.py render  ...          # prints them
