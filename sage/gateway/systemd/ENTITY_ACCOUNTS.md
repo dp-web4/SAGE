@@ -170,6 +170,23 @@ No test executes under a second uid or calls systemd, so these are unproven unti
 - `deploy_code.sh --apply` under `sudo`, where git runs as the checkout's owner through `runuser`;
 - `ps -u <name>` shows the beat, the daemon, the memory server and a seat-approved run under the being's uid.
 
+## Waking a being that runs as its own account
+
+A beat is started by asking the user manager that owns the beat unit. After the cutover that is the being's
+manager, and `systemctl --user` reaches only the caller's own. The presence feeder and a seat run as the
+machine's account, so they can no longer start a beat by asking.
+
+They knock instead. The being's units include `sage-heartbeat-wake.path`, which watches a directory in its
+home (`~/.local/state/sage/wake`, mode `2770`, so its group can write). A waker of another account is given
+`SAGE_WAKE_DOOR=<that directory>`, and waking becomes creating an empty file there. The being's manager then
+runs `sage.gateway.wake_door`, which empties the door and starts a beat, or queues one behind a running beat.
+
+A knock carries no words, sender or authority. What happened is recorded in the pending set as before, and
+that file is now in the body's directory (`SAGE_BODY_DIR`), where both accounts read it.
+
+After a cutover, set `SAGE_WAKE_DOOR` for the presence feeder's unit and in the seat's environment. Do not set
+it for the being's own units. Unset, waking is exactly as it was.
+
 ## The body's voice
 
 Sound is played through the audio session of the account the desktop and the cortex run as. A being's account

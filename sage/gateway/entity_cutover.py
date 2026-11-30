@@ -42,7 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sage.gateway import entity_account as ea  # noqa: E402
 from sage.gateway import entity_units as eu  # noqa: E402
 
-OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat.timer"]
+OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat-wake.path",
+             "sage-heartbeat.timer"]
 CREATED_BY_CUTOVER = "its instance directory (its own, to write)"
 
 

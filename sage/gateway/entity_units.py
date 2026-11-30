@@ -62,7 +62,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(code, "membot"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
-            "speak_socket": speak_socket,
+            "speak_socket": speak_socket, "wake_door": os.path.join(home, ".local", "state", "sage", "wake"),
             "unit_dir": os.path.join(home, ".config", "systemd", "user"),
             "slice_dropin": f"/etc/systemd/system/user-{acct.pw_uid}.slice.d/50-sage-caps.conf"}
 
@@ -108,6 +108,28 @@ Unit=sage-heartbeat.service
 
 [Install]
 WantedBy=timers.target
+"""
+    out[os.path.join(u, "sage-heartbeat-wake.path")] = head + f"""[Unit]
+Description=The wake door of {L['member']}: a waker of another account leaves a file here
+
+[Path]
+DirectoryNotEmpty={L['wake_door']}
+MakeDirectory=yes
+DirectoryMode=2770
+Unit=sage-heartbeat-wake.service
+
+[Install]
+WantedBy=default.target
+"""
+    out[os.path.join(u, "sage-heartbeat-wake.service")] = head + f"""[Unit]
+Description=Answer the wake door of {L['member']}: start a beat, or queue one behind the running beat
+
+[Service]
+Type=oneshot
+WorkingDirectory={L['code']}
+EnvironmentFile={L['env_file']}
+ExecStart={L['python']} -m sage.gateway.wake_door {L['wake_door']}
+UMask={UMASK}
 """
     out[os.path.join(u, "sage-daemon.service")] = head + f"""[Unit]
 Description=SAGE daemon ({L['member']})

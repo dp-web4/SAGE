@@ -141,3 +141,82 @@ def test_the_beings_units_carry_the_socket_and_readiness_names_a_missing_voice(t
     assert "SAGE_SPEAK_SOCKET" not in eu.render(none)[none["env_file"]]
     row = next(r for r in eu.readiness(none) if r["what"].startswith("the body's voice"))
     assert not row["ok"] and "cannot reach the machine's audio session" in row["why"] and "speak_service" in row["fix"]
+
+
+# --- the wake door: a waker of another account asks the being's manager for a beat ---------------------------
+
+def test_with_the_door_named_a_wake_is_a_file_left_there_and_no_scheduler_is_asked(tmp_path, monkeypatch):
+    from sage.gateway import arousal
+    door = tmp_path / "wake"
+    door.mkdir()
+    asked = []
+    monkeypatch.setattr(arousal, "_systemd", lambda *a, **k: asked.append(a))
+    monkeypatch.setattr(arousal, "WAKE_DOOR", str(door))
+    got = arousal._start_wake()
+    assert got["start_accepted"] is True and got["via"] == "wake door" and got["started"] is None
+    assert arousal.arm_next() == {"armed": True, "via": "wake door"}
+    left = sorted(p.name for p in door.iterdir())
+    assert len(left) == 2 and all(n.startswith("wake-") for n in left) and not asked
+    assert all((door / n).stat().st_size == 0 for n in left)            # a knock carries nothing
+
+
+def test_a_door_that_cannot_be_written_is_a_wake_that_was_not_accepted(tmp_path, monkeypatch):
+    from sage.gateway import arousal
+    monkeypatch.setattr(arousal, "WAKE_DOOR", str(tmp_path / "absent"))
+    got = arousal._start_wake()
+    assert got["start_accepted"] is False and "could not be written" in got["wake_error"]
+    assert arousal.arm_next()["armed"] is False
+
+
+def test_the_beings_side_empties_the_door_and_starts_a_beat_or_queues_one(tmp_path, monkeypatch):
+    from sage.gateway import arousal
+    door = tmp_path / "wake"
+    door.mkdir()
+    monkeypatch.setattr(arousal, "WAKE_DOOR", "")
+    monkeypatch.setattr(arousal, "_start_wake", lambda: {"start_accepted": True})
+    monkeypatch.setattr(arousal, "arm_next", lambda: {"armed": True})
+    assert arousal.answer_door(str(door)) == {"knocks": 0}              # nothing left: nothing started
+    for n in ("wake-1-1", "wake-2-2", "not-a-knock"):
+        (door / n).write_text("")
+    monkeypatch.setattr(arousal, "beat_running", lambda: False)
+    assert arousal.answer_door(str(door)) == {"knocks": 2, "start_accepted": True}
+    assert [p.name for p in door.iterdir()] == ["not-a-knock"]
+    (door / "wake-3-3").write_text("")
+    monkeypatch.setattr(arousal, "beat_running", lambda: True)
+    assert arousal.answer_door(str(door)) == {"knocks": 1, "next": {"armed": True}}
+    assert "error" in arousal.answer_door(str(tmp_path / "absent"))
+
+
+def test_the_door_command_refuses_to_answer_a_door_it_would_knock_on(tmp_path, monkeypatch, capsys):
+    from sage.gateway import arousal, wake_door
+    monkeypatch.setattr(arousal, "WAKE_DOOR", str(tmp_path))
+    assert wake_door.main([str(tmp_path)]) == 2 and "knock on it again" in capsys.readouterr().err
+    monkeypatch.setattr(arousal, "WAKE_DOOR", "")
+    assert wake_door.main([str(tmp_path)]) == 0 and '"knocks": 0' in capsys.readouterr().out
+    assert wake_door.main([]) == 2
+
+
+def test_the_beings_units_watch_its_door_and_its_own_units_do_not_carry_the_door(tmp_path):
+    from collections import namedtuple
+    from sage.gateway import entity_units as eu
+    acct = namedtuple("PW", "pw_name pw_uid pw_gecos pw_dir")("widget-01", 3000, "", str(tmp_path / "home"))
+    lay = eu.layout(acct, "widget-being", "m:4b", body_dir=str(tmp_path / "body"), code=str(tmp_path / "opt"), machine="host")
+    files = eu.render(lay)
+    path_unit = files[os.path.join(lay["unit_dir"], "sage-heartbeat-wake.path")]
+    assert f"DirectoryNotEmpty={lay['home']}/.local/state/sage/wake" in path_unit and "DirectoryMode=2770" in path_unit
+    svc = files[os.path.join(lay["unit_dir"], "sage-heartbeat-wake.service")]
+    assert f"-m sage.gateway.wake_door {lay['wake_door']}" in svc
+    assert "SAGE_WAKE_DOOR" not in files[lay["env_file"]]
+
+
+def test_the_pending_set_is_in_the_bodys_directory(monkeypatch):
+    import subprocess
+    import sys
+    probe = "from sage.gateway import arousal; print(arousal.PENDING_PATH)"
+    env = {k: v for k, v in os.environ.items() if k not in ("SAGE_PENDING_EVENTS", "SAGE_BODY_DIR")}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env).stdout.strip()
+    assert out == os.path.expanduser("~/.sprout/pending_events.json")
+    env["SAGE_BODY_DIR"] = "/var/lib/sage/body"
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env).stdout.strip()
+    assert out == "/var/lib/sage/body/pending_events.json"
