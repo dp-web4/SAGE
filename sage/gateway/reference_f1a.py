@@ -967,6 +967,48 @@ def _where_it_diverged(text: str, old: str, width: int = 160) -> str:
             ties.append(i)
     best_i = ties[0] if ties else -1
     cut = lambda s: s if len(s) <= width else s[:width] + "…"  # noqa: E731
+    if best_k == 0 and len(want) > 1 and want[0].strip():
+        # THE FIRST LINE MATCHED; THE SECOND MISSED ITS INDENT. memory_edit matches old as a
+        # substring, so a first line sent without its leading spaces still matches: it is the
+        # END of the file's line. Only lines 2.. must equal whole file lines. The exact-line
+        # pass above cannot see that, so this refusal used to say "Your first line is not in
+        # the file", which was false, and never named the line that actually missed. Measured
+        # 2026-12-01 on cbp-being: 255 refused multi-line edits had a first line that was the
+        # indent-stripped tail of a file line quoted in the same refusal; at 18:22Z its right
+        # fix for lines 50-51 was refused because its line 2 lacked the file's 4 spaces, and
+        # its next say explained the stop with invented arithmetic instead.
+        tail_k, tail_ties = 0, []
+        for i, line in enumerate(have):
+            if line == want[0] or not line.endswith(want[0]) or line[:-len(want[0])].strip():
+                continue
+            k = 1
+            while k < len(want) and i + k < len(have) and have[i + k] == want[k]:
+                k += 1
+            if k > tail_k:
+                tail_k, tail_ties = k, [i]
+            elif k == tail_k:
+                tail_ties.append(i)
+        if tail_k and tail_k < len(want):
+            i = tail_ties[0]
+            msg = (f" Your first line IS in the file: it is the end of line {i + 1}, after its "
+                   f"{len(have[i]) - len(want[0])} leading spaces, and old may start there.")
+            if tail_k > 1:
+                msg += (f" Your lines 2-{tail_k} match lines {i + 2}-{i + tail_k} of the file "
+                        f"exactly.")
+            if len(tail_ties) > 1:
+                msg += (" (The same lines also follow line "
+                        + ", ".join(str(t + 1) for t in tail_ties[1:4]) + ".)")
+            if i + tail_k >= len(have):
+                return msg + f" Your line {tail_k + 1} is past the end of the file."
+            mine, theirs = want[tail_k], have[i + tail_k]
+            msg += (f" The miss is your line {tail_k + 1}, {cut(mine)!r}; the file's line "
+                    f"{i + tail_k + 1} is {cut(theirs)!r}.")
+            if mine.strip() == theirs.strip():
+                msg += (f" They differ only in the spaces at the start: the file's line starts "
+                        f"with {_leading_spaces(theirs)}, yours with {_leading_spaces(mine)}. "
+                        f"Every line of old after the first needs the spaces the file has, and "
+                        f"so does every line of new, or the replaced lines will not line up.")
+            return msg
     if best_k == 0:
         # No line matches exactly. Name the nearest one, so indentation or one changed word
         # is visible rather than guessed at. Rank on the STRIPPED text, then show the line as it
