@@ -14,6 +14,9 @@ No path is spelled twice: the home is the account's pw_dir, the code is CODE_ROO
 directory and the endpoints are the machine's, given once on the command line and written into one environment
 file the units share. `install` writes unit files and the slice cap and stops there. It does not move the being's
 files, enable linger, or stop the operator's units: that cutover is a later slice, in a gap between beats.
+
+The defaults are the first machine's (Sprout). What differs on another machine is said on the command line, not
+edited here: `--no-body` (no cortex and no voice), `--python`, `--beat-arg=` and `--cap`.
 """
 from __future__ import annotations
 
@@ -32,8 +35,11 @@ from sage.gateway import entity_runner as er  # noqa: E402
 CODE_ROOT = "/opt/sage"
 PYTHON = "/usr/bin/python3"
 BEAT_TIMEOUT_S = 1500
+#: What the beat is started with after its member, model and instance, unless --beat-arg names something else.
+BEAT_ARGS = ("--max-steps", "8")
 #: Per-unit caps, from sage/gateway/systemd/caps (measured on Sprout 2026-11-28). The slice cap is their sum: it
 #: bounds everything the being's account runs, its own jobs included, and no unit alone can spend it all.
+#: Another machine's measurements are given with --cap; a beat that peaks above MemoryMax is killed by it.
 CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256, 400)}
 TASKS_MAX = 64
 
@@ -44,20 +50,43 @@ TASKS_MAX = 64
 UMASK = "0007"
 
 
-def _caps(unit: str) -> str:
-    high, mx = CAPS[unit]
+def _caps(caps: dict, unit: str) -> str:
+    high, mx = caps[unit]
     return (f"UMask={UMASK}\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\n"
             f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={TASKS_MAX}\n")
 
 
+def parse_caps(specs: Iterable[str]) -> Dict[str, Tuple[int, int]]:
+    """{unit: (high, max)} in MiB from `UNIT=HIGH:MAX` strings. ValueError names the one that is wrong."""
+    out = {}
+    for spec in specs:
+        unit, _, pair = spec.partition("=")
+        if unit not in CAPS:
+            raise ValueError(f"--cap {spec}: no unit named {unit!r} is capped (the units are {', '.join(CAPS)})")
+        try:
+            high, mx = (int(v) for v in pair.split(":"))
+        except ValueError:
+            raise ValueError(f"--cap {spec}: write it as UNIT=HIGH:MAX, two whole numbers of MiB") from None
+        if not 0 < high <= mx:
+            raise ValueError(f"--cap {spec}: MemoryHigh ({high}M) must be above 0 and not above MemoryMax ({mx}M)")
+        out[unit] = (high, mx)
+    return out
+
+
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
-           seat_uids: Iterable[int] = (), speak_socket: str = "") -> dict:
-    """Every path and name the units use, derived from the account. `acct` is a passwd entry."""
+           seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
+           beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None) -> dict:
+    """Every path and name the units use, derived from the account. `acct` is a passwd entry.
+
+    `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
+    it, so the units name neither. `python`, `beat_args` and `caps` replace PYTHON, BEAT_ARGS and entries of
+    CAPS for a machine whose facts differ; left out, every rendered byte is what it was."""
     code = code or os.path.join(CODE_ROOT, "current")
     home = acct.pw_dir
     return {"name": acct.pw_name, "uid": acct.pw_uid, "home": home, "member": member, "model": model,
-            "machine": machine or socket.gethostname(), "code": code, "python": PYTHON,
+            "machine": machine or socket.gethostname(), "code": code, "python": python or PYTHON,
+            "no_body": no_body, "beat_args": list(beat_args) or list(BEAT_ARGS), "caps": {**CAPS, **(caps or {})},
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
@@ -74,9 +103,14 @@ def render(lay: dict) -> Dict[str, str]:
            f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={BEAT_TIMEOUT_S}",
            f"SAGE_MACHINE={L['machine']}", f"SAGE_MODEL={L['model']}", f"SAGE_BEING_INSTANCE={L['instance']}",
            f"OLLAMA_HOST={L['model_url']}", f"SAGE_PENDING_EVENTS={os.path.join(L['body_dir'], 'pending_events.json')}"]
+    if L["no_body"]:
+        # No cortex, so no body directory to name. Unset, the beat reads its body where it does on such a machine
+        # today: under its own "~", where no provider writes and body.py creates nothing. Its pending set is then
+        # its own too (arousal.PENDING_PATH), which the beat does create; see ENTITY_ACCOUNTS.md.
+        env = [e for e in env if not e.startswith(("SAGE_BODY_DIR=", "SAGE_PENDING_EVENTS="))]
     if L["hestia_socket"]:
         env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
-    if L["speak_socket"]:
+    if L["speak_socket"] and not L["no_body"]:
         env.append(f"SAGE_SPEAK_SOCKET={L['speak_socket']}")
     head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
@@ -91,11 +125,11 @@ Wants=membot.service
 Type=oneshot
 WorkingDirectory={L['code']}
 EnvironmentFile={L['env_file']}
-ExecStart={L['python']} -m sage.gateway.heartbeat --member {L['member']} --model {L['model']} --instance {L['instance']} --max-steps 8
+ExecStart={L['python']} -m sage.gateway.heartbeat --member {L['member']} --model {L['model']} --instance {L['instance']} {' '.join(L['beat_args'])}
 TimeoutStartSec={BEAT_TIMEOUT_S}
 StandardOutput=append:{L['instance']}/heartbeat.log
 StandardError=inherit
-{_caps('sage-heartbeat')}"""
+{_caps(L['caps'], 'sage-heartbeat')}"""
     out[os.path.join(u, "sage-heartbeat.timer")] = head + """[Unit]
 Description=SAGE being heartbeat after 30 minutes of inactivity
 
@@ -147,7 +181,7 @@ Environment=SAGE_CHAT_HISTORY_PATH={L['instance']}/chat_history.jsonl
 ExecStart={L['code']}/bin/sage-daemon
 Restart=on-failure
 RestartSec=30
-{_caps('sage-daemon')}
+{_caps(L['caps'], 'sage-daemon')}
 [Install]
 WantedBy=default.target
 """
@@ -163,7 +197,7 @@ Environment=MEMBOT_DATA_DIR={L['home']}/membot
 ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --host 127.0.0.1 --port 8010 --writable --mount {L['member']}
 Restart=on-failure
 RestartSec=5
-{_caps('membot')}
+{_caps(L['caps'], 'membot')}
 [Install]
 WantedBy=default.target
 """
@@ -177,11 +211,11 @@ EnvironmentFile={L['env_file']}
 ExecStart={L['python']} -m sage.gateway.entity_runner serve --socket {L['runner_socket']} --root {L['instance']} --scope {' '.join(f'--allow-uid {n}' for n in L['seat_uids'])}
 Restart=on-failure
 RestartSec=5
-{_caps('sage-heartbeat')}
+{_caps(L['caps'], 'sage-heartbeat')}
 [Install]
 WantedBy=default.target
 """
-    high, mx = (sum(v[i] for v in CAPS.values()) + CAPS["sage-heartbeat"][i] for i in (0, 1))
+    high, mx = (sum(v[i] for v in L["caps"].values()) + L["caps"]["sage-heartbeat"][i] for i in (0, 1))
     out[L["slice_dropin"]] = (f"# Everything {L['name']} (uid {L['uid']}) runs, together: the sum of its units' caps (SAGE #834).\n"
                               f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={TASKS_MAX * 4}\n")
     return out
@@ -217,10 +251,14 @@ def readiness(lay: dict) -> List[dict]:
          fix="deploy_code.sh copies it when the release build exists")
     path("its instance directory (its own, to write)", lay["instance"], os.R_OK | os.W_OK,
          fix="the cutover moves the being's files here and gives them to the account")
-    path("the body's perception (read)", os.path.join(lay["body_dir"], "perception.json"),
-         fix="set SAGE_BODY_DIR, for the cortex and here, to a directory outside the operator's home")
-    path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
-         fix="an ACL entry for the account on that directory (a grant, like any reach outside its home)")
+    if lay["no_body"]:
+        # Declared absent, not forgotten: the row stays, so a reader sees the question was answered.
+        rows.append({"what": "the body's directory (perception and gaze)", "where": NO_BODY, "ok": True, "why": "", "fix": ""})
+    else:
+        path("the body's perception (read)", os.path.join(lay["body_dir"], "perception.json"),
+             fix="set SAGE_BODY_DIR, for the cortex and here, to a directory outside the operator's home")
+        path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
+             fix="an ACL entry for the account on that directory (a grant, like any reach outside its home)")
     path("the memory server's code", os.path.join(lay["membot_dir"], "membot_server.py"),
          fix="deploy membot read-only beside the SAGE code (deploy_membot.sh)")
     path("the memory server's environment", os.path.join(lay["membot_dir"], ".venv", "bin", "python"),
@@ -245,7 +283,10 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
                      "ok": ok, "why": why,
                      "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
-    if lay["speak_socket"]:
+    if lay["no_body"]:
+        rows.append({"what": "the body's voice (it speaks through the machine's speak service)", "where": NO_BODY,
+                     "ok": True, "why": "", "fix": ""})
+    elif lay["speak_socket"]:
         path("the body's voice (it speaks through the machine's speak service)", lay["speak_socket"], os.R_OK | os.W_OK,
              fix="run sage.embodiment.speak_service as the machine's account, with --allow-uid for this account")
     else:
@@ -272,6 +313,7 @@ def describe(rows: List[dict]) -> str:
 
 
 WAKE_DOOR_ROW = "its wake door (a waker of another account leaves a file there)"
+NO_BODY = "(none on this machine: --no-body says it has no cortex and no voice)"
 
 
 def make_door(lay: dict, chown=os.chown) -> str:
@@ -324,8 +366,29 @@ def main(argv=None) -> int:
     ap.add_argument("--alias", default="", help="with `check`, before the account is made: answer for the account "
                                                  "the setup script would create for this alias")
     ap.add_argument("--registry", default=str(ea.REGISTRY))
+    ap.add_argument("--no-body", action="store_true",
+                    help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
+    ap.add_argument("--python", default="", help=f"the interpreter the being's units run (default {PYTHON})")
+    ap.add_argument("--beat-arg", action="append", default=[], metavar="ARG",
+                    help=f"one argument of the beat, in place of `{' '.join(BEAT_ARGS)}` (repeatable, in order; "
+                         "written with `=` because it starts with dashes: --beat-arg=--max-steps --beat-arg=0)")
+    ap.add_argument("--cap", action="append", default=[], metavar="UNIT=HIGH:MAX",
+                    help=f"this machine's measured MemoryHigh and MemoryMax for one unit, in MiB (repeatable; "
+                         f"units: {', '.join(CAPS)})")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
+    if a.no_body and (a.body_dir or a.speak_socket):
+        print("--no-body says this machine has no cortex and no voice; it cannot be given with --body-dir "
+              "(or SAGE_BODY_DIR) or --speak-socket", file=sys.stderr)
+        return 2
+    try:
+        caps = parse_caps(a.cap)
+    except ValueError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+    if any(not s or s.split() != [s] for s in a.beat_arg):
+        print("refused: a --beat-arg is one argument with no space in it; give each its own --beat-arg=", file=sys.stderr)
+        return 2
     lct = ea.instance_lct(a.instance)
     acct = ea.find_account(lct)
     if acct is None and a.verb == "check" and a.alias and lct:
@@ -344,11 +407,13 @@ def main(argv=None) -> int:
     if acct is None:
         print(f"no account is made for {lct or a.instance} yet: run setup_entity_user.sh first", file=sys.stderr)
         return 2
-    if not a.body_dir:
-        print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes", file=sys.stderr)
+    if not a.body_dir and not a.no_body:
+        print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes. "
+              "On a machine with no cortex and no voice, say so with --no-body", file=sys.stderr)
         return 2
     lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir,
-                 seat_uids=a.seat_uid, speak_socket=a.speak_socket)
+                 seat_uids=a.seat_uid, speak_socket=a.speak_socket, no_body=a.no_body, python=a.python,
+                 beat_args=a.beat_arg, caps=caps)
     if a.verb == "check":
         rows = readiness(lay)
         print(describe(rows))
