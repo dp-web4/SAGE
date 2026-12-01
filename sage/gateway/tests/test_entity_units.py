@@ -323,3 +323,27 @@ def test_a_cap_given_changes_that_unit_and_the_slice_and_a_wrong_one_is_refused(
         assert rc == 2 and why in err and bad in err and not out, bad
     rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--cap", "membot=300:500", "--cap", "sage-daemon=200:400")
     assert rc == 0 and "MemoryHigh=300M\nMemoryMax=500M\n" in out and f"MemoryMax={1200 * 2 + 400 + 500}M" in out
+
+
+def test_with_no_body_the_pending_set_is_blocked_until_it_is_named(tmp_path, monkeypatch, capsys):
+    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, body_dir="", no_body=True))}
+    assert not rows[eu.PENDING_ROW]["ok"] and "--pending-events" in rows[eu.PENDING_ROW]["fix"]
+    assert eu.PENDING_ROW not in {r["what"] for r in eu.readiness(_lay(tmp_path))}       # a body names it already
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o700)
+    lay = _lay(tmp_path, body_dir="", no_body=True, pending_events=str(shared / "pending_events.json"))
+    assert f"SAGE_PENDING_EVENTS={shared}/pending_events.json\n" in eu.render(lay)[lay["env_file"]]
+    row = {r["what"]: r for r in eu.readiness(lay)}[eu.PENDING_ROW]
+    assert row["where"] == str(shared) and not row["ok"]                    # asked for the being's uid, not ours
+    rc, out, err = _main(monkeypatch, capsys, "render", "--no-body", "--pending-events", "/srv/sage/pending_events.json")
+    assert rc == 0 and "SAGE_PENDING_EVENTS=/srv/sage/pending_events.json\n" in out and "SAGE_BODY_DIR" not in out
+
+
+def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
+    for bad in ("--beat-arg=50%", "--beat-arg=$HOME", "--beat-arg='x'", '--beat-arg="x"', "--beat-arg=a\\b"):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", bad)
+        assert rc == 2 and "one argument" in err and not out, bad
+    for flag, bad in (("--python", "python3"), ("--python", "/opt/my env/python"), ("--python", "/opt/%h/python"),
+                      ("--pending-events", "pending.json")):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", flag, bad)
+        assert rc == 2 and "absolute path" in err and flag in err and not out, bad

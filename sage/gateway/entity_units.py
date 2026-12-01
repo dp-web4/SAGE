@@ -76,17 +76,19 @@ def parse_caps(specs: Iterable[str]) -> Dict[str, Tuple[int, int]]:
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
            seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
-           beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None) -> dict:
+           beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry.
 
     `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
     it, so the units name neither. `python`, `beat_args` and `caps` replace PYTHON, BEAT_ARGS and entries of
-    CAPS for a machine whose facts differ; left out, every rendered byte is what it was."""
+    CAPS for a machine whose facts differ; left out, every rendered byte is what it was. `pending_events` names
+    the pending set both the beat and the machine's waker write; with a body it defaults to one inside the body
+    directory, and with none it must be named or `check` stays BLOCKED on it."""
     code = code or os.path.join(CODE_ROOT, "current")
     home = acct.pw_dir
     return {"name": acct.pw_name, "uid": acct.pw_uid, "home": home, "member": member, "model": model,
             "machine": machine or socket.gethostname(), "code": code, "python": python or PYTHON,
-            "no_body": no_body, "beat_args": list(beat_args) or list(BEAT_ARGS), "caps": {**CAPS, **(caps or {})},
+            "no_body": no_body, "pending_events": pending_events, "beat_args": list(beat_args) or list(BEAT_ARGS), "caps": {**CAPS, **(caps or {})},
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
@@ -108,6 +110,8 @@ def render(lay: dict) -> Dict[str, str]:
         # today: under its own "~", where no provider writes and body.py creates nothing. Its pending set is then
         # its own too (arousal.PENDING_PATH), which the beat does create; see ENTITY_ACCOUNTS.md.
         env = [e for e in env if not e.startswith(("SAGE_BODY_DIR=", "SAGE_PENDING_EVENTS="))]
+    if L["pending_events"]:
+        env = [e for e in env if not e.startswith("SAGE_PENDING_EVENTS=")] + [f"SAGE_PENDING_EVENTS={L['pending_events']}"]
     if L["hestia_socket"]:
         env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
     if L["speak_socket"] and not L["no_body"]:
@@ -283,6 +287,16 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
                      "ok": ok, "why": why,
                      "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
+    if lay["no_body"] and lay["pending_events"]:
+        path(PENDING_ROW, os.path.dirname(lay["pending_events"]), os.R_OK | os.W_OK | os.X_OK,
+             fix="the beat and the machine's waker both write it: put it where both accounts can (a group or an ACL)")
+    elif lay["no_body"]:
+        # Without a body directory nothing names a set both sides share: the beat's default is under the being's
+        # own home, the waker's under its account's. That passes nothing and loses events, so it is not ok.
+        rows.append({"what": PENDING_ROW, "where": "(none given)", "ok": False,
+                     "why": "with --no-body the beat's default set is under its own home and a waker of another "
+                            "account writes its own, so events are lost without an error",
+                     "fix": "pass --pending-events PATH, in a place the being's account and the waker's both write"})
     if lay["no_body"]:
         rows.append({"what": "the body's voice (it speaks through the machine's speak service)", "where": NO_BODY,
                      "ok": True, "why": "", "fix": ""})
@@ -313,6 +327,9 @@ def describe(rows: List[dict]) -> str:
 
 
 WAKE_DOOR_ROW = "its wake door (a waker of another account leaves a file there)"
+#: What systemd's ExecStart reads specially besides space: specifiers, variables, quotes and escapes.
+UNIT_SPECIAL = "%$\"'\\"
+PENDING_ROW = "the pending set (written by the beat and by the machine's waker)"
 NO_BODY = "(none on this machine: --no-body says it has no cortex and no voice)"
 
 
@@ -368,6 +385,9 @@ def main(argv=None) -> int:
     ap.add_argument("--registry", default=str(ea.REGISTRY))
     ap.add_argument("--no-body", action="store_true",
                     help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
+    ap.add_argument("--pending-events", default="", metavar="PATH",
+                    help="the pending set the beat and the machine's waker share (default: in the body directory; "
+                         "with --no-body, required for `check` to pass)")
     ap.add_argument("--python", default="", help=f"the interpreter the being's units run (default {PYTHON})")
     ap.add_argument("--beat-arg", action="append", default=[], metavar="ARG",
                     help=f"one argument of the beat, in place of `{' '.join(BEAT_ARGS)}` (repeatable, in order; "
@@ -386,9 +406,17 @@ def main(argv=None) -> int:
     except ValueError as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
-    if any(not s or s.split() != [s] for s in a.beat_arg):
-        print("refused: a --beat-arg is one argument with no space in it; give each its own --beat-arg=", file=sys.stderr)
+    # systemd's ExecStart splits on space, expands % and $, and reads quotes and backslashes: any of those would
+    # render to something other than the argument given.
+    if any(not s or s.split() != [s] or any(c in s for c in UNIT_SPECIAL) for s in a.beat_arg):
+        print(f"refused: a --beat-arg is one argument with no space and none of {UNIT_SPECIAL} in it; "
+              "give each its own --beat-arg=", file=sys.stderr)
         return 2
+    for flag, val in (("--python", a.python), ("--pending-events", a.pending_events)):
+        if val and (not os.path.isabs(val) or val.split() != [val] or any(c in val for c in UNIT_SPECIAL)):
+            print(f"refused: {flag} {val!r} must be an absolute path with no space and none of {UNIT_SPECIAL}",
+                  file=sys.stderr)
+            return 2
     lct = ea.instance_lct(a.instance)
     acct = ea.find_account(lct)
     if acct is None and a.verb == "check" and a.alias and lct:
@@ -413,7 +441,7 @@ def main(argv=None) -> int:
         return 2
     lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir,
                  seat_uids=a.seat_uid, speak_socket=a.speak_socket, no_body=a.no_body, python=a.python,
-                 beat_args=a.beat_arg, caps=caps)
+                 beat_args=a.beat_arg, caps=caps, pending_events=a.pending_events)
     if a.verb == "check":
         rows = readiness(lay)
         print(describe(rows))

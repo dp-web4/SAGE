@@ -145,7 +145,9 @@ directory, and with no cortex nothing writes a reading there. Its pending set is
 defaults to `~/.sprout/pending_events.json`, and every beat creates that directory when it claims the set. Under
 the being's own account that is the being's `~`, while a waker of another account still writes the operator's:
 before a cutover on such a machine, both sides need one `SAGE_PENDING_EVENTS`, in a place both can write. That
-place is not chosen here.
+place is not chosen here, but it is checked: with `--no-body`, `check` holds a row for the pending set BLOCKED
+until `--pending-events PATH` names it, and then asks whether the being's account can write its directory
+(give the waker's side the same path). `render` writes that path into the environment file.
 
 ## The body's directory
 
