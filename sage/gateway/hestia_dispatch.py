@@ -4661,6 +4661,11 @@ class HestiaF1aDispatcher:
         result = {"conversation": to, "seq": turn["seq"],
                   "said": said, "action_id": action_id, "answers": answers}
         # WHAT IS STILL WAITING, so an answer that did not name its turn is seen the same beat.
+        # IT POINTS AT A MOVE THE HARNESS TAKES (#898, open question 2). This used to say "the next say
+        # can name it". The next say in the same turn is refused by one-utterance-per-conversation-per-turn
+        # (being_tool_loop, dp 10-04). Legion's records, 11-26 to 11-30: 22 says carried answers and 20 of
+        # them were that refused second say, each one doing what this line told it to do. The next beat is
+        # where a say is accepted, so the line names the next beat.
         try:
             still = conv.unanswered(self.memory_root, to, self.member)
         except Exception:
@@ -4670,7 +4675,8 @@ class HestiaF1aDispatcher:
                 f"{', '.join(str(t.get('seq')) for t in still)} in {to!r} "
                 f"{'is' if len(still) == 1 else 'are'} still waiting on you: this turn "
                 + (f"answered {', '.join(map(str, answers))}" if answers else "named no turn it answers")
-                + ". If it was your answer to one of them, the next say can name it with answers.")
+                + f". You have spoken in {to!r} this turn, so another say there now is not sent;"
+                + " if this was your answer to one of them, your say in the next beat can name it with answers.")
         _verbs = call_text_verbs(turn["text"])
         if _verbs:
             result["not_performed"] = _call_text_note(_verbs)
