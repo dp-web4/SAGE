@@ -150,21 +150,40 @@ def can_reach(path: str, uid: int, gids: Iterable[int], want: int = os.R_OK, bel
     a grant outside an entity's home is written as one. `below` names a directory whose own ancestors are taken
     as reachable; the check starts with what is inside it.
 
-    A link is followed: when any part of `path` is a link, the place it resolves to is walked as well, since the
-    account has to cross that place's ancestors too (an interpreter linked into somebody's home is not reachable
-    however open the link's own directory is). `below` covers the resolved place only when it lies inside it.
+    Links are followed one hop at a time: when a part of `path` is a link, the path it names is walked as well,
+    and so on to the end of the chain, since the account has to cross the ancestors of every hop (an interpreter
+    linked into somebody's home is not reachable however open the link's own directory is, and neither is one
+    whose chain passes through a closed directory on the way to an open one). `below` covers a hop only when the
+    hop lies inside it.
     """
     gids = set(gids)
     ok, why = _walk(path, uid, gids, want, below)
-    real = os.path.realpath(path)
-    if ok and real != os.path.abspath(path):
-        rbelow = os.path.realpath(below) if below else ""
-        if rbelow and Path(rbelow) not in Path(real).parents:
-            rbelow = ""
-        ok, why = _walk(real, uid, gids, want, rbelow)
+    hop = os.path.abspath(path)
+    for _ in range(40):                                  # the kernel gives up on a chain at about this length
+        if not ok:
+            break
+        nxt = _next_hop(hop)
+        if nxt is None:
+            return True, ""
+        hop = nxt
+        inside = bool(below) and Path(below) in Path(hop).parents
+        ok, why = _walk(hop, uid, gids, want, below if inside else "")
         if not ok:
             why = f"{why}, where {path} leads"
+    else:
+        return False, f"{path} (too many links)"
     return ok, why
+
+
+def _next_hop(path: str):
+    """`path` with its first link replaced by what that link names, or None when no part of it is a link."""
+    parts = Path(path).parts
+    for i in range(1, len(parts) + 1):
+        head = os.path.join(*parts[:i])
+        if os.path.islink(head):
+            target = os.path.normpath(os.path.join(os.path.dirname(head), os.readlink(head)))
+            return os.path.join(target, *parts[i:])
+    return None
 
 
 def _walk(path: str, uid: int, gids: set, want: int, below: str) -> Tuple[bool, str]:
