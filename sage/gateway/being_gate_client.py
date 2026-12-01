@@ -1928,6 +1928,21 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
                              f"— [\"scratch/a.py\", \"scratch/b.md\"] — or as one path per entry; "
                              f"a comma- or space-separated string is accepted and split, but a "
                              f"single path with a space in it is not")
+        if i > 0 and n.startswith("-"):
+            # A FLAG IN 'data' IS A COMMAND LINE. cbp-being, 2026-12-01 04:49Z: to run its own
+            # script as LeakyReLU h2=16 it sent data=["--activation", "LeakyReLU", "--alpha",
+            # "0.001", "--h2", "16"] twice in one beat, was told only "run paths are plain
+            # paths", then wrote a params .yaml the script never opened and ran the defaults
+            # (its script had no argparse, and its "LeakyReLU" sections built nn.ReLU()). The
+            # mapping refusal above already names the route; this one has to name it too.
+            import json
+            flags = [d for d in names[1:] if d.startswith("-")]
+            raise ValueError(
+                f"run passes no command-line arguments to the script, and 'data' is only a "
+                f"list of files to copy in, so {json.dumps(flags[:4])} cannot reach it. Put the "
+                f"settings in the script itself with memory_edit (change the value where the "
+                f"script sets it), or write them to a file the script opens and name that file "
+                f"in 'data'; it appears in /work under its base name.")
         if n.startswith("-") or ".." in n.split("/"):
             raise ValueError(f"run paths are plain paths, got {n!r}")
         if os.path.isabs(n):
