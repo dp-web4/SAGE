@@ -59,7 +59,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
     return {"name": acct.pw_name, "uid": acct.pw_uid, "home": home, "member": member, "model": model,
             "machine": machine or socket.gethostname(), "code": code, "python": PYTHON,
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
-            "model_url": model_url, "membot_dir": membot_dir or os.path.join(code, "membot"),
+            "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
             "speak_socket": speak_socket, "wake_door": os.path.join(home, ".local", "state", "sage", "wake"),
@@ -156,10 +156,11 @@ Description=Memory server for {L['member']} (its own cartridges, in its home)
 
 [Service]
 Type=simple
-WorkingDirectory={L['home']}/membot
+WorkingDirectory={L['membot_dir']}
 EnvironmentFile={L['env_file']}
 Environment=MEMBOT_EMBED_BACKEND=auto
-ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --port 8010 --writable --mount {L['member']}
+Environment=MEMBOT_DATA_DIR={L['home']}/membot
+ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --host 127.0.0.1 --port 8010 --writable --mount {L['member']}
 Restart=on-failure
 RestartSec=5
 {_caps('membot')}
@@ -221,7 +222,9 @@ def readiness(lay: dict) -> List[dict]:
     path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
          fix="an ACL entry for the account on that directory (a grant, like any reach outside its home)")
     path("the memory server's code", os.path.join(lay["membot_dir"], "membot_server.py"),
-         fix="deploy membot read-only beside the SAGE code")
+         fix="deploy membot read-only beside the SAGE code (deploy_membot.sh)")
+    path("the memory server's environment", os.path.join(lay["membot_dir"], ".venv", "bin", "python"),
+         os.R_OK | os.X_OK, fix="deploy_membot.sh copies the checkout's virtual environment with the code")
     if lay["hestia_socket"]:
         path("hestia's socket (it is known there by its uid)", lay["hestia_socket"], os.R_OK | os.W_OK,
              fix="hestia serve --unix, and the uid in hestia's caller map (setup_entity_user.sh --hestia-home)")

@@ -83,6 +83,32 @@ Git never runs as root in this script. The checkout's config belongs to the oper
 runs filter commands that config names. Under `sudo`, every git command runs as the checkout's owner, and root
 only unpacks the stream.
 
+### The memory server's copy
+
+An entity's own memory server (membot) runs under the entity's account too, so its code and its Python
+environment cannot stay in the operator's home either:
+
+    sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout>            # dry run
+    sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --apply    # /opt/sage/membot/<commit>, and current -> it
+    bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --verify
+    sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --rollback
+
+- It copies the tracked files of one commit, and the checkout's virtual environment (`venv/` or `.venv/`, or
+  `--venv <dir>`) as `.venv/`. The environment is copied, not rebuilt: nothing is downloaded or installed as
+  root. It is a build, so `--verify` compares the tracked files with the commit and, for the environment, checks
+  only who owns it and who can write it; it says so. It can be several GB.
+- A copy is named by its commit alone. Deploying the same commit again keeps the copy and its environment as
+  they are, and says so; `--apply` refuses when there is no environment to copy.
+- The environment's interpreter must be one the entity can reach. One linked into the operator's home (pyenv,
+  conda, uv) is not: the dry run warns, and readiness refuses "the memory server's environment", because it
+  follows the link.
+- The copies live under `/opt/sage/membot`, inside the directory that holds the SAGE code copies. Anything that
+  later prunes old code copies there must leave `membot` alone.
+- The being's `membot.service` runs `/opt/sage/membot/current` and sets `MEMBOT_DATA_DIR` to `<home>/membot`,
+  so its cartridges and its log are its own and the copy is only read. That variable needs a membot that has
+  it (membot #15); an older one tries to write its log beside its code and does not start from a read-only copy.
+- The readiness check has a line for the code and a line for the environment's interpreter.
+
 ## Is the account ready to run a beat?
 
     python3 sage/gateway/entity_units.py check --instance sage/instances/<being> --member <id> --model <model> --body-dir <dir>
@@ -126,6 +152,36 @@ Both print their steps and change nothing without `--apply`, and both take `--un
   deploying), or its new files carry no entry for the entity.
 
 Both sides read `SAGE_BODY_DIR`; with it unset every path is where it was.
+
+### Making a gap between beats
+
+The move, and the cutover below, need the beat unit at rest. Do not wait for that: on a being that is woken by
+sound and by seat replies, a wake is always pending when a beat ends, and the next beat starts within the same
+second. On the pilot machine a watcher polling every two seconds found no gap in nine hours. Make the gap:
+
+1. Pause the mesh wakes that answer the being. A pause covers one seat's conversation with one being, and the
+   script takes both from the environment (it has no `--instance`; with no conversation named it pauses
+   `cbp-claude`'s). Name them on the command, once for each seat whose wakes answer this being:
+
+       SAGE_INSTANCE=sage/instances/<being> SAGE_SEAT_CONV=<seat> python3 sage/scripts/seat_run_requests.py pause --minutes 60 --reason "<why>"
+
+   It prints `wakes paused for <seat>` and a `SEAT_PAUSE_TOKEN`. Check that the seat it names is the one you
+   meant before going on, and keep the token: `resume` is refused without it.
+2. Stop the unit that feeds wakes from the senses (the presence feeder). The being hears nothing until it is
+   started again, so keep this short.
+3. Wait until `systemctl --user is-active sage-heartbeat.service` has said `inactive` for several seconds in a
+   row. A beat already running finishes first, and one queued wake may start one more. Other things can still
+   wake the being (its timer, a message from another being, a seat that was not paused), which is why this
+   step waits on the unit itself. Only the cutover checks the beat again on its own, before it changes anything
+   and once more after the operator's units are stopped. `body_move.py` does not look at the beat at all: it
+   stops the units named by `--stop` and renames. So for the move, look at the unit once more right before
+   you run it, and run it at once.
+4. Do the move (it restarts the units named by `--stop`), then start the feeder if it is not running, and
+   hand each paused conversation back with the same two names and its token:
+
+       SAGE_INSTANCE=sage/instances/<being> SAGE_SEAT_CONV=<seat> SEAT_PAUSE_TOKEN=<token> python3 sage/scripts/seat_run_requests.py resume
+
+If no gap comes, start the feeder and resume anyway, and change nothing.
 
 ## Its units
 
