@@ -158,21 +158,21 @@ def can_reach(path: str, uid: int, gids: Iterable[int], want: int = os.R_OK, bel
     """
     gids = set(gids)
     ok, why = _walk(path, uid, gids, want, below)
+    if not ok:
+        return ok, why
     hop = os.path.abspath(path)
+    # `below` as written and as it resolves: a hop that leaves the first by a link in `below`'s own ancestry is
+    # still inside the second.
+    belows = [b for b in dict.fromkeys([below, os.path.realpath(below)] if below else [])]
     for _ in range(40):                                  # the kernel gives up on a chain at about this length
-        if not ok:
-            break
-        nxt = _next_hop(hop)
-        if nxt is None:
+        hop = _next_hop(hop)
+        if hop is None:
             return True, ""
-        hop = nxt
-        inside = bool(below) and Path(below) in Path(hop).parents
-        ok, why = _walk(hop, uid, gids, want, below if inside else "")
+        covered = next((b for b in belows if Path(b) in Path(hop).parents), "")
+        ok, why = _walk(hop, uid, gids, want, covered)
         if not ok:
-            why = f"{why}, where {path} leads"
-    else:
-        return False, f"{path} (too many links)"
-    return ok, why
+            return False, f"{why}, where {path} leads"
+    return False, f"{path} (too many links)"
 
 
 def _next_hop(path: str):

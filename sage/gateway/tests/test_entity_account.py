@@ -358,6 +358,24 @@ def test_every_hop_of_a_link_chain_is_walked(tmp_path):
     assert ea.can_reach(str(pub / "relative"), 3000, {3000}, below=t) == (True, "")
 
 
+def test_below_named_through_a_link_still_covers_what_is_inside_it(tmp_path):
+    """`below` may itself be reached by a link (a home named through one). The first hop then leaves `below` as
+    written, and is still inside the place it resolves to."""
+    shut = tmp_path / "shut"
+    (shut / "realhome").mkdir(parents=True)
+    os.chmod(shut / "realhome", 0o755)
+    (shut / "realhome" / "x").write_text("x")
+    os.chmod(shut / "realhome" / "x", 0o644)
+    os.symlink(shut / "realhome", shut / "home")
+    os.chmod(shut, 0o700)
+    try:
+        assert ea.can_reach(str(shut / "home" / "x"), 3000, {3000}, below=str(shut / "home")) == (True, "")
+        os.chmod(shut / "realhome" / "x", 0o600)                     # and what is inside it is still judged
+        assert not ea.can_reach(str(shut / "home" / "x"), 3000, {3000}, below=str(shut / "home"))[0]
+    finally:
+        os.chmod(shut, 0o755)
+
+
 def test_a_path_closed_by_mode_and_opened_by_acl_is_reachable(tmp_path, monkeypatch):
     shut = tmp_path / "body"
     shut.mkdir(mode=0o750)
