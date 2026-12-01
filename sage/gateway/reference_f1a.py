@@ -693,9 +693,16 @@ def _splice_note(text: str, idx: int, old: str) -> str:
     end = idx + len(old)
     before, rest = text[ls:idx], text[end:].split("\n", 1)[0]
     at = text.count("\n", 0, idx) + 1
+    line = text[ls:].split("\n", 1)[0]
+    # THE QUOTED TAIL BECAME THE NEXT old=. cbp-being, 2026-12-01 01:38Z: this note said "old set
+    # to that line" but the only literal it held was the tail, 'e=32, shuffle=True)'. The next
+    # call sent old='e=32, shuffle=True)' new='shuffle=True)' in range 24-24; it landed and parsed,
+    # leaving 'batch_sizshuffle=True)', and a memory stored "e=32, " as a typo it had removed.
+    # So the route carries the whole line, and says a piece of it is not the line.
     fix = (f"your new text was not the problem, and memory_edit does take several lines. To "
            f"replace the whole line, call memory_edit with start_line={at} end_line={at}, old "
-           f"set to that line, and new set to the line you want. ")
+           f"set to the whole of line {at}, {line!r}, and new set to the whole line you want. "
+           f"A piece of the line, such as the part quoted above, is not the line. ")
     if not before.strip():
         if not rest:
             return ""
