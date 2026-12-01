@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""The being starts running as its own account (SAGE #834, S4): the cutover, and its undo.
+
+Everything before this is preparation. This is the one step that changes who the being is to the operating
+system: its files move into its account's home and become the account's, the operator's units for it stop, and
+its own units start under its own user manager.
+
+    sudo python3 sage/gateway/entity_cutover.py --instance <dir> --member <id> --model <m> --body-dir <dir> \\
+         --hestia-socket <path> --operator <account> --stop sage-heartbeat.timer --stop sage-daemon.service ...
+    ... --apply             # do it
+    ... --undo --apply      # put everything back
+
+Without --apply it prints the steps and the checks, and changes nothing.
+
+IT REFUSES BEFORE CHANGING ANYTHING unless every one of these holds:
+  - the account exists, and every readiness line passes except the instance directory, which this creates;
+  - no beat is running (the operator's beat unit is inactive);
+  - the instance directory is a real directory, and nothing is at its new place;
+  - the operator has said hestia's grant for the being's home names the new place (--grant-moved). On 2026-09-22
+    a move that ran ahead of that grant left the being unable to write its own home;
+  - the operator has said they know the record still lives in the being's directory (--record-still-in-home),
+    for as long as the record groups have not moved into hestia. After this step the being's uid can rewrite
+    those files; before it, only the gateway's own checks kept them apart.
+
+IF A STEP FAILS, that step and the steps already done are undone in reverse order, and it says which step
+failed. The old path stays as a link to the new one, so every tool that names the old path keeps working.
+
+WHAT UNDO DOES NOT RESTORE. Undo gives every file back to the operator's uid and primary group. A file that
+had some other owner before the cutover comes back as the operator's, and the group-write bit the cutover
+added stays. The unit files written into the being's home stay too; they are inert once its units are disabled.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from sage.gateway import entity_account as ea  # noqa: E402
+from sage.gateway import entity_units as eu  # noqa: E402
+
+OWN_UNITS = ["membot.service", "sage-daemon.service", "sage-seat-runner.service", "sage-heartbeat-wake.path",
+             "sage-heartbeat.timer"]
+CREATED_BY_CUTOVER = ("its instance directory (its own, to write)", eu.WAKE_DOOR_ROW)   # made as it runs
+
+
+def _user(account: str, *args: str) -> List[str]:
+    """A systemctl line against one account's user manager."""
+    return ["systemctl", "--user", "-M", f"{account}@", *args]
+
+
+def no_beat(operator: str, beat_unit: str) -> List[str]:
+    """A command that succeeds only when the operator's beat unit is at rest. `is-active` prints the state; any
+    answer but inactive or failed, or no answer at all, fails the step."""
+    return ["sh", "-c", " ".join(_user(operator, "is-active", beat_unit)) + " | grep -qxE 'inactive|failed'"]
+
+
+def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: str = "sage-heartbeat.service",
+          operator_ids: str = "") -> List[dict]:
+    """The cutover as an ordered list. Each step has what it does, the command, and the command that undoes it."""
+    name, uid, dest = lay["name"], str(lay["uid"]), lay["instance"]
+    back_to = operator_ids or f"{operator}:"       # "name:" is chown's spelling of that account's own primary group
+    timers = [u for u in stop_units if u.endswith(".timer")]
+    out = []
+    if stop_units:
+        out.append({"what": f"stop {operator}'s units for the being", "do": [_user(operator, "stop", *stop_units)],
+                    "undo": [_user(operator, "start", *stop_units)]})
+    if timers:
+        out.append({"what": f"keep {operator}'s timers from starting it again", "do": [_user(operator, "disable", *timers)],
+                    "undo": [_user(operator, "enable", *timers)]})
+    # A timer can fire between the first check and the stop above. Asked again here, after nothing of the
+    # operator's can start a beat any more; a beat found running fails this step and the stops are put back.
+    out.append({"what": "confirm no beat started in the meantime", "do": [no_beat(operator, beat_unit)], "undo": []})
+    out += [
+        {"what": f"move the being's files to {dest}", "do": [["mv", "-T", old, dest]], "undo": [["mv", "-T", dest, old]]},
+        {"what": f"give them to {name}, writable by its group", "do": [["chown", "-R", f"{uid}:{uid}", dest],
+                                                                      ["chmod", "-R", "g+rwX", dest]],
+         "undo": [["chown", "-R", back_to, dest]]},
+        {"what": "leave the old path as a link to the new one", "do": [["ln", "-s", dest, old]], "undo": [["rm", old]]},
+        {"what": f"let {name}'s user manager run without a login", "do": [["loginctl", "enable-linger", name]],
+         "undo": [["loginctl", "disable-linger", name]]},
+        {"what": f"start the being's own units as {name}",
+         "do": [["systemctl", "daemon-reload"], _user(name, "daemon-reload"), _user(name, "enable", "--now", *OWN_UNITS)],
+         "undo": [_user(name, "disable", "--now", *OWN_UNITS)]},
+    ]
+    return out
+
+
+def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved: bool, record_ack: bool,
+             undo: bool = False) -> List[str]:
+    """Every reason not to start. Empty means go."""
+    why = []
+    dest = lay["instance"]
+    if beat_state not in ("inactive", "failed"):      # not knowing is not "no beat" (nomad on #878)
+        why.append(f"a beat is running or its state could not be read (the unit is {beat_state}): wait for the "
+                   f"gap between beats")
+    if undo:
+        if not os.path.islink(old):
+            why.append(f"{old} is not a link: the cutover was not done here, so there is nothing to undo")
+        if not os.path.isdir(dest):
+            why.append(f"{dest} is missing: the being's files are not where the cutover puts them")
+        return why
+    if os.path.islink(old) or not os.path.isdir(old):
+        why.append(f"{old} is not a real directory (already moved, or the wrong path)")
+    if os.path.lexists(dest):
+        why.append(f"{dest} already exists: it will not be written over")
+    for r in rows:
+        if not r["ok"] and (r["what"] not in CREATED_BY_CUTOVER or "no --seat-uid" in r["why"]):
+            why.append(f"not reachable by the account: {r['what']} at {r['where']}" + (f" (needs: {r['fix']})" if r["fix"] else ""))
+    if not grant_moved:
+        why.append(f"hestia's grant for the being's home must name {dest} first; say so with --grant-moved")
+    if not record_ack:
+        why.append("the being's record (receipts, rulings, what it was told) is still in its directory, and after this "
+                   "its own uid can rewrite it; say you know with --record-still-in-home, or wait for S2a")
+    return why
+
+
+def run_steps(todo: List[dict], run: Callable[[List[str]], None], key: str = "do", say=print) -> Optional[str]:
+    """Run each step. On a failure, undo the failed step (some of its commands may have run) and then what
+    was done before it, newest first, and return the failed step's name."""
+    done = []
+    for st in todo:
+        try:
+            for argv in st[key]:
+                run(argv)
+        except (subprocess.CalledProcessError, OSError) as e:
+            say(f"FAILED at: {st['what']} ({e})")
+            back = "undo" if key == "do" else "do"
+            for prev in [st] + list(reversed(done)):
+                say(f"putting back: {prev['what']}")
+                for argv in prev[back]:
+                    try:
+                        run(argv)
+                    except (subprocess.CalledProcessError, OSError) as e2:
+                        say(f"  could not: {' '.join(argv)} ({e2})")
+            return st["what"]
+        done.append(st)
+        say(f"done: {st['what']}")
+    return None
+
+
+def _run(argv: List[str]) -> None:
+    subprocess.run(argv, check=True)
+
+
+def _beat_state(operator: str, unit: str) -> str:
+    r = subprocess.run(_user(operator, "is-active", unit), capture_output=True, text=True)
+    return (r.stdout or "").strip() or "unknown"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Move a being onto its own account (SAGE #834 S4), or put it back.")
+    ap.add_argument("--instance", required=True, help="the being's instance directory today (the old path)")
+    ap.add_argument("--member", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--body-dir", required=True)
+    ap.add_argument("--hestia-socket", default="")
+    ap.add_argument("--speak-socket", default="")
+    ap.add_argument("--code", default="")
+    ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--operator", default=os.environ.get("SUDO_USER", ""), help="the account that runs the being today")
+    ap.add_argument("--stop", action="append", default=[],
+                    help="one of the operator's units for the being (repeatable). Name the beat's timer, not the beat "
+                         "service: undo starts every unit named here, and starting the service would fire a beat")
+    ap.add_argument("--beat-unit", default="sage-heartbeat.service")
+    ap.add_argument("--grant-moved", action="store_true")
+    ap.add_argument("--record-still-in-home", action="store_true")
+    ap.add_argument("--undo", action="store_true")
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args(argv)
+    old = os.path.abspath(a.instance)
+    lct = ea.instance_lct(old)
+    acct = ea.find_account(lct)
+    if acct is None:
+        print(f"no account is made for {lct or old}: run setup_entity_user.sh first", file=sys.stderr)
+        return 2
+    if not a.operator:
+        print("--operator is required: the account that runs the being today", file=sys.stderr)
+        return 2
+    import pwd
+    try:
+        seat_uid = pwd.getpwnam(a.operator).pw_uid
+    except KeyError:
+        print(f"no account named {a.operator}", file=sys.stderr)
+        return 2
+    lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
+                    seat_uids=[seat_uid], speak_socket=a.speak_socket)
+    op = pwd.getpwnam(a.operator)
+    todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
+    why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
+                   a.grant_moved, a.record_still_in_home, undo=a.undo)
+    order = list(reversed(todo)) if a.undo else todo
+    key = "undo" if a.undo else "do"
+    print(("Putting the being back:" if a.undo else f"Moving {a.member} onto its account {lay['name']}:"))
+    for i, st in enumerate(order, 1):
+        print(f" {i}. {st['what']}")
+        for argv_ in st[key]:
+            print(f"      {' '.join(argv_)}")
+    if why:
+        print("\nNot started. Nothing changed:")
+        for w in why:
+            print(f" - {w}")
+        return 1
+    if not a.apply:
+        print("\nAll checks pass. Dry run: nothing changed. Add --apply (as root).")
+        return 0
+    if os.geteuid() != 0:
+        print("run with sudo", file=sys.stderr)
+        return 1
+    if not a.undo:
+        eu.install(eu.render(lay), lay)
+    failed = run_steps(order, _run, key)
+    if failed:
+        print(f"\nStopped at '{failed}'. It and the steps before it were put back; read the lines above before "
+              f"trying again. The unit files written under {lay['unit_dir']} were left in place; nothing starts them.")
+        return 1
+    print("\nThe being is back under the operator's units." if a.undo else
+          f"\n{a.member} is running as {lay['name']}. Check: systemctl --user -M {lay['name']}@ list-units ; ps -u {lay['name']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4198,7 +4198,8 @@ class HestiaF1aDispatcher:
         if outside:
             result["outside_the_sandbox"] = " ".join(outside)
         result.update({"stdout": out.strip(), "stderr": errtxt.strip(),
-                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt)})
+                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt,
+                                         instance=self.memory_root)})
         if not seatbelt:
             mounts, skipped, mask = grant_mounts
             result["note"] += _run_reach_note(mounts, skipped, mask_home=bool(mask))
@@ -6089,7 +6090,8 @@ def _run_reach_note(mounts: list, skipped: list, mask_home: bool = False) -> str
     return text
 
 
-def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: bool = False) -> str:
+def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: bool = False,
+              instance=None) -> str:
     """The run's note, plus one fact when its output names a hardware device (_device_note), and one when
     it reports on this machine's processes, services or ports (_host_note). `seatbelt`: the run was a
     macOS sandbox-exec run, which has no process namespace of its own (legion's review of #700)."""
@@ -6113,10 +6115,10 @@ def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: boo
     if rc == 0 and not said.strip():
         note += " " + _SILENT_NOTE
     if not seatbelt and _ACCOUNT_VIEW.search(said):
-        # Not looked up here, unlike _account_fact: true while no being has an account. S2 of #834, which runs the
-        # setup script, must change this in the same slice (legion's review of #835).
-        from sage.gateway.being_settled import ACCOUNT_PLANNED
-        note += " " + _ACCOUNT_NOTE + " " + ACCOUNT_PLANNED
+        # Looked up, as _account_fact is (#834 S2; legion's review of #835): the plan until the being's account is
+        # made, its fact from then on.
+        from sage.gateway.being_settled import account_state
+        note += " " + _ACCOUNT_NOTE + " " + account_state(instance)
     return note
 
 

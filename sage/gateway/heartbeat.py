@@ -2212,6 +2212,17 @@ def measure_service(name: str, url: str, timeout: float = 3.0) -> str:
     in the same prompt is the fact the stale claim has to meet."""
     import socket
     from urllib.parse import urlparse
+    if url.startswith("unix:"):          # a unix socket: the same connect-only probe, at the path
+        path = url[len("unix:"):]
+        t0 = time.monotonic()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(path)
+                ms = (time.monotonic() - t0) * 1000
+            return f"- {name} (unix socket {path}): reachable, connected in {ms:.0f} ms"
+        except OSError as e:
+            return f"- {name} (unix socket {path}): NOT reachable ({type(e).__name__}: {e})"
     u = urlparse(url)
     host, port = u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)
     t0 = time.monotonic()
@@ -6046,6 +6057,11 @@ def main(argv=None) -> int:
     _services = measure_service("long-term memory (membot)", _membot_url)
     _hestia_url = getattr(getattr(client, "_dispatcher", None), "endpoint", None) \
         or "http://127.0.0.1:7711/mcp"
+    # Probe the way the beat's own calls go (legion on #877): with HESTIA_SOCKET named, a TCP probe would report on
+    # a door the being does not use, and "reachable" there says nothing about its socket.
+    from sage.gateway.hestia_witness import _ENDPOINT as _hestia_default, hestia_socket as _hestia_socket
+    if _hestia_url == _hestia_default and _hestia_socket():
+        _hestia_url = "unix:" + _hestia_socket()
     _services += "\n" + measure_service("governance daemon (hestia)", _hestia_url)
     # PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): `service_notes: false` stops the per-beat journal
     # and unit exports and retires the beat-written copies (service_notes_for).

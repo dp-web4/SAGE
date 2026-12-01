@@ -1,0 +1,22 @@
+# The machine body's voice, for beings that run as their own accounts (SAGE #834).
+# Runs as the machine's account, in its user manager, where the audio session is: copy to
+# ~/.config/systemd/user/sage-speak.service, replace <body-dir>, <uid> and the checkout path, then
+#   systemctl --user daemon-reload && systemctl --user enable --now sage-speak.service
+# Give it the same voice settings the being's beat unit had (SAGE_SPEAK_SINK, SAGE_SPEAK_VOICE,
+# SAGE_PIPER_PYTHON, SAGE_AUDIO_BT): the sound is made here now. Do NOT set SAGE_SPEAK_SOCKET here.
+[Unit]
+Description=SAGE body voice: plays what an entity's speak hands it
+After=pipewire.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dp/ai-workspace/SAGE
+Environment=PYTHONUNBUFFERED=1
+Environment=SAGE_BODY_DIR=<body-dir>
+#Environment=SAGE_SPEAK_SINK=<part of the speaker's name>
+ExecStart=/usr/bin/python3 -m sage.embodiment.speak_service serve --socket <body-dir>/speak.sock --allow-uid <uid>
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

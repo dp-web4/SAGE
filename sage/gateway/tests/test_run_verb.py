@@ -160,6 +160,12 @@ def test_run_command_grammar_and_what_the_sandbox_contains():
                      ({"path": "e.py", "data": ["d%d.md" % i for i in range(RUN_MAX_DATA + 1)]}, "at most 8")):
         with pytest.raises(ValueError, match=why):
             run_command(bad, ctx)
+    # A flag list in 'data' (cbp-being 2026-12-01) is told run passes no arguments, and the route.
+    for argv in (["--activation", "LeakyReLU", "--h2", "16"],
+                 '["--activation", "LeakyReLU", "--alpha", "0.001"]'):
+        with pytest.raises(ValueError, match="no command-line arguments") as ei:
+            run_command({"path": "scratch/e.py", "data": argv}, ctx)
+        assert "memory_edit" in str(ei.value) and "--activation" in str(ei.value)
     with pytest.raises(ValueError, match="member name of its own"):
         run_command({"path": "e.py"}, {"memory_root": "/home/x/inst"})
     reach_ctx = {"memory_root": "/home/x/inst", "member": "b", "workspace": "/home/x/ws/SAGE"}

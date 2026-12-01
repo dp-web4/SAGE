@@ -336,9 +336,41 @@ def where_clause(gpu: bool, source: str) -> str:
     return WHERE_HIDDEN if _GPU_WORDS.search(source or "") else ""
 
 
+# THE BEING'S CODE DOES NOT INHERIT THE SEAT'S ENVIRONMENT (#834, pub's review). The child used to start
+# from a copy of everything the seat's session holds. Measured on Sprout, 2026-11-30: that copy carried the
+# seat's agent-messaging token, its ssh-agent socket, its keyring and session-bus addresses, and hestia's
+# home. A being's script could read each with one os.environ line, and a script that prints its environment
+# would put them in the being's record. So the child gets only the names below: where programs, libraries
+# and caches are, the locale, and thread counts.
+# This is not a wall. The child still runs as the seat's uid, so it can open what the seat can open by
+# path; that ends when the run executes as the being's own account (#834 S4). It removes what was reachable
+# ONLY through the environment, which is where session tokens live.
+# A machine that needs one more name passed (a cache directory, a vendor library switch) lists it in
+# SAGE_SEAT_RUN_ENV, comma-separated; that variable itself is not passed.
+# THE EXTENSION CANNOT ADD BACK WHAT THE LIST EXISTS TO KEEP OUT (cbp on #875). "Add the name so the run works"
+# is the quick fix a seat reaches for, so a name shaped like a secret or a session is refused there too, and
+# the refusal is said on stderr with the name, where the seat running the command reads it.
+_SECRET_SHAPED = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|SESSION|CRED|SOCK|COOKIE", re.I)
+_SEAT_OWN = ("HESTIA", "CLAUDE", "ANTHROPIC", "OPENAI", "SAGE_", "GH_", "GITHUB", "SSH", "DBUS", "AWS_", "HUB_")
+
+
+def secret_shaped(name: str) -> bool:
+    """A variable name that reads as a credential, a session, an agent socket, or a seat's own configuration."""
+    return bool(_SECRET_SHAPED.search(name)) or name.upper().startswith(_SEAT_OWN)
+
+RUN_ENV_PASS = frozenset("""
+    PATH HOME USER LOGNAME SHELL LANG LANGUAGE LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MESSAGES TZ
+    TMPDIR TEMP TMP LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH VIRTUAL_ENV CONDA_PREFIX
+    CONDA_DEFAULT_ENV PYTHONPATH PYTHONHOME PYTHONIOENCODING PYTHONUTF8 PYTHONHASHSEED PYTHONWARNINGS
+    XDG_CACHE_HOME XDG_DATA_HOME HF_HOME HF_HUB_OFFLINE TRANSFORMERS_CACHE TRANSFORMERS_OFFLINE TORCH_HOME
+    MPLCONFIGDIR MPLBACKEND OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS
+    CUDA_VISIBLE_DEVICES CUDA_HOME CUDA_PATH OLLAMA_HOST SYSTEMROOT WINDIR
+""".split())
+
+
 def child_env(gpu: bool, home: str | None = None) -> dict:
-    """The environment the being's code runs under: the seat's own, with CUDA devices hidden
-    unless the seat chose `--gpu`, and the being's home first on PYTHONPATH.
+    """The environment the being's code runs under: the names in RUN_ENV_PASS from the seat's own, with
+    CUDA devices hidden unless the seat chose `--gpu`, and the being's home first on PYTHONPATH.
 
     IMPORTS RESOLVE FROM THE HOME, LIKE FILE PATHS DO. The child runs with cwd = home, so
     `np.load("data/X.npy")` finds the home's data/. But `python scratch/X.py` puts scratch/ on
@@ -352,7 +384,12 @@ def child_env(gpu: bool, home: str | None = None) -> dict:
     "stdout: (empty)" for a script that had printed. On Sprout 2026-10-14 two runs that each
     opened /dev/video0 and then blocked on a read (seq 489, 531) came back empty, and the being
     read the empty output as "nothing ran" and asked again."""
-    env = dict(os.environ)
+    asked = {n.strip() for n in os.environ.get("SAGE_SEAT_RUN_ENV", "").split(",") if n.strip()}
+    extra = {n for n in asked if not secret_shaped(n)}
+    for n in sorted(asked - extra):
+        print(f"SAGE_SEAT_RUN_ENV names {n}, which is shaped like a secret, a session or a seat's own setting: "
+              f"not passed to the being's code.", file=sys.stderr)
+    env = {k: v for k, v in os.environ.items() if k in RUN_ENV_PASS or k in extra}
     env["PYTHONUNBUFFERED"] = "1"
     if not gpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
@@ -440,6 +477,94 @@ def run_child(argv: list[str], cwd: str, timeout: float, env: dict):
         return None, _text(e.stdout), _text(e.stderr), True
 
 
+def seat_route(inst):
+    """(root, socket): the being's directory resolved ONCE, and the socket of its account's runner, or "" when
+    the directory is the seat's own, which is every being that has not been moved onto an account (#834 S4).
+
+    DECIDED BY WHO OWNS THE DIRECTORY, WHICH THE BEING CANNOT CHANGE (pub, hub and nomad on #878). The first
+    version asked whether an account was found for the instance's LCT and whether the socket existed. Both are
+    the being's to change once it has an account. A process cannot give a directory to another uid, so the
+    owner is the test: a directory owned by another account goes through that account's runner or the run does
+    not happen. A missing socket, an owner with no account entry, or any error exits with the reason.
+
+    RESOLVED ONCE, AND EVERYTHING AFTER USES THAT ROOT (hub's re-review). The first fix resolved the path a
+    second time to read the owner, after the file had already been resolved. After a cutover the last part of
+    that path is an entry in the being's home, so the being could point it at its own directory for the first
+    resolve and at one of the operator's for the second. The owner is now read from the directory that one
+    resolve opened (an fd, no link followed), and the caller resolves the file against the returned root.
+
+    A LINK IS A MOVED BEING (nomad's re-review). Only the cutover leaves a link at the instance path, and what
+    it points into is the being's. If the path is a link and what it leads to is owned by the seat, the being
+    has pointed it somewhere of the operator's: refused, never run.
+    """
+    ap = os.path.abspath(str(inst))
+    try:
+        linked = os.path.islink(ap)
+        root = os.path.realpath(ap)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            owner = os.fstat(fd).st_uid
+        finally:
+            os.close(fd)
+    except OSError as e:
+        sys.exit(f"could not read who owns {inst} ({e}). Nothing was run.")
+    rootp = Path(root)
+    if owner == os.geteuid():
+        if linked:
+            sys.exit(f"{ap} is a link, which is how a being moved onto its own account is reached, and it leads to "
+                     f"{root}, which this seat's account owns. Nothing was run.")
+        return rootp, ""
+    try:
+        import pwd
+        from sage.gateway import entity_runner as er
+        path = er.socket_path(pwd.getpwuid(owner).pw_dir)
+        up = Path(path).is_socket()
+    except Exception as e:
+        sys.exit(f"{root} belongs to uid {owner}, so its runs go through that account's runner, and the runner "
+                 f"could not be found ({e}). Nothing was run.")
+    if not up:
+        sys.exit(f"{root} belongs to uid {owner}, so its runs go through that account's runner, and no runner is "
+                 f"listening at {path}. Nothing was run. It is the unit sage-seat-runner.service in that account's "
+                 f"own user manager.")
+    return rootp, path
+
+
+def read_as_the_seats_own(p) -> bytes:
+    """The bytes of a file the seat is about to run itself, read from one open, and only if this account owns the
+    file. On the seat's own path every file in the being's directory is the seat's (the beat runs as it). A file
+    of another account's reaching this point means the directory was not what the route judged: refused."""
+    fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            sys.exit(f"refusing: {p} belongs to uid {st.st_uid}, not to this seat's account, and this seat would "
+                     f"be the one running it. Nothing was run.")
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def run_as_entity(sock: str, rel: str, sha256: str, script_args: list, timeout: float, gpu: bool):
+    """(returncode, stdout, stderr, timed_out, account name). The being's runner executes the file as the being's
+    uid. A refusal there is not a run: it exits here with the runner's reason, and nothing falls back to running
+    the file as the seat, which is the thing the runner exists to end."""
+    import pwd
+    from sage.gateway import entity_runner as er
+    try:
+        got = er.ask(sock, rel, sha256, script_args, timeout, gpu)
+    except (OSError, ValueError) as e:
+        sys.exit(f"the being's runner at {sock} did not answer ({e}). Nothing was run. It is the unit "
+                 f"sage-seat-runner.service in the being's own user manager.")
+    if "refused" in got:
+        sys.exit(f"the being's runner refused: {got['refused']}. Nothing was run.")
+    try:
+        account = pwd.getpwuid(int(got["ran_as_uid"])).pw_name
+    except (KeyError, ValueError, TypeError):
+        account = f"uid {got.get('ran_as_uid')}"
+    return got.get("rc"), got.get("stdout", ""), got.get("stderr", ""), bool(got.get("timed_out")), account
+
+
 def cmd_run(args) -> None:
     inst = _instance()
     with answering_lock(inst, _conv_id()):
@@ -465,8 +590,10 @@ def require_pending(seqs: list[int], rel, args, verb: str) -> None:
 def _run(args) -> None:
     script_args = list(getattr(args, "script_args", None) or [])
     inst = _instance()
-    p = _target(inst, args.path)
-    rel = p.relative_to(inst.resolve())
+    # Resolved once, here; the file is resolved against this root and the run's cwd is this root (#878).
+    root, sock = seat_route(inst)
+    p = _target(root, args.path)
+    rel = p.relative_to(root)
     # Bound BEFORE running, so the answer names the requests that existed when the seat chose
     # to act — not whatever arrived while the script ran.
     seqs = bind(inst, _conv_id(), str(rel), args.seq)
@@ -494,10 +621,16 @@ def _run(args) -> None:
     # outlast a beat, and a file edited mid-run would otherwise be named as the version that ran,
     # and the heartbeat would call code that never ran "unchanged since that run" (sprout's
     # review of SAGE #224). heartbeat.files_and_runs compares this sha with the file now.
-    source_bytes = p.read_bytes()
+    source_bytes = p.read_bytes() if sock else read_as_the_seats_own(p)
     ran_sha = hashlib.sha256(source_bytes).hexdigest()[:12]
     where = where_clause(args.gpu, source_bytes.decode("utf-8", "replace"))
-    rc, out, err, timed = run_child(interp + [str(p)] + script_args, str(inst), args.timeout, child_env(args.gpu, str(inst)))
+    if sock:
+        # The being has an account of its own and its runner is up: the approved bytes run as that account.
+        rc, out, err, timed, account = run_as_entity(sock, str(rel), hashlib.sha256(source_bytes).hexdigest(),
+                                                     script_args, args.timeout, args.gpu)
+        where = ", ".join(x for x in (where, f"as your own account ({account})") if x)
+    else:
+        rc, out, err, timed = run_child(interp + [str(p)] + script_args, str(root), args.timeout, child_env(args.gpu, str(root)))
 
     verdict = (f"timed out after {args.timeout}s — no exit code, so this is not a pass or a fail"
                if timed else f"exit code {rc}")
