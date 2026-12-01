@@ -16,6 +16,8 @@
 # tracked files only. It is COPIED, not rebuilt, so nothing is downloaded or installed as root; a copy works
 # because the environment's interpreter is a link to the machine's own and its packages do not name their path.
 # It can be large (several GB when it holds a GPU framework). Nothing untracked besides it is copied.
+# A copy is named by its commit alone: deploying the same commit again keeps the copy and its environment as they
+# are, and says so. To pick up a changed environment, deploy a new commit or remove that copy first.
 # Root for --apply and --rollback. A trial deploy to another place (SAGE_MEMBOT_ROOT set) may be made without
 # root; its files stay the caller's, and it says so.
 set -euo pipefail
@@ -105,6 +107,10 @@ if [ -n "$venv" ] && [ -x "$venv/bin/python" ]; then
   case "$interp" in
     /home/*|/root/*|"$repo"/*) echo "          WARNING: its interpreter is $interp, inside a home or the checkout; an entity's account may not be able to read it" ;;
   esac
+  # An editable install leaves a path file naming the checkout, which the copy would still point at.
+  if grep -l -s -F "$repo" "$venv"/lib/*/site-packages/*.pth >/dev/null 2>&1; then
+    echo "          WARNING: a path file in the environment names $repo (an editable install); the copy would still import from there"
+  fi
 else
   echo "env       none found (looked for .venv and venv in the checkout; name one with --venv): the unit cannot start from this deploy"
 fi
@@ -130,6 +136,8 @@ if [ ! -d "$dest" ]; then
   [ "$(id -u)" != 0 ] || chown -R -h 0:0 "$dest.partial"
   chmod -R u=rwX,go=rX "$dest.partial"
   mv -T "$dest.partial" "$dest"
+else
+  echo "already there: $dest is kept as it is. Its environment is NOT copied again, even if the checkout's has changed since."
 fi
 if [ -L "$ROOT/current" ] && [ "$(readlink "$ROOT/current")" != "${sha:0:12}" ]; then
   ln -sfn "$(readlink "$ROOT/current")" "$ROOT/previous"

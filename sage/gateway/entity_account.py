@@ -149,8 +149,25 @@ def can_reach(path: str, uid: int, gids: Iterable[int], want: int = os.R_OK, bel
     usually reaches more. Where the mode bits refuse, a named-user ACL entry for the uid is read (acl_bits), since
     a grant outside an entity's home is written as one. `below` names a directory whose own ancestors are taken
     as reachable; the check starts with what is inside it.
+
+    A link is followed: when any part of `path` is a link, the place it resolves to is walked as well, since the
+    account has to cross that place's ancestors too (an interpreter linked into somebody's home is not reachable
+    however open the link's own directory is). `below` covers the resolved place only when it lies inside it.
     """
     gids = set(gids)
+    ok, why = _walk(path, uid, gids, want, below)
+    real = os.path.realpath(path)
+    if ok and real != os.path.abspath(path):
+        rbelow = os.path.realpath(below) if below else ""
+        if rbelow and Path(rbelow) not in Path(real).parents:
+            rbelow = ""
+        ok, why = _walk(real, uid, gids, want, rbelow)
+        if not ok:
+            why = f"{why}, where {path} leads"
+    return ok, why
+
+
+def _walk(path: str, uid: int, gids: set, want: int, below: str) -> Tuple[bool, str]:
     p = Path(path)
     chain = [c for c in list(reversed(p.parents)) + [p] if not below or Path(below) in c.parents]
     for i, part in enumerate(chain):

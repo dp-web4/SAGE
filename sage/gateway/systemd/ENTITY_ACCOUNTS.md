@@ -95,7 +95,15 @@ environment cannot stay in the operator's home either:
 
 - It copies the tracked files of one commit, and the checkout's virtual environment (`venv/` or `.venv/`, or
   `--venv <dir>`) as `.venv/`. The environment is copied, not rebuilt: nothing is downloaded or installed as
-  root. It is a build, so `--verify` covers the tracked files only and says so. It can be several GB.
+  root. It is a build, so `--verify` compares the tracked files with the commit and, for the environment, checks
+  only who owns it and who can write it; it says so. It can be several GB.
+- A copy is named by its commit alone. Deploying the same commit again keeps the copy and its environment as
+  they are, and says so; `--apply` refuses when there is no environment to copy.
+- The environment's interpreter must be one the entity can reach. One linked into the operator's home (pyenv,
+  conda, uv) is not: the dry run warns, and readiness refuses "the memory server's environment", because it
+  follows the link.
+- The copies live under `/opt/sage/membot`, inside the directory that holds the SAGE code copies. Anything that
+  later prunes old code copies there must leave `membot` alone.
 - The being's `membot.service` runs `/opt/sage/membot/current` and sets `MEMBOT_DATA_DIR` to `<home>/membot`,
   so its cartridges and its log are its own and the copy is only read. That variable needs a membot that has
   it (membot #15); an older one tries to write its log beside its code and does not start from a read-only copy.
