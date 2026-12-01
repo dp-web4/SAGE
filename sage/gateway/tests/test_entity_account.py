@@ -303,6 +303,33 @@ def test_a_named_user_acl_entry_counts_cut_by_the_mask():
     assert ea.acl_bits("/x", 3000, getfacl=missing) == 0
 
 
+def test_a_link_into_a_closed_directory_is_not_reachable(tmp_path):
+    """A link's own directory can be open while the place it leads to is not: an environment's interpreter linked
+    to one in somebody's home. The walk follows the link, at the last part of the path or earlier in it."""
+    t = str(tmp_path)
+    priv, pub = tmp_path / "priv", tmp_path / "pub"
+    (priv / "bin").mkdir(parents=True)
+    pub.mkdir()
+    (priv / "bin" / "python").write_text("x")
+    for d in (priv / "bin", pub):
+        os.chmod(d, 0o755)
+    os.chmod(priv / "bin" / "python", 0o755)
+    os.chmod(priv, 0o700)
+    os.symlink(priv / "bin" / "python", pub / "python")              # the last part is the link
+    os.symlink(priv / "bin", pub / "bin")                            # a part before the last is the link
+    for path in (pub / "python", pub / "bin" / "python"):
+        ok, why = ea.can_reach(str(path), 3000, {3000}, below=t)
+        assert not ok and str(priv) in why and str(path) in why, why
+    os.chmod(priv, 0o755)                                            # opened: both are reachable
+    assert ea.can_reach(str(pub / "python"), 3000, {3000}, below=t) == (True, "")
+    assert ea.can_reach(str(pub / "bin" / "python"), 3000, {3000}, below=t) == (True, "")
+    outside = tmp_path / "area"                                      # `below` does not cover a place outside it
+    outside.mkdir()
+    os.symlink(priv / "bin" / "python", outside / "python")
+    os.chmod(priv, 0o700)
+    assert not ea.can_reach(str(outside / "python"), 3000, {3000}, below=str(outside))[0]
+
+
 def test_a_path_closed_by_mode_and_opened_by_acl_is_reachable(tmp_path, monkeypatch):
     shut = tmp_path / "body"
     shut.mkdir(mode=0o750)
