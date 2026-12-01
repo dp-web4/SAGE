@@ -5,6 +5,7 @@ hestia map are written under tmp_path. That the passwd entry really appears is t
 """
 import json
 import os
+import sys
 import pwd
 from collections import namedtuple
 
@@ -323,11 +324,56 @@ def test_a_link_into_a_closed_directory_is_not_reachable(tmp_path):
     os.chmod(priv, 0o755)                                            # opened: both are reachable
     assert ea.can_reach(str(pub / "python"), 3000, {3000}, below=t) == (True, "")
     assert ea.can_reach(str(pub / "bin" / "python"), 3000, {3000}, below=t) == (True, "")
-    outside = tmp_path / "area"                                      # `below` does not cover a place outside it
-    outside.mkdir()
-    os.symlink(priv / "bin" / "python", outside / "python")
-    os.chmod(priv, 0o700)
-    assert not ea.can_reach(str(outside / "python"), 3000, {3000}, below=str(outside))[0]
+    area = tmp_path / "area"                                         # `below` does not cover a place outside it:
+    area.mkdir()                                                     # that place is walked from the root
+    os.symlink(priv / "bin" / "python", area / "python")
+    ok, why = ea.can_reach(str(area / "python"), 3000, {3000}, below=str(area))
+    refused_at = why.split(" (")[0]
+    assert not ok and not refused_at.startswith(str(area)), why      # refused somewhere outside `area`
+    os.symlink(sys.executable, area / "real")                        # and a place every account reaches passes
+    if ea.can_reach(sys.executable, 3000, {3000})[0]:
+        assert ea.can_reach(str(area / "real"), 3000, {3000}, below=str(area)) == (True, "")
+
+
+def test_every_hop_of_a_link_chain_is_walked(tmp_path):
+    """A chain that passes through a closed directory on its way to an open file cannot be followed by the
+    account, though both ends are open."""
+    t = str(tmp_path)
+    pub, closed, opened = tmp_path / "pub", tmp_path / "closed", tmp_path / "open"
+    for d in (pub, closed, opened):
+        d.mkdir()
+        os.chmod(d, 0o755)
+    (opened / "python").write_text("x")
+    os.chmod(opened / "python", 0o755)
+    os.symlink(opened / "python", closed / "python")
+    os.symlink(closed / "python", pub / "python")
+    assert ea.can_reach(str(pub / "python"), 3000, {3000}, below=t) == (True, "")
+    os.chmod(closed, 0o700)
+    ok, why = ea.can_reach(str(pub / "python"), 3000, {3000}, below=t)
+    assert not ok and str(closed) in why and str(pub / "python") in why, why
+    os.chmod(closed, 0o755)
+    os.symlink("../pub/loop", pub / "loop")                          # a link to itself ends, and is refused
+    assert not ea.can_reach(str(pub / "loop"), 3000, {3000}, below=t)[0]
+    os.symlink("../open/python", pub / "relative")                   # a relative target is read from its own directory
+    assert ea.can_reach(str(pub / "relative"), 3000, {3000}, below=t) == (True, "")
+
+
+def test_below_named_through_a_link_still_covers_what_is_inside_it(tmp_path):
+    """`below` may itself be reached by a link (a home named through one). The first hop then leaves `below` as
+    written, and is still inside the place it resolves to."""
+    shut = tmp_path / "shut"
+    (shut / "realhome").mkdir(parents=True)
+    os.chmod(shut / "realhome", 0o755)
+    (shut / "realhome" / "x").write_text("x")
+    os.chmod(shut / "realhome" / "x", 0o644)
+    os.symlink(shut / "realhome", shut / "home")
+    os.chmod(shut, 0o700)
+    try:
+        assert ea.can_reach(str(shut / "home" / "x"), 3000, {3000}, below=str(shut / "home")) == (True, "")
+        os.chmod(shut / "realhome" / "x", 0o600)                     # and what is inside it is still judged
+        assert not ea.can_reach(str(shut / "home" / "x"), 3000, {3000}, below=str(shut / "home"))[0]
+    finally:
+        os.chmod(shut, 0o755)
 
 
 def test_a_path_closed_by_mode_and_opened_by_acl_is_reachable(tmp_path, monkeypatch):
