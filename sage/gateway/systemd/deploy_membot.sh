@@ -41,6 +41,7 @@ done
 if [ "$mode" = rollback ]; then
   [ "$(id -u)" = 0 ] || [ -n "${SAGE_MEMBOT_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
   [ -L "$ROOT/previous" ] || { echo "no previous deploy to go back to" >&2; exit 1; }
+  [ -L "$ROOT/current" ] || { echo "no current deploy at $ROOT: nothing to go back from" >&2; exit 1; }
   prev=$(readlink "$ROOT/previous")
   was=$(readlink "$ROOT/current")
   ln -sfn "$prev" "$ROOT/current.new" && mv -T "$ROOT/current.new" "$ROOT/current"
@@ -62,20 +63,32 @@ fi
 manifest() { (cd "$1" && { find . -path ./.venv -prune -o -type f ! -name .deployed-rev -print0 | sort -z | xargs -0 sha256sum; find . -path ./.venv -prune -o \( -type f -o -type l \) ! -name .deployed-rev -printf '%p %m %l\n' | sort; } | sha256sum | cut -d' ' -f1); }
 
 if [ "$mode" = verify ]; then
+  [ -L "$ROOT/current" ] && [ -f "$ROOT/current/.deployed-rev" ] || { echo "no deploy at $ROOT to check" >&2; exit 1; }
   cur=$(readlink -f "$ROOT/current")
   sha=$(cat "$cur/.deployed-rev")
+  # Whoever owns or can write a file can change it later, whatever its bytes are today. This covers the
+  # environment too, which the comparison with the commit does not.
+  loose=$(find "$cur" ! -type l -perm /022 -print -quit)
+  [ -z "$loose" ] || { echo "DIFFERS: $loose can be written by others than its owner" >&2; exit 1; }
+  if [ -z "${SAGE_MEMBOT_ROOT:-}" ]; then
+    notroot=$(find "$cur" ! -user 0 -print -quit)
+    [ -z "$notroot" ] || { echo "DIFFERS: $notroot is not owned by root" >&2; exit 1; }
+  fi
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   g archive "$sha" | tar -x -C "$tmp"
   chmod -R u=rwX,go=rX "$tmp"
   if [ "$(manifest "$tmp")" = "$(manifest "$cur")" ]; then
-    echo "ok: $cur is commit $sha, file for file (its .venv is a build and is not checked)"; exit 0
+    echo "ok: $cur is commit $sha, file for file (its .venv is a build: its content is not checked, only who owns it and who can write it)"; exit 0
   fi
   echo "DIFFERS: $cur is not commit $sha" >&2
   diff -rq -x .venv -x .deployed-rev "$tmp" "$cur" | head -20 >&2 || true
   exit 1
 fi
 
+if [ -n "$venv" ] && [ ! -x "$venv/bin/python" ]; then
+  echo "--venv $venv is not a virtual environment (no executable bin/python in it)" >&2; exit 2
+fi
 if [ -z "$venv" ]; then
   for v in "$repo/.venv" "$repo/venv"; do [ -x "$v/bin/python" ] && venv=$v && break; done
 fi
@@ -87,6 +100,11 @@ echo "files     $(g ls-tree -r --name-only "$sha" | wc -l) tracked"
 if [ -n "$venv" ] && [ -x "$venv/bin/python" ]; then
   echo "env       $venv -> $dest/.venv ($(du -sh "$venv" | cut -f1); a build, not part of the commit)"
   [ -L "$venv/bin/python" ] || [ -L "$venv/bin/python3" ] || echo "          WARNING: its interpreter is not a link to the machine's own; a copy may not run"
+  # A link is not enough: an interpreter that lives in somebody's home (pyenv, uv) cannot be read by an entity.
+  interp=$(readlink -f "$venv/bin/python")
+  case "$interp" in
+    /home/*|/root/*|"$repo"/*) echo "          WARNING: its interpreter is $interp, inside a home or the checkout; an entity's account may not be able to read it" ;;
+  esac
 else
   echo "env       none found (looked for .venv and venv in the checkout; name one with --venv): the unit cannot start from this deploy"
 fi
@@ -96,12 +114,19 @@ if [ "$(id -u)" != 0 ]; then
   [ -n "${SAGE_MEMBOT_ROOT:-}" ] || { echo "run with sudo: the deploy is root's, so no entity can change the code it runs"; exit 1; }
   echo "not root: a trial deploy under $ROOT, owned by $(id -un). Not a deploy an entity should run from."
 fi
+# A copy without an environment cannot start the server, so current is never pointed at one.
+if [ -z "$venv" ]; then
+  echo "refused: no environment to copy, and the unit cannot start without one. Name one with --venv." >&2; exit 1
+fi
+if [ -d "$dest" ] && [ ! -x "$dest/.venv/bin/python" ]; then
+  echo "refused: $dest is already there without an environment. Remove it, then deploy again." >&2; exit 1
+fi
 if [ ! -d "$dest" ]; then
   rm -rf "$dest.partial"
   mkdir -p "$dest.partial"
   g archive "$sha" | tar -x -C "$dest.partial"
   echo "$sha" > "$dest.partial/.deployed-rev"
-  if [ -n "$venv" ] && [ -x "$venv/bin/python" ]; then cp -a "$venv" "$dest.partial/.venv"; fi
+  cp -a "$venv" "$dest.partial/.venv"
   [ "$(id -u)" != 0 ] || chown -R -h 0:0 "$dest.partial"
   chmod -R u=rwX,go=rX "$dest.partial"
   mv -T "$dest.partial" "$dest"

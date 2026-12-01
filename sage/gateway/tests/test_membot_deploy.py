@@ -74,6 +74,16 @@ def test_the_copy_is_one_commit_plus_the_environment_and_can_be_checked_and_roll
     assert bad.returncode == 1 and "DIFFERS" in bad.stderr
     assert _deploy(root, "--rollback").returncode == 0 and os.readlink(cur) == first
 
+    loose = cur.resolve() / ".venv" / "lib" / "a_package.py"              # the environment: who can write it
+    os.chmod(loose, 0o666)
+    w = _deploy(root, "--repo", str(repo), "--verify")
+    assert w.returncode == 1 and "can be written by others" in w.stderr
+    os.chmod(loose, 0o644)
+
+    os.unlink(cur)                                                        # no current: rollback says so, moves nothing
+    gone = _deploy(root, "--rollback")
+    assert gone.returncode == 1 and "no current deploy" in gone.stderr and os.path.islink(root / "previous")
+
 
 def test_no_environment_is_said_and_a_real_deploy_needs_root_and_a_checkout(tmp_path):
     repo, root = _repo(tmp_path), tmp_path / "opt" / "membot"
@@ -81,6 +91,12 @@ def test_no_environment_is_said_and_a_real_deploy_needs_root_and_a_checkout(tmp_
     dry = _deploy(root, "--repo", str(repo))
     assert "none found" in dry.stdout and "cannot start from this deploy" in dry.stdout
     assert _deploy(root, "--apply").returncode == 2                       # no checkout named
+    r = _deploy(root, "--repo", str(repo), "--apply")                     # a copy that could not start is not made
+    assert r.returncode == 1 and "no environment" in r.stderr and not root.exists()
+    named = _deploy(root, "--repo", str(repo), "--venv", str(tmp_path / "nowhere"))
+    assert named.returncode == 2 and "is not a virtual environment" in named.stderr
+    assert _deploy(root, "--repo", str(repo), "--verify").returncode == 1  # nothing deployed: said, not a crash
+    assert "no deploy" in _deploy(root, "--repo", str(repo), "--verify").stderr
     if os.geteuid() != 0:
         r = subprocess.run(["bash", str(DEPLOY), "--repo", str(repo), "--apply"], capture_output=True, text=True,
                            env={k: v for k, v in os.environ.items() if k != "SAGE_MEMBOT_ROOT"})
