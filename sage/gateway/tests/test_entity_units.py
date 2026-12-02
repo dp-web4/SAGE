@@ -384,6 +384,38 @@ def test_install_makes_the_pending_set_a_place_both_accounts_write_only_where_th
     assert not os.path.exists(os.path.join(with_body["home"], ".local", "state", "sage", "pending"))
 
 
+def test_install_run_again_follows_no_link_the_being_or_a_seat_planted(tmp_path):
+    """install runs as root over the being's home, and is run again after cutover (the caps change through it).
+    A link planted at the lock, on a directory of the way to the door, or at a unit file must not hand its target
+    to the being (sprout on #904)."""
+    import pytest
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    lay["slice_dropin"] = str(tmp_path / "etc" / "user-3000.slice.d" / "50-sage-caps.conf")
+    files = eu.render(lay)
+    eu.install(files, lay, chown=lambda p, u, g: None)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    secret = victim / "secret"
+    secret.write_text("root's")
+    os.chmod(secret, 0o600)
+    os.chmod(victim, 0o700)
+    unit = next(p for p in files if p.startswith(lay["home"]) and p.endswith(".service"))
+    state = os.path.join(lay["home"], ".local", "state")
+    for planted, at in ((secret, lay["pending_events"] + ".lock"), (secret, unit), (victim, state)):
+        moved = at + ".real"
+        os.rename(at, moved)
+        os.symlink(planted, at)
+        owned = []
+        with pytest.raises(SystemExit, match="symlink|regular"):
+            eu.install(files, lay, chown=lambda p, u, g: owned.append(str(p)))
+        assert os.stat(secret).st_mode & 0o7777 == 0o600 and secret.read_text() == "root's", at
+        assert os.stat(victim).st_mode & 0o7777 == 0o700, at
+        assert not any(os.path.realpath(p).startswith(str(victim)) for p in owned), at
+        os.unlink(at)
+        os.rename(moved, at)
+    eu.install(files, lay, chown=lambda p, u, g: None)                       # with the links gone, it runs again
+
+
 def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
     for bad in ("--beat-arg=50%", "--beat-arg=$HOME", "--beat-arg='x'", '--beat-arg="x"', "--beat-arg=a\\b"):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", bad)

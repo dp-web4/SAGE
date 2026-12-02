@@ -136,11 +136,18 @@ The defaults are the first machine's measurements and layout. A second machine's
   `--beat-arg=--max-steps --beat-arg=0`.
 - `--beat-timeout <seconds|infinity>`: how long one beat may run before systemd kills it, in place of 1500. A
   machine that runs its beats without a step cap gives `infinity`, or a beat past 25 minutes dies mid-work; the
-  beat is then told of no bound (`SAGE_BEAT_TIMEOUT_S` is left out).
+  beat is then told of no bound (`SAGE_BEAT_TIMEOUT_S` is left out). Unset is not neutral everywhere:
+  `activity.py` then falls back to 1500+90 s, so the state display reads "rest" during any one phase longer than
+  about 26 minutes while the beat is still awake. That is what such a machine shows today, not a regression.
 - `--cap <unit>=<high>:<max>` (repeatable; MiB; `sage-heartbeat`, `sage-daemon`, `membot`): that unit's measured
   `MemoryHigh` and `MemoryMax`. The slice cap is summed again from the result. A beat that peaks above its
   `MemoryMax` is killed, so measure first: one machine's beat peaked at a median 2.8 GB with spikes to 13.2 GB
   (n=89, page cache included), far above the default 1200M.
+
+`install` runs as root over the being's home, and is run again whenever a cap or argument changes. It follows no
+symlink there: a link on any directory between the home and a file it writes (a unit, `entity.conf`, the door,
+the pending directory or its lock) stops it with the link's path. It opens each file without following a link,
+writes only a regular file, and sets owner and mode on what it opened. Remove the link and run it again.
 
 With `--no-body` the units set no `SAGE_BODY_DIR`, as the beat's unit on such a machine does today. The beat
 then looks for a body under its own `~/.sprout`: nothing in `body.py` creates that directory, and with no cortex

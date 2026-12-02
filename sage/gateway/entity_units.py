@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import stat
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
@@ -347,14 +348,14 @@ PENDING_ROW = "the pending set (written by the beat and by the machine's waker)"
 NO_BODY = "(none on this machine: --no-body says it has no cortex and no voice)"
 
 
-def make_door(lay: dict, chown=os.chown) -> str:
+def make_door(lay: dict, chown=os.lchown) -> str:
     """Make the wake door and open the way to it: each directory from the home down gets group traverse, and the
     door itself is setgid and group-writable. Made here, not by the path unit, because the unit cannot open a
     parent that already exists closed (nomad on #879)."""
     return _open_to_group(lay, lay["wake_door"], chown)
 
 
-def make_pending(lay: dict, chown=os.chown) -> str:
+def make_pending(lay: dict, chown=os.lchown) -> str:
     """Make the pending set's directory on a machine with no body, as the door is made, and its lock file.
 
     The lock is opened for append by every writer (arousal._locked) and never replaced, so whoever made it
@@ -363,35 +364,75 @@ def make_pending(lay: dict, chown=os.chown) -> str:
     file, in the being's group because the directory is setgid: the other side reads it through the group
     unless the writer's umask hides its files from its group (077)."""
     d = _open_to_group(lay, lay["pending_dir"], chown)
-    lock = Path(lay["pending_events"] + ".lock")
-    lock.touch()
+    lock = lay["pending_events"] + ".lock"
+    _refuse_links(lay["home"], lock)
+    fd = _open_regular(lock, os.O_WRONLY | os.O_CREAT, 0o660)
+    try:
+        os.fchmod(fd, 0o660)
+    finally:
+        os.close(fd)
     chown(lock, lay["uid"], lay["uid"])
-    os.chmod(lock, 0o660)
     return d
+
+
+# install runs as root and writes in the being's home, where the being (and, below the door, every seat in its
+# group) can plant a symlink. Nothing here follows one: a link anywhere between the home and the file is refused,
+# a file is opened O_NOFOLLOW and must be regular, modes are set on the open descriptor, and the default chown is
+# lchown, so a link swapped in after the check is the only thing that changes hands (sprout on #904).
+def _refuse_links(home: str, path: str) -> None:
+    h, p = Path(home), Path(path)
+    for d in [d for d in reversed(p.parents) if _below_home(h, d)] + [p]:
+        if os.path.islink(d):
+            raise SystemExit(f"{d} is a symlink; install does not follow one in the being's home. Remove it and run again")
+
+
+def _below_home(home: Path, d: Path) -> bool:
+    return d != home and home in d.parents
+
+
+def _open_regular(path: str, flags: int, mode: int) -> int:
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SystemExit(f"{path} is not a regular file; install does not write through it")
+    return fd
+
+
+def _chmod_dir(d: Path, mode_of) -> None:
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(fd, mode_of(os.fstat(fd).st_mode & 0o7777))
+    finally:
+        os.close(fd)
 
 
 def _open_to_group(lay: dict, target: str, chown) -> str:
     home, door = Path(lay["home"]), Path(target)
-    chain = [d for d in reversed(door.parents) if d != home and home in d.parents] + [door]
+    _refuse_links(lay["home"], target)
+    chain = [d for d in reversed(door.parents) if _below_home(home, d)] + [door]
     for d in chain:
         fresh = not d.exists()
         d.mkdir(exist_ok=True)
         if fresh:
             chown(d, lay["uid"], lay["uid"])
-        os.chmod(d, 0o2770 if d == door else (os.stat(d).st_mode & 0o7777) | 0o050)
+        _chmod_dir(d, (lambda m: 0o2770) if d == door else (lambda m: m | 0o050))
     return str(door)
 
 
-def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
+def install(files: Dict[str, str], lay: dict, chown=os.lchown) -> List[str]:
     """Write the rendered files: the being's under its home and owned by it, the slice drop-in root's."""
     did = []
     for path, text in files.items():
         mine = path.startswith(lay["home"] + os.sep)
         p = Path(path)
+        if mine:
+            _refuse_links(lay["home"], path)
         made = [d for d in reversed(p.parents) if not d.exists()]
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
-        os.chmod(p, 0o644)
+        fd = _open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(fd, 0o644)
+            f.write(text)
         if mine:
             for d in made + [p]:
                 chown(d, lay["uid"], lay["uid"])
