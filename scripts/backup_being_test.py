@@ -11,6 +11,9 @@ partial snapshot (no manifest.json). Rows:
   4. a hestia file that does not fit (10:07Z: witness.db, 656 MB free): the snapshot is kept with the being's
      files, the manifest names what is missing, nothing is pruned, it is verified (PARTIAL), exit 4.
   5. the same, but the being's cartridge is missing: verify says NOT SOUND and the run fails (exit 2).
+  6-8. 2026-12-01, the enclosure dropped off USB and came back unmounted: a present drive is mounted by one
+     udisksctl call and backed up; a mount that fails fails the run with udisksctl's own words; an absent drive
+     is never mounted at.
 Run: python3 scripts/backup_being_test.py [script]   (default: the script beside this file)"""
 import json
 import os
@@ -32,7 +35,7 @@ def check(name, cond, detail=""):
         bad.append(name)
 
 
-def world(tmp, partials=5, prev_beats=3, rsync_fails_on=None, cartridge=True):
+def world(tmp, partials=5, prev_beats=3, rsync_fails_on=None, cartridge=True, unmounted=None):
     t = pathlib.Path(tmp)
     mount = t / "drive"
     snaps = mount / "home/dp/being-backups/legion-being/snapshots"
@@ -65,6 +68,17 @@ def world(tmp, partials=5, prev_beats=3, rsync_fails_on=None, cartridge=True):
     bin_.mkdir()
     (bin_ / "findmnt").write_text(f"#!/bin/sh\necho {mount}\n")
     (bin_ / "findmnt").chmod(0o755)
+    extra = {}
+    if unmounted:   # "present": the device is there; "stuck": and the mount fails; "absent": no device
+        (bin_ / "findmnt").write_text(f"#!/bin/sh\n[ -e {t}/mounted ] && echo {mount}\nexit 0\n")
+        (bin_ / "udisksctl").write_text(
+            f"#!/bin/sh\necho \"$@\" >> {t}/udisks.calls\n"
+            + ("echo 'Error mounting: not authorized' >&2; exit 1\n" if unmounted == "stuck"
+               else f"touch {t}/mounted\necho Mounted at {mount}\n"))
+        (bin_ / "udisksctl").chmod(0o755)
+        if unmounted != "absent":
+            (t / "dev").write_text("")
+        extra = {"BEING_BACKUP_DEV": str(t / "dev")}
     if rsync_fails_on:
         real = subprocess.check_output(["which", "rsync"], text=True).strip()
         (bin_ / "rsync").write_text(
@@ -73,7 +87,7 @@ def world(tmp, partials=5, prev_beats=3, rsync_fails_on=None, cartridge=True):
         (bin_ / "rsync").chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", BEING_BACKUP_UUID=UUID, BEING_BACKUP_KEEP="3",
                SAGE_INSTANCE=str(inst), MEMBOT_CARTRIDGES=str(t / "cart"), HESTIA_HOME=str(hh),
-               BEING_WORKTREE=str(t / "no-worktree"), BEING_BACKUP_PYTHON=sys.executable)
+               BEING_WORKTREE=str(t / "no-worktree"), BEING_BACKUP_PYTHON=sys.executable, **extra)
     return snaps, env
 
 
@@ -131,6 +145,31 @@ with tempfile.TemporaryDirectory() as tmp:
     r = run(env)
     check("row 5: a kept incomplete snapshot that does not verify fails the run (exit 2)",
           r.returncode == 2 and "did not verify" in r.stdout, f"rc={r.returncode}\n{r.stdout[-500:]}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    snaps, env = world(tmp, partials=0, unmounted="present")
+    r = run(env)
+    calls = (pathlib.Path(tmp) / "udisks.calls").read_text() if (pathlib.Path(tmp) / "udisks.calls").is_file() else ""
+    check("row 6: a present, unmounted drive is mounted and the run succeeds", r.returncode == 0,
+          f"rc={r.returncode}\n{r.stdout[-700:]}{r.stderr[-300:]}")
+    check("row 6: by one udisksctl mount of the device", calls.strip() == f"mount -b {tmp}/dev", calls)
+    check("row 6: and this run's snapshot is complete", any(n > "20261025" and m for n, m in listing(snaps)),
+          str(listing(snaps)))
+
+with tempfile.TemporaryDirectory() as tmp:
+    snaps, env = world(tmp, partials=0, unmounted="stuck")
+    r = run(env)
+    check("row 7: a mount that fails fails the run and says why",
+          r.returncode == 1 and "could not be mounted" in r.stdout and "not authorized" in r.stdout,
+          f"rc={r.returncode}\n{r.stdout[-500:]}")
+    check("row 7: and writes nothing", sum(1 for _ in listing(snaps)) == 3, str(listing(snaps)))
+
+with tempfile.TemporaryDirectory() as tmp:
+    snaps, env = world(tmp, partials=0, unmounted="absent")
+    r = run(env)
+    check("row 8: an absent drive is not mounted at, and the run fails as before",
+          r.returncode == 1 and "is not mounted" in r.stdout and not (pathlib.Path(tmp) / "udisks.calls").exists(),
+          f"rc={r.returncode}\n{r.stdout[-500:]}")
 
 print("FAIL:", bad) if bad else print("PASS - partials are never snapshots")
 sys.exit(1 if bad else 0)

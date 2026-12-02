@@ -59,7 +59,23 @@ say() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { say "FAILED: $*"; exit 1; }
 
 # ---------------------------------------------------------------- the drive
-MOUNT="$(findmnt -no TARGET "UUID=$DRIVE_UUID" 2>/dev/null | head -1)"
+drive_mount() { findmnt -no TARGET "UUID=$DRIVE_UUID" 2>/dev/null | head -1; }
+MOUNT="$(drive_mount)"
+# A DRIVE THAT IS PRESENT BUT NOT MOUNTED IS MOUNTED HERE. Measured 2026-12-01: the USB enclosure
+# disconnected at 06:16:50 and re-enumerated one second later (the third time in one boot), the
+# kernel dropped the filesystem at the disconnect, and nothing mounts it again by itself. Three
+# runs failed "not mounted" over 11 hours with the device sitting there. udisksctl is what the
+# desktop automounter uses, so the mount lands at the same /media path with the same options and
+# needs no root while the operator has a session. Operator ruling 2026-12-01.
+DRIVE_DEV="${BEING_BACKUP_DEV:-/dev/disk/by-uuid/$DRIVE_UUID}"
+if [ -z "$MOUNT" ] && [ -e "$DRIVE_DEV" ]; then
+    say "backup drive $DRIVE_UUID is present but not mounted: mounting it"
+    REMOUNT_OUT="$(udisksctl mount -b "$DRIVE_DEV" 2>&1)" || true
+    say "udisksctl: ${REMOUNT_OUT:-no output}"
+    MOUNT="$(drive_mount)"
+    [ -n "$MOUNT" ] || die "backup drive $DRIVE_UUID is present ($DRIVE_DEV) and could not be mounted. Nothing was backed up.
+   Mount it by hand and run: systemctl --user start being-backup.service"
+fi
 [ -n "$MOUNT" ] || die "backup drive $DRIVE_UUID is not mounted. Nothing was backed up.
    Plug it in (or mount it) and run: systemctl --user start being-backup.service
    This exits non-zero on purpose: a backup that is not happening must be visible."
