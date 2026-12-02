@@ -1147,16 +1147,16 @@ def test_the_full_list_says_age_is_no_reason(tmp_path):
 def test_an_over_cap_field_is_refused_with_a_cut_that_fits_and_the_cut_copied_back_lands(tmp_path):
     # cbp-being 12-02: settle refused "evidence holds at most 200 characters; this is 239" and the beat sent the
     # same 239 characters 7 more times; 64 of 134 cap refusals were followed by the same over-cap call
-    ev = ("The error \"NameError: name 'self' is not defined\" in the forward method indicates the method is being "
-          "invoked on the class rather than an instance. The 'self' keyword is only valid inside instance methods "
-          "when called on an instance object.")
+    ev = ("The run headline names a NameError raised at module level, on a line that uses self outside any "
+          "class body, so the cause is that stray line and not the model instance. The traceback frame above "
+          "it is inside the training loop of the same file.")
     assert len(ev) > st.EVIDENCE_MAX_CHARS
     ok, msg, changed = _s(tmp_path, question="why does x.py stop?", answer="a top-level self line", evidence=ev)
     assert not ok and not changed
     assert f"this is {len(ev)}, {len(ev) - st.EVIDENCE_MAX_CHARS} too many" in msg and "Send settle again" in msg
     cut = msg[msg.index("«") + 1:msg.rindex("»")]
     assert 0.4 * st.EVIDENCE_MAX_CHARS <= len(cut) <= st.EVIDENCE_MAX_CHARS and ev.startswith(cut)
-    assert cut.endswith("instance.")  # a whole sentence, not a word cut mid-thought
+    assert cut.endswith("model instance.")  # a whole sentence, not a word cut mid-thought
     # the being copies the cut back with the « » and the sentence's period around it
     ok, msg, changed = _s(tmp_path, question="why does x.py stop?", answer="a top-level self line",
                           evidence=f"«{cut}».")
