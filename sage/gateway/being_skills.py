@@ -272,14 +272,16 @@ def _write(instance, name: str, a: Dict[str, str]) -> Tuple[bool, str]:
     if any(s["name"] == name for s in _load(FLEET_DIR, "fleet")):
         return False, (f"{name!r} is a fleet skill (shipped with SAGE, read-only). Give yours a name of its "
                        "own. Nothing was changed.")
-    description, body, when = a.get("description", ""), a.get("body", ""), a.get("when", "")
+    from sage.gateway.being_settled import _uncopied, cap_refusal
+    # a cut offered by cap_refusal comes between « and », and is copied back with them
+    description, body, when = (_uncopied(a.get(k, "")) for k in ("description", "body", "when"))
     if not description or not body:
         return False, ("a skill needs a description (what it is for and when it applies, in a sentence or "
                        "two) and a body (the procedure). Nothing was changed.")
     for field, val, cap in (("description", description, DESCRIPTION_MAX_CHARS), ("when", when, WHEN_MAX_CHARS),
                             ("body", body, BODY_MAX_CHARS)):
         if len(val) > cap:
-            return False, f"{field} holds at most {cap} characters; this is {len(val)}. Nothing was changed."
+            return False, cap_refusal("skill", field, val, cap)
     if "\n---" in description or "\n" in description or "\n" in when:
         return False, "description and when are one line each. Nothing was changed."
     text = f"---\nname: {name}\ndescription: {description}\n" + (f"when: {when}\n" if when else "") + f"---\n\n{body}\n"
