@@ -134,6 +134,9 @@ The defaults are the first machine's measurements and layout. A second machine's
 - `--beat-arg=<arg>` (repeatable, in order): the beat's arguments after member, model and instance, in place of
   `--max-steps 8`. Written with `=`, one argument each, because they start with dashes:
   `--beat-arg=--max-steps --beat-arg=0`.
+- `--beat-timeout <seconds|infinity>`: how long one beat may run before systemd kills it, in place of 1500. A
+  machine that runs its beats without a step cap gives `infinity`, or a beat past 25 minutes dies mid-work; the
+  beat is then told of no bound (`SAGE_BEAT_TIMEOUT_S` is left out).
 - `--cap <unit>=<high>:<max>` (repeatable; MiB; `sage-heartbeat`, `sage-daemon`, `membot`): that unit's measured
   `MemoryHigh` and `MemoryMax`. The slice cap is summed again from the result. A beat that peaks above its
   `MemoryMax` is killed, so measure first: one machine's beat peaked at a median 2.8 GB with spikes to 13.2 GB

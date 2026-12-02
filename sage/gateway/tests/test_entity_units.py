@@ -306,6 +306,24 @@ def test_beat_arguments_given_replace_the_default_ones(tmp_path, monkeypatch, ca
     assert rc == 2 and "one argument" in err and not out
 
 
+def test_a_beat_timeout_given_is_the_units_bound_and_the_one_the_beat_is_told(tmp_path, monkeypatch, capsys):
+    lay = _lay(tmp_path, beat_timeout="7200")
+    files = eu.render(lay)
+    assert _unit(files[os.path.join(lay["unit_dir"], "sage-heartbeat.service")])["Service"]["TimeoutStartSec"] == "7200"
+    assert "SAGE_BEAT_TIMEOUT_S=7200\n" in files[lay["env_file"]]
+    # A machine whose beats are not bounded: the unit says so, and the beat is told of no bound at all (a word
+    # in that variable would stop activity.py at import).
+    lay = _lay(tmp_path, beat_timeout="infinity")
+    files = eu.render(lay)
+    assert _unit(files[os.path.join(lay["unit_dir"], "sage-heartbeat.service")])["Service"]["TimeoutStartSec"] == "infinity"
+    assert "SAGE_BEAT_TIMEOUT_S" not in files[lay["env_file"]]
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-timeout", "infinity")
+    assert rc == 0 and "TimeoutStartSec=infinity\n" in out and "SAGE_BEAT_TIMEOUT_S" not in out
+    for bad in ("0", "25min", "-5", "1500 "):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", f"--beat-timeout={bad}")
+        assert rc == 2 and "--beat-timeout" in err and not out, bad
+
+
 def test_a_cap_given_changes_that_unit_and_the_slice_and_a_wrong_one_is_refused(tmp_path, monkeypatch, capsys):
     lay = _lay(tmp_path, caps=eu.parse_caps(["sage-heartbeat=14000:16000"]))
     files = eu.render(lay)

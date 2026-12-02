@@ -76,7 +76,8 @@ def parse_caps(specs: Iterable[str]) -> Dict[str, Tuple[int, int]]:
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
            seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
-           beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "") -> dict:
+           beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "",
+           beat_timeout: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry.
 
     `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
@@ -93,6 +94,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "machine": machine or socket.gethostname(), "code": code, "python": python or PYTHON,
             "no_body": no_body, "pending_events": pending_events, "pending_dir": pending_dir,
             "beat_args": list(beat_args) or list(BEAT_ARGS), "caps": {**CAPS, **(caps or {})},
+            "beat_timeout": beat_timeout or str(BEAT_TIMEOUT_S),
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
@@ -106,7 +108,7 @@ def render(lay: dict) -> Dict[str, str]:
     """{path: text} for the environment file, the user units, and root's slice drop-in."""
     L = lay
     env = [f"HOME={L['home']}", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1",
-           f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={BEAT_TIMEOUT_S}",
+           f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={L['beat_timeout']}",
            f"SAGE_MACHINE={L['machine']}", f"SAGE_MODEL={L['model']}", f"SAGE_BEING_INSTANCE={L['instance']}",
            f"OLLAMA_HOST={L['model_url']}", f"SAGE_PENDING_EVENTS={os.path.join(L['body_dir'], 'pending_events.json')}"]
     if L["no_body"]:
@@ -115,6 +117,10 @@ def render(lay: dict) -> Dict[str, str]:
         # be left there (arousal.PENDING_PATH): a waker of another account would write its own "~". The layout
         # names one both write, added below; see ENTITY_ACCOUNTS.md.
         env = [e for e in env if not e.startswith(("SAGE_BODY_DIR=", "SAGE_PENDING_EVENTS="))]
+    if L["beat_timeout"] == "infinity":
+        # A beat with no bound declares none. Unset is what being_gate_client reads as "no bound declared";
+        # activity.BEAT_TTL_S reads the variable as a whole number and would not start on a word.
+        env = [e for e in env if not e.startswith("SAGE_BEAT_TIMEOUT_S=")]
     if L["pending_events"]:
         env = [e for e in env if not e.startswith("SAGE_PENDING_EVENTS=")] + [f"SAGE_PENDING_EVENTS={L['pending_events']}"]
     if L["hestia_socket"]:
@@ -135,7 +141,7 @@ Type=oneshot
 WorkingDirectory={L['code']}
 EnvironmentFile={L['env_file']}
 ExecStart={L['python']} -m sage.gateway.heartbeat --member {L['member']} --model {L['model']} --instance {L['instance']} {' '.join(L['beat_args'])}
-TimeoutStartSec={BEAT_TIMEOUT_S}
+TimeoutStartSec={L['beat_timeout']}
 StandardOutput=append:{L['instance']}/heartbeat.log
 StandardError=inherit
 {_caps(L['caps'], 'sage-heartbeat')}"""
@@ -411,6 +417,9 @@ def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--beat-arg", action="append", default=[], metavar="ARG",
                     help=f"one argument of the beat, in place of `{' '.join(BEAT_ARGS)}` (repeatable, in order; "
                          "written with `=` because it starts with dashes: --beat-arg=--max-steps --beat-arg=0)")
+    ap.add_argument("--beat-timeout", default="", metavar="SECONDS",
+                    help=f"how long one beat may run before systemd kills it: whole seconds, or `infinity` for a "
+                         f"machine whose beats are not bounded (default {BEAT_TIMEOUT_S})")
     ap.add_argument("--cap", action="append", default=[], metavar="UNIT=HIGH:MAX",
                     help=f"this machine's measured MemoryHigh and MemoryMax for one unit, in MiB (repeatable; "
                          f"units: {', '.join(CAPS)})")
@@ -433,8 +442,11 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
     for flag, val in (("--python", a.python), ("--pending-events", a.pending_events)):
         if val and (not os.path.isabs(val) or val.split() != [val] or any(c in val for c in UNIT_SPECIAL)):
             return {}, f"refused: {flag} {val!r} must be an absolute path with no space and none of {UNIT_SPECIAL}"
+    if a.beat_timeout and a.beat_timeout != "infinity" and not (a.beat_timeout.isascii() and a.beat_timeout.isdigit()
+                                                                 and int(a.beat_timeout) > 0):
+        return {}, f"refused: --beat-timeout {a.beat_timeout!r} must be a whole number of seconds above 0, or `infinity`"
     return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
-            "pending_events": a.pending_events}, ""
+            "pending_events": a.pending_events, "beat_timeout": a.beat_timeout}, ""
 
 
 def main(argv=None) -> int:
