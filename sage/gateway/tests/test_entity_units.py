@@ -254,7 +254,7 @@ def test_with_no_new_argument_the_render_is_byte_for_byte_what_it_was():
 def test_a_machine_with_no_body_names_none_and_is_not_blocked_on_one(tmp_path):
     lay = _lay(tmp_path, body_dir="", no_body=True, speak_socket="/ignored/speak.sock")
     said = eu.render(lay)[lay["env_file"]]
-    assert "SAGE_BODY_DIR" not in said and "SAGE_PENDING_EVENTS" not in said and "SAGE_SPEAK_SOCKET" not in said
+    assert "SAGE_BODY_DIR" not in said and "SAGE_SPEAK_SOCKET" not in said
     assert f"HOME={lay['home']}\n" in said and "SAGE_MODEL=some-model:4b\n" in said    # the rest is all there
     rows = eu.readiness(lay)
     body = [r for r in rows if r["what"].startswith("the body")]
@@ -275,7 +275,7 @@ def test_no_body_is_said_or_a_body_is_named_never_both_and_never_neither(monkeyp
     assert eu.main(["render", "--instance", "/i", "--member", "w", "--model", "m", "--no-body"]) == 2
     capsys.readouterr()
     rc, out, err = _main(monkeypatch, capsys, "render", "--no-body")
-    assert rc == 0 and "sage-heartbeat.service" in out and "SAGE_BODY_DIR" not in out and "SAGE_PENDING_EVENTS" not in out
+    assert rc == 0 and "sage-heartbeat.service" in out and "SAGE_BODY_DIR" not in out
     rc, out, err = _main(monkeypatch, capsys, "check", "--no-body", "--model-url", "http://127.0.0.1:9")
     assert rc == 1 and out.count("ok       the body") == 2 and "BLOCKED  the body" not in out
 
@@ -325,18 +325,45 @@ def test_a_cap_given_changes_that_unit_and_the_slice_and_a_wrong_one_is_refused(
     assert rc == 0 and "MemoryHigh=300M\nMemoryMax=500M\n" in out and f"MemoryMax={1200 * 2 + 400 + 500}M" in out
 
 
-def test_with_no_body_the_pending_set_is_blocked_until_it_is_named(tmp_path, monkeypatch, capsys):
-    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, body_dir="", no_body=True))}
-    assert not rows[eu.PENDING_ROW]["ok"] and "--pending-events" in rows[eu.PENDING_ROW]["fix"]
+def test_with_no_body_the_pending_set_is_one_place_beside_the_door_or_the_one_named(tmp_path, monkeypatch, capsys):
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    beside = os.path.join(lay["home"], ".local", "state", "sage", "pending")
+    assert lay["pending_dir"] == beside and os.path.dirname(lay["wake_door"]) == os.path.dirname(beside)
+    assert f"SAGE_PENDING_EVENTS={beside}/pending_events.json\n" in eu.render(lay)[lay["env_file"]]
+    row = {r["what"]: r for r in eu.readiness(lay)}[eu.PENDING_ROW]
+    assert row["where"] == beside and not row["ok"] and "install makes it" in row["fix"]   # not made yet: it is asked
     assert eu.PENDING_ROW not in {r["what"] for r in eu.readiness(_lay(tmp_path))}       # a body names it already
+    assert not _lay(tmp_path)["pending_dir"]
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
-    lay = _lay(tmp_path, body_dir="", no_body=True, pending_events=str(shared / "pending_events.json"))
-    assert f"SAGE_PENDING_EVENTS={shared}/pending_events.json\n" in eu.render(lay)[lay["env_file"]]
-    row = {r["what"]: r for r in eu.readiness(lay)}[eu.PENDING_ROW]
-    assert row["where"] == str(shared) and not row["ok"]                    # asked for the being's uid, not ours
+    lay = _lay(tmp_path, body_dir="", no_body=True, pending_events=str(shared / "pending_events.json"),
+               seat_uids=[os.getuid()])
+    assert f"SAGE_PENDING_EVENTS={shared}/pending_events.json\n" in eu.render(lay)[lay["env_file"]] and not lay["pending_dir"]
+    mine, waker = [r for r in eu.readiness(lay) if r["what"] == eu.PENDING_ROW]
+    assert mine["where"] == str(shared) and not mine["ok"] and "a group or an ACL" in mine["fix"]   # the being's uid, not ours
+    assert waker["ok"] and f"for uid {os.getuid()}" in waker["where"]        # each side is asked on its own
     rc, out, err = _main(monkeypatch, capsys, "render", "--no-body", "--pending-events", "/srv/sage/pending_events.json")
     assert rc == 0 and "SAGE_PENDING_EVENTS=/srv/sage/pending_events.json\n" in out and "SAGE_BODY_DIR" not in out
+    rc, out, err = _main(monkeypatch, capsys, "render", "--no-body")
+    assert rc == 0 and "SAGE_PENDING_EVENTS=/home/widget-01/.local/state/sage/pending/pending_events.json\n" in out
+
+
+def test_install_makes_the_pending_set_a_place_both_accounts_write_only_where_there_is_no_body(tmp_path):
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    lay["slice_dropin"] = str(tmp_path / "etc" / "user-3000.slice.d" / "50-sage-caps.conf")
+    owned = []
+    did = eu.install(eu.render(lay), lay, chown=lambda p, u, g: owned.append((str(p), u, g)))
+    assert did[-2:] == [lay["wake_door"], lay["pending_dir"]]
+    assert os.stat(lay["pending_dir"]).st_mode & 0o7777 == 0o2770            # setgid: what a waker makes is the group's
+    lock = lay["pending_events"] + ".lock"
+    assert os.stat(lock).st_mode & 0o7777 == 0o660 and (lock, 3000, 3000) in owned    # no waker's umask owns the lock
+    assert all(os.stat(d).st_mode & 0o010 for d in (os.path.dirname(lay["pending_dir"]), os.path.join(lay["home"], ".local")))
+    assert not os.path.exists(lay["pending_events"])                         # the set is its writers' to make
+    eu.install(eu.render(lay), lay, chown=lambda p, u, g: None)              # again, over what is there
+    with_body = _lay(tmp_path / "b")
+    with_body["slice_dropin"] = str(tmp_path / "b" / "etc" / "50-sage-caps.conf")
+    eu.install(eu.render(with_body), with_body, chown=lambda p, u, g: None)
+    assert not os.path.exists(os.path.join(with_body["home"], ".local", "state", "sage", "pending"))
 
 
 def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
