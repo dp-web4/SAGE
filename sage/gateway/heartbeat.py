@@ -4339,6 +4339,46 @@ def pending_turns(instance: Path, member: str) -> list:
     return ids, pend[-PENDING_TURNS:]
 
 
+def _nameable(cid: str, turn: dict, member: str) -> bool:
+    """True when a say can close `turn` by naming its seq in `answers`: someone else's written turn
+    with a seq. Not the room (say to room is spoken and records no answers) and not a heard line."""
+    try:
+        return bool(isinstance(turn, dict) and int(turn.get("seq") or 0) > 0 and cid != "room"
+                    and turn.get("from") != member and turn.get("via") != "voice")
+    except Exception:
+        return False
+
+
+class AnswerNamesSelected:
+    """The gate client, for the tool-form answer turn only: a say to the selected conversation that
+    names no `answers` is dispatched as answering the selected turn.
+
+    The JSON answer turn has always done this (answer_turn_json: "the one link this harness KNOWS
+    rather than the being asserting it", #675). The tool form did not, and its ask (ANSWER_ASK) names
+    `to` and the text only, so an answer given in the turn that exists to answer ONE selected turn
+    was recorded as answering nothing: on legion-being 2026-11-26..12-01, 8 of 8 answer-turn says.
+    What the being names itself is left exactly as it named it, and so is a say to anywhere else."""
+
+    def __init__(self, client, selected):
+        self._client, self._selected = client, selected
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def dispatch(self, intent):
+        sel = self._selected
+        try:
+            args = dict(getattr(intent, "args", None) or {})
+            if (getattr(intent, "effector", None) == "say" and sel is not None and int(sel.seq or 0) > 0
+                    and sel.cid != "room" and str(args.get("to") or "").strip() == sel.cid
+                    and args.get("answers") in (None, "", [])):
+                from sage.gateway.being_gate_client import BeingIntent
+                intent = BeingIntent("say", {**args, "answers": [int(sel.seq)]})
+        except Exception:
+            pass                       # fail-open: the say goes as the being wrote it
+        return self._client.dispatch(intent)
+
+
 def pending_selection(instance: Path, member: str, woke: Optional[list] = None) -> tuple:
     """(say_line, pending_block, say_first, target, selected) for the reflect turn: what is
     waiting on the being, the instruction naming who to answer, and the ONE turn selected to be
@@ -4370,8 +4410,17 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                              f"chars were not shown. It is seq {t.get('seq')}: memory_read path "
                              f"conversations/{cid}.jsonl start_line {t.get('seq')}]")
                 lines.append(f'- in "{cid}", {t.get("from")} said: {txt}')
+            # THE SEQ IS SAID HERE, WITH WHAT NAMING IT DOES. Since #675 a say closes only the turns its
+            # `answers` names, and this block (the reflect turn carries no conversation block) showed no
+            # seq and never mentioned answers. Measured on legion-being 2026-11-26..12-01: 110 of its 112
+            # delivered says to its seat recorded answers [], so every one of them left the turn in this
+            # list; the same two notes were selected, and replied to, in 18 consecutive beats.
+            named = ", ".join(f'seq {t.get("seq")} in "{cid}"' for cid, t in pend
+                              if _nameable(cid, t, member))
             block = ("Addressed to you and not yet answered:\n" + "\n".join(lines)
-                     + "\nYou may answer with say, or leave it. Both are allowed.")
+                     + "\nYou may answer with say, or leave it. Both are allowed."
+                     + (f" These are {named}. A say that puts the seq it answers in answers takes that "
+                        f"turn off this list; a say without answers leaves it here." if named else ""))
             # THE SELECTION POLICY: the newest turn that asks something; failing that, the newest
             # turn. Asks first because only an ask opens the answer phase — picking a newer
             # statement (a run result, say) over an older question would pass the question over
@@ -4432,20 +4481,28 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                                                    "kind": e["kind"]} for e in _ents],
                                        "chars": len(sel.context), "verbatim_cap": _cap_used,
                                        "delivered_reflect": False, "delivered_answer": False}
+            # THE CALL THIS LINE ASKS FOR NAMES THE TURN IT ANSWERS. It said "to set to <cid> and your
+            # message as the text"; a say made exactly as asked recorded answers [] and closed nothing, so
+            # the next beat selected the same turn and said again that it "has no answer yet". The seq is
+            # the real one, not a slot (see NO LITERAL EXAMPLE above).
+            _seq = sel.seq if _nameable(cid, t, member) else 0
+            _with_text = (f'{cid}, answers set to {_seq}, and your message as the text' if _seq
+                          else f'{cid} and your message as the text')
+            _to = f'{cid} and answers set to {_seq}' if _seq else f'{cid}'
             if sel.woke and not sel.asks:
                 first = (f'FIRST, before the numbered writes below: {who} just wrote to you, and that is '
                          f'what woke you. If you have something to say back, call say with to set to '
-                         f'{cid} and your message as the text. Replying is not required; the writes '
+                         f'{_with_text}. Replying is not required; the writes '
                          f'below happen either way.\n')
             elif sel.expects_reply:
                 first = (f'FIRST, before the numbered writes below: {who} asked you something '
                          f'and has no answer yet. If you have something to say, call say with '
-                         f'to set to {cid} and your message as the text. Answering is not '
+                         f'to set to {_with_text}. Answering is not '
                          f'required; the writes below happen either way.\n')
             elif sel.answers_ask:
                 first = (f'FIRST, before the numbered writes below: {who} replied to what you '
                          f'asked for, and no reply is owed. If you have something to say about what they sent — what '
-                         f'it shows, or what you will do next — call say with to set to {cid}. '
+                         f'it shows, or what you will do next — call say with to set to {_to}. '
                          f'Replying is not required; the writes below happen either way.\n')
             else:
                 # SAY ONLY WHAT WAS MEASURED (GPT on #147, seat seq 2966). This said "asked
@@ -4458,7 +4515,7 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                          f'reply was detected in what {who} last said, so no reply is owed. It may '
                          f'still tell you to do something; whether you do it is your choice. If '
                          f'you have something of your own to add — a follow-up question, or what '
-                         f'you will do now — call say with to set to {cid}. The writes below happen '
+                         f'you will do now — call say with to set to {_to}. The writes below happen '
                          f'either way.\n')
             return "", block, first, cid, sel
         if ids:
@@ -6431,7 +6488,7 @@ def main(argv=None) -> int:
                                                  if "camera" not in (_unavail or {}) else None))
             else:
                 answer = run_ollama_tool_turn(
-                    client, llm,
+                    AnswerNamesSelected(client, selected), llm,
                     [{"role": "system", "content": ANSWER_SYSTEM.format(name=name, machine=machine,
                                                                         member=args.member)},
                      # The acts go FIRST, ahead of what it is answering. Measured 2026-09-21, beat
