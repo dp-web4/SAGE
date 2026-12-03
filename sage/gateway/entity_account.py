@@ -149,8 +149,44 @@ def can_reach(path: str, uid: int, gids: Iterable[int], want: int = os.R_OK, bel
     usually reaches more. Where the mode bits refuse, a named-user ACL entry for the uid is read (acl_bits), since
     a grant outside an entity's home is written as one. `below` names a directory whose own ancestors are taken
     as reachable; the check starts with what is inside it.
+
+    Links are followed one hop at a time: when a part of `path` is a link, the path it names is walked as well,
+    and so on to the end of the chain, since the account has to cross the ancestors of every hop (an interpreter
+    linked into somebody's home is not reachable however open the link's own directory is, and neither is one
+    whose chain passes through a closed directory on the way to an open one). `below` covers a hop only when the
+    hop lies inside it.
     """
     gids = set(gids)
+    ok, why = _walk(path, uid, gids, want, below)
+    if not ok:
+        return ok, why
+    hop = os.path.abspath(path)
+    # `below` as written and as it resolves: a hop that leaves the first by a link in `below`'s own ancestry is
+    # still inside the second.
+    belows = [b for b in dict.fromkeys([below, os.path.realpath(below)] if below else [])]
+    for _ in range(40):                                  # the kernel gives up on a chain at about this length
+        hop = _next_hop(hop)
+        if hop is None:
+            return True, ""
+        covered = next((b for b in belows if Path(b) in Path(hop).parents), "")
+        ok, why = _walk(hop, uid, gids, want, covered)
+        if not ok:
+            return False, f"{why}, where {path} leads"
+    return False, f"{path} (too many links)"
+
+
+def _next_hop(path: str):
+    """`path` with its first link replaced by what that link names, or None when no part of it is a link."""
+    parts = Path(path).parts
+    for i in range(1, len(parts) + 1):
+        head = os.path.join(*parts[:i])
+        if os.path.islink(head):
+            target = os.path.normpath(os.path.join(os.path.dirname(head), os.readlink(head)))
+            return os.path.join(target, *parts[i:])
+    return None
+
+
+def _walk(path: str, uid: int, gids: set, want: int, below: str) -> Tuple[bool, str]:
     p = Path(path)
     chain = [c for c in list(reversed(p.parents)) + [p] if not below or Path(below) in c.parents]
     for i, part in enumerate(chain):

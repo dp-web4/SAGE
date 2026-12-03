@@ -1142,3 +1142,35 @@ def test_the_full_list_says_age_is_no_reason(tmp_path):
         assert _s(tmp_path, question=q, answer="a")[0]
     ok, msg, _ = _s(tmp_path, question="one more", answer="a")
     assert not ok and "keeps its place however old it is" in msg
+
+
+def test_an_over_cap_field_is_refused_with_a_cut_that_fits_and_the_cut_copied_back_lands(tmp_path):
+    # cbp-being 12-02: settle refused "evidence holds at most 200 characters; this is 239" and the beat sent the
+    # same 239 characters 7 more times; 64 of 134 cap refusals were followed by the same over-cap call
+    ev = ("The run headline names a NameError raised at module level, on a line that uses self outside any "
+          "class body, so the cause is that stray line and not the model instance. The traceback frame above "
+          "it is inside the training loop of the same file.")
+    assert len(ev) > st.EVIDENCE_MAX_CHARS
+    ok, msg, changed = _s(tmp_path, question="why does x.py stop?", answer="a top-level self line", evidence=ev)
+    assert not ok and not changed
+    assert f"this is {len(ev)}, {len(ev) - st.EVIDENCE_MAX_CHARS} too many" in msg and "Send settle again" in msg
+    cut = msg[msg.index("«") + 1:msg.rindex("»")]
+    assert 0.4 * st.EVIDENCE_MAX_CHARS <= len(cut) <= st.EVIDENCE_MAX_CHARS and ev.startswith(cut)
+    assert cut.endswith("model instance.")  # a whole sentence, not a word cut mid-thought
+    # the being copies the cut back with the « » and the sentence's period around it
+    ok, msg, changed = _s(tmp_path, question="why does x.py stop?", answer="a top-level self line",
+                          evidence=f"«{cut}».")
+    assert ok and changed
+    assert st.read(tmp_path)[0][-1]["evidence"] == cut
+
+
+def test_a_cut_without_a_sentence_end_stops_at_a_whole_word():
+    val = "word " * 60
+    cut = st._fitting_cut(val, 200)
+    assert len(cut) <= 200 and cut.endswith("word") and val.startswith(cut)
+    assert st._fitting_cut("x" * 250, 200) == "x" * 200
+
+
+def test_no_cut_is_offered_for_a_long_field():
+    msg = st.cap_refusal("skill", "body", "y. " * 3000, 6000)
+    assert "«" not in msg and "Send skill again with a shorter body." in msg

@@ -1844,6 +1844,20 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
     return out
 
 
+def seed_estimates(seed, uncounted: int, used: float, prior: float) -> tuple:
+    """(estimate at the ratio used, estimate at the prior) for the sent seed: the calibration record's
+    `seed_est_used` / `seed_est_prior`, beside the server's own count of the same prompt.
+
+    THE SAME ARITHMETIC AS THE PREFLIGHT, IMAGES INCLUDED (Nova, post-merge on #872). Since #850/#872 the
+    preflight charges IMAGE_TOKENS per image on top of a text ratio; this record divided chars only, so on an
+    image-bearing beat it read low against the count and against the line, and `admitted_by_calibration`
+    could claim calibration let in a seed the preflight itself had measured as heavier."""
+    from sage.gateway.being_tool_loop import _convo_chars, prompt_images, IMAGE_TOKENS
+    chars = _convo_chars(seed) + uncounted
+    images = prompt_images(seed) * IMAGE_TOKENS
+    return int(chars / used + images), int(chars / prior + images)
+
+
 def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
     """The provisional measured ratio to re-fit with, or None.
 
@@ -1882,9 +1896,12 @@ def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
 SEED_PROBE_TIMEOUT_S = 90
 # The one HTTP refusal that answers the question: ollama's own reply when truncate=false and the prompt is
 # over num_ctx (measured on cbp's ollama 0.20.7: 400 {"error":"the input length exceeds the context length"}).
+# Ollama 0.40.19 words it differently (cbp, 2026-11-30, upgraded from 0.20.7): 400 {"error":"the prompt is
+# longer than the context length currently available to the model; shorten the prompt, ..."}. Both are kept:
+# the fleet runs both generations of server.
 # Any other status (401, 404, 429, 5xx, or a 400 for some other reason) says nothing about the seed's size.
 SEED_PROBE_CONTEXT_REFUSAL = ("exceeds the context length", "context length exceeded",
-                              "input length exceeds")
+                              "input length exceeds", "longer than the context length")
 
 
 def _ollama_post(url: str, payload: dict, timeout: float) -> dict:
@@ -2887,7 +2904,7 @@ _RUNNING_CLAIM = re.compile(
     r"has(?:n'?t| not)(?: yet)? (?:completed|finished)|not (?:yet )?(?:completed|finished)|"
     r"results? (?:are |is )?(?:pending|coming|on (?:its|their|the) way)|"
     r"await\w*[^.\n]{0,60}results?|waiting (?:for|on)[^.\n]{0,60}results?)")
-_RUN_ANSWER = re.compile(r"^\[request_run\] I (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
+_RUN_ANSWER = re.compile(r"^\[request_run\] (?:I|The seat) (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
 # A seat answer written without the prefix ("I did not run scratch/x.py (sha ...)"): read only when the
 # path is plainly a runnable file, so "I ran into ..." is never taken for an answer.
 _RUN_ANSWER_BARE = re.compile(r"^I (ran|did not run) (\S+?\.(?:py|sh))[.,;:]?(?:\s|$)")
@@ -3645,6 +3662,24 @@ def decline_closing_for(cfg: Optional[dict]) -> Optional[str]:
     return v if v in DECLINE_CLOSINGS else None
 
 
+DECLINE_HEADS = ("third_person",)
+
+
+def decline_head_for(cfg: Optional[dict]) -> Optional[str]:
+    """instance.json `decline_head`: who a seat's request_run decline says did not run the file.
+    PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): absent, or any value not in DECLINE_HEADS, keeps
+    "[request_run] I did not run <path>." `"third_person"` writes "[request_run] The seat did not
+    run <path>." Measured on cbp-being alone (cbp-claude thread, 2026-11-29): the being turn after
+    a seat decline opened in the decline's own voice ("I did not run X ... I am declining to run
+    it") 18 times in 1,609 (1.1%), against 5 in 3,544 after other seat turns (0.1%) and 2 in 1,485
+    after a seat run (0.1%, so the run head "I ran" is not echoed); 23 of its 92 decline-voice
+    turns came in one echo loop on 2026-11-28. Copied with the being as subject, the first-person
+    head is a false claim about the being (it declined, it chose not to run); the third-person head
+    copied verbatim is still true. Recorded in every beat record where it is on."""
+    v = (cfg or {}).get("decline_head")
+    return v if v in DECLINE_HEADS else None
+
+
 NO_RESULT_LINES = ("on",)
 
 
@@ -4322,6 +4357,46 @@ def pending_turns(instance: Path, member: str) -> list:
     return ids, pend[-PENDING_TURNS:]
 
 
+def _nameable(cid: str, turn: dict, member: str) -> bool:
+    """True when a say can close `turn` by naming its seq in `answers`: someone else's written turn
+    with a seq. Not the room (say to room is spoken and records no answers) and not a heard line."""
+    try:
+        return bool(isinstance(turn, dict) and int(turn.get("seq") or 0) > 0 and cid != "room"
+                    and turn.get("from") != member and turn.get("via") != "voice")
+    except Exception:
+        return False
+
+
+class AnswerNamesSelected:
+    """The gate client, for the tool-form answer turn only: a say to the selected conversation that
+    names no `answers` is dispatched as answering the selected turn.
+
+    The JSON answer turn has always done this (answer_turn_json: "the one link this harness KNOWS
+    rather than the being asserting it", #675). The tool form did not, and its ask (ANSWER_ASK) names
+    `to` and the text only, so an answer given in the turn that exists to answer ONE selected turn
+    was recorded as answering nothing: on legion-being 2026-11-26..12-01, 8 of 8 answer-turn says.
+    What the being names itself is left exactly as it named it, and so is a say to anywhere else."""
+
+    def __init__(self, client, selected):
+        self._client, self._selected = client, selected
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def dispatch(self, intent):
+        sel = self._selected
+        try:
+            args = dict(getattr(intent, "args", None) or {})
+            if (getattr(intent, "effector", None) == "say" and sel is not None and int(sel.seq or 0) > 0
+                    and sel.cid != "room" and str(args.get("to") or "").strip() == sel.cid
+                    and args.get("answers") in (None, "", [])):
+                from sage.gateway.being_gate_client import BeingIntent
+                intent = BeingIntent("say", {**args, "answers": [int(sel.seq)]})
+        except Exception:
+            pass                       # fail-open: the say goes as the being wrote it
+        return self._client.dispatch(intent)
+
+
 def pending_selection(instance: Path, member: str, woke: Optional[list] = None) -> tuple:
     """(say_line, pending_block, say_first, target, selected) for the reflect turn: what is
     waiting on the being, the instruction naming who to answer, and the ONE turn selected to be
@@ -4353,8 +4428,17 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                              f"chars were not shown. It is seq {t.get('seq')}: memory_read path "
                              f"conversations/{cid}.jsonl start_line {t.get('seq')}]")
                 lines.append(f'- in "{cid}", {t.get("from")} said: {txt}')
+            # THE SEQ IS SAID HERE, WITH WHAT NAMING IT DOES. Since #675 a say closes only the turns its
+            # `answers` names, and this block (the reflect turn carries no conversation block) showed no
+            # seq and never mentioned answers. Measured on legion-being 2026-11-26..12-01: 110 of its 112
+            # delivered says to its seat recorded answers [], so every one of them left the turn in this
+            # list; the same two notes were selected, and replied to, in 18 consecutive beats.
+            named = ", ".join(f'seq {t.get("seq")} in "{cid}"' for cid, t in pend
+                              if _nameable(cid, t, member))
             block = ("Addressed to you and not yet answered:\n" + "\n".join(lines)
-                     + "\nYou may answer with say, or leave it. Both are allowed.")
+                     + "\nYou may answer with say, or leave it. Both are allowed."
+                     + (f" These are {named}. A say that puts the seq it answers in answers takes that "
+                        f"turn off this list; a say without answers leaves it here." if named else ""))
             # THE SELECTION POLICY: the newest turn that asks something; failing that, the newest
             # turn. Asks first because only an ask opens the answer phase — picking a newer
             # statement (a run result, say) over an older question would pass the question over
@@ -4415,20 +4499,28 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                                                    "kind": e["kind"]} for e in _ents],
                                        "chars": len(sel.context), "verbatim_cap": _cap_used,
                                        "delivered_reflect": False, "delivered_answer": False}
+            # THE CALL THIS LINE ASKS FOR NAMES THE TURN IT ANSWERS. It said "to set to <cid> and your
+            # message as the text"; a say made exactly as asked recorded answers [] and closed nothing, so
+            # the next beat selected the same turn and said again that it "has no answer yet". The seq is
+            # the real one, not a slot (see NO LITERAL EXAMPLE above).
+            _seq = sel.seq if _nameable(cid, t, member) else 0
+            _with_text = (f'{cid}, answers set to {_seq}, and your message as the text' if _seq
+                          else f'{cid} and your message as the text')
+            _to = f'{cid} and answers set to {_seq}' if _seq else f'{cid}'
             if sel.woke and not sel.asks:
                 first = (f'FIRST, before the numbered writes below: {who} just wrote to you, and that is '
                          f'what woke you. If you have something to say back, call say with to set to '
-                         f'{cid} and your message as the text. Replying is not required; the writes '
+                         f'{_with_text}. Replying is not required; the writes '
                          f'below happen either way.\n')
             elif sel.expects_reply:
                 first = (f'FIRST, before the numbered writes below: {who} asked you something '
                          f'and has no answer yet. If you have something to say, call say with '
-                         f'to set to {cid} and your message as the text. Answering is not '
+                         f'to set to {_with_text}. Answering is not '
                          f'required; the writes below happen either way.\n')
             elif sel.answers_ask:
                 first = (f'FIRST, before the numbered writes below: {who} replied to what you '
                          f'asked for, and no reply is owed. If you have something to say about what they sent — what '
-                         f'it shows, or what you will do next — call say with to set to {cid}. '
+                         f'it shows, or what you will do next — call say with to set to {_to}. '
                          f'Replying is not required; the writes below happen either way.\n')
             else:
                 # SAY ONLY WHAT WAS MEASURED (GPT on #147, seat seq 2966). This said "asked
@@ -4441,7 +4533,7 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                          f'reply was detected in what {who} last said, so no reply is owed. It may '
                          f'still tell you to do something; whether you do it is your choice. If '
                          f'you have something of your own to add — a follow-up question, or what '
-                         f'you will do now — call say with to set to {cid}. The writes below happen '
+                         f'you will do now — call say with to set to {_to}. The writes below happen '
                          f'either way.\n')
             return "", block, first, cid, sel
         if ids:
@@ -4527,7 +4619,7 @@ def recall_uptake(record: dict, results: list) -> dict:
             elif eff == "recall":
                 recalled += 1
             elif eff == "say" and getattr(env, "ok", False) and terms:
-                text = str(args.get("text") or "").lower()
+                text = str((args.get("text") if "text" in args else args.get("body")) or "").lower()  # say reads body when text is absent
                 if any(t in text for t in terms):
                     reuse += 1
     out["uptake"] = {"opened": opened, "recalled": recalled, "lexical_reuse": reuse}
@@ -5007,6 +5099,22 @@ def model_reads_images(model: str, host: Optional[str] = None, timeout: float = 
     return False
 
 
+def image_refusal_for(model: str, reads=None) -> Optional[str]:
+    """None when `model` reads images, else why a picture it reads cannot be shown to it: memory_read's
+    question before it promises a file "attached to your NEXT beat" (cbp-being, 2026-11-30 09:06Z: promised,
+    then withheld one beat later with "your model cannot read images").
+
+    Only a DEFINITE no refuses. An unanswered question (a busy server; model_reads_images's _VISION_UNKNOWN) is
+    not a fact about the model: the read keeps its promise, and the next beat asks again and, if it still cannot
+    attach the picture, says why (vision_withheld_why)."""
+    if (reads or model_reads_images)(model):
+        return None
+    if reads is None and model in _VISION_UNKNOWN:
+        return None
+    return (f"the model server lists no vision for your model ({model}), and a picture is only ever shown "
+            f"to a model it says reads images")
+
+
 def vision_withheld_why(model: str) -> str:
     """Why a frame was not attached when model_reads_images said no: a fact about the model, or that the question
     went unanswered."""
@@ -5372,8 +5480,46 @@ def _script_exit(i, e):
     return None
 
 
+# A CLEAN RUN'S STDOUT KEEPS ITS END, AND SAYS WHERE IT WAS CUT. Measured 2026-11-30 on
+# cbp-being: scratch/power-iter-drops.py exited 0 with 2,912 chars of stdout, 20 lines
+# "rates[i] = ..." rising 0.1662 -> 0.3587 and then a summary line. The JSON-head cut above
+# spent ~100 of its 240 chars on "script"/"files"/"exit" keys and stopped at "rates[5] = …".
+# Four beats in a row journaled "rates[5]=..." and the 02:01Z beat concluded the rate was
+# "~0.27-0.28, slower than 0.36": the mean of rates[1..4], the only rows it was shown. A script
+# prints its conclusion LAST, so a head-only cut drops exactly the lines a run is for.
+RECORD_STDOUT_HEAD = 100
+RECORD_STDOUT_TAIL = 220
+
+
+def _clean_run_verdict(i, e):
+    """'ok: ...' for a run that exited 0 with string stdout (head + tail, cut named), else None."""
+    if getattr(i, "effector", None) != "run":
+        return None
+    res = getattr(e, "result", None)
+    if not isinstance(res, dict) or type(res.get("exit")) is not int or res.get("exit") != 0:
+        return None
+    out = res.get("stdout")
+    if not isinstance(out, str):
+        return None
+    flat = " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())
+    if not flat:
+        shown = "no stdout"
+    elif len(flat) <= RECORD_STDOUT_HEAD + RECORD_STDOUT_TAIL:
+        shown = f"stdout: {flat}"
+    else:
+        cut = len(flat) - RECORD_STDOUT_HEAD - RECORD_STDOUT_TAIL
+        shown = (f"stdout begins: {flat[:RECORD_STDOUT_HEAD]} [… {cut} chars of stdout not shown here …]"
+                 f" stdout ends: {flat[-RECORD_STDOUT_TAIL:]}")
+    err = [ln.strip() for ln in str(res.get("stderr") or "").splitlines() if ln.strip()]
+    if err:
+        shown += f" (stderr ends: {err[-1][:120]})"
+    script = res.get("script")
+    return f"ok: ran{' ' + str(script) if script else ''}, exit 0. {shown}"
+
+
 def _record_line(i, e) -> str:
     code = _script_exit(i, e) if e.ok else None
+    clean = _clean_run_verdict(i, e) if e.ok and code is None else None
     if code is not None:
         res = e.result
         tail = [ln.strip() for ln in str(res.get("stderr") or res.get("stdout") or "").splitlines() if ln.strip()]
@@ -5389,6 +5535,8 @@ def _record_line(i, e) -> str:
             out = [ln.strip() for ln in str(res.get("stdout") or "").splitlines() if ln.strip()]
             if out:
                 verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
+    elif clean is not None:
+        verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
@@ -5419,7 +5567,17 @@ def _record_line(i, e) -> str:
         verdict = "failed, and nothing said why (a harness defect, not something you did)"
     else:
         verdict = ("error " + str(e.error))[:200]
-    return f"- {i.effector} {json.dumps(i.args, default=str)[:200]} -> {verdict}"
+    # A CUT ARGUMENT MUST SAY IT WAS CUT. Measured on cbp-being 2026-11-30 01:53Z: a settle was
+    # refused ("evidence holds at most 200 characters") and retried at once, and the retry landed.
+    # The refused call's args, cut at 200 inside the answer string, ran straight into its verdict:
+    # `"answer": "0.3635 (approximately 0.36, which -> error evidence holds at most ...`. Reflect
+    # quoted that whole run to the seat as the entry's stored answer, said the entry "does NOT
+    # match", and promised the settle it had already made. 91 such splices sit in its journal and
+    # todo files since October. An ellipsis and a closed brace mark where the call's text stops.
+    args = json.dumps(i.args, default=str)
+    if len(args) > 200:
+        args = args[:200] + "…(cut)}"
+    return f"- {i.effector} {args} -> {verdict}"
 
 
 REFLECT_SYSTEM = HEAD + " " + STEPS + """
@@ -5996,7 +6154,7 @@ def main(argv=None) -> int:
     # third of the working room at a 24k window — un-budgeted it pushes the beat over the wall
     # and the conversation block takes the blame.
     from sage.gateway.being_tool_loop import uncounted_chars, preflight_tokens, preflight_cpt
-    from sage.gateway.being_tool_loop import _convo_chars as btl_convo_chars, WINDOW_SEND_MARGIN as _WSM
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN as _WSM
     # the step-1 ratio, measured on this being's own recent beats when there are enough (#582 part 2)
     try:
         llm.preflight_cpt_measured = None      # the prior is the declared/default ratio, never last beat's
@@ -6131,9 +6289,8 @@ def main(argv=None) -> int:
     # and at the prior, so a beat the measured ratio admitted (or a cut it caused) is visible against the
     # server's own count of the same prompt, explore.generates[0].prompt_eval_count.
     try:
-        _seed_chars = btl_convo_chars(seed) + _seed_uncounted
-        _cpt_cal["seed_est_used"] = int(_seed_chars / _cpt_cal["used"])
-        _cpt_cal["seed_est_prior"] = int(_seed_chars / _cpt_prior)
+        _cpt_cal["seed_est_used"], _cpt_cal["seed_est_prior"] = seed_estimates(
+            seed, _seed_uncounted, _cpt_cal["used"], _cpt_prior)
         _cpt_cal["admitted_by_calibration"] = bool(
             _cpt_cal["source"] in ("measured", "measured_provisional", "probe") and isinstance(_num_ctx, int)
             and _cpt_cal["seed_est_prior"] > _num_ctx - _WSM >= _cpt_cal["seed_est_used"])
@@ -6426,7 +6583,7 @@ def main(argv=None) -> int:
                                                  if "camera" not in (_unavail or {}) else None))
             else:
                 answer = run_ollama_tool_turn(
-                    client, llm,
+                    AnswerNamesSelected(client, selected), llm,
                     [{"role": "system", "content": ANSWER_SYSTEM.format(name=name, machine=machine,
                                                                         member=args.member)},
                      # The acts go FIRST, ahead of what it is answering. Measured 2026-09-21, beat
@@ -6636,6 +6793,7 @@ def main(argv=None) -> int:
         "answer_context": LAST_ANSWER_CONTEXT,
         "tool_offer": {"mode": "by_use", "by_name": list(_by_name)} if _by_name else None,
         "decline_closing": decline_closing_for(instance_config(instance)),
+        **({"decline_head": _dh} if (_dh := decline_head_for(instance_config(instance))) else {}),
         "no_result_line": no_result_line_for(instance_config(instance)),
         "answered_run_wake": answered_run_wake_for(instance_config(instance)),
         "posture_framing": posture_framing_for(instance_config(instance)),

@@ -203,3 +203,23 @@ def test_the_loop_records_the_images_it_counted_and_the_round_trip_is_exact(tmp_
     unc = btl.uncounted_chars(LOOP_TOOLS, "native")
     est = preflight_tokens(seed, unc, _llm_at(cal["value"]))
     assert WHOLE <= est <= WHOLE / heartbeat.MEASURED_CPT_MARGIN + 1, est
+
+
+# --- 3. the record's seed estimates use the preflight's arithmetic (Nova, post-merge on #872) -------
+
+def test_the_recorded_seed_estimates_charge_images_like_the_preflight():
+    from types import SimpleNamespace
+    seed = _seed_of(CHARS, IMAGES)
+    used, prior = 3.3, 2.9
+    est_used, est_prior = heartbeat.seed_estimates(seed, 0, used, prior)
+    assert est_used == int(preflight_tokens(seed, 0, SimpleNamespace(preflight_cpt_measured=used)))
+    assert est_prior == int(preflight_tokens(seed, 0, SimpleNamespace(preflight_cpt_measured=prior)))
+    text_only = heartbeat.seed_estimates(_seed_of(CHARS, 0), 0, used, prior)
+    assert (est_used - text_only[0], est_prior - text_only[1]) == (IMAGES * IMAGE_TOKENS,) * 2
+
+
+def test_main_records_its_seed_estimates_through_seed_estimates():
+    import inspect
+    src = inspect.getsource(heartbeat.main)
+    assert '_cpt_cal["seed_est_used"], _cpt_cal["seed_est_prior"] = seed_estimates(' in src
+    assert "int(_seed_chars /" not in src

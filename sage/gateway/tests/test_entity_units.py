@@ -219,3 +219,215 @@ def test_the_runner_unit_serves_only_the_seats_named_and_listens_in_the_beings_h
     unit = _unit(eu.render(lay)[os.path.join(lay["unit_dir"], "sage-seat-runner.service")])["Service"]
     assert f"--socket {lay['home']}/.local/state/sage/seat-run.sock --root {lay['home']}/instance --scope --allow-uid 2002" in unit["ExecStart"]
     assert unit["ExecStart"].count("--allow-uid") == 1
+
+
+# A second machine's facts are parameters (no body, interpreter, beat arguments, caps). With none given, every
+# rendered byte is what it was before they existed: the digest below was taken from that code.
+_FIXED = PW("widget-01", 3000, "", "/home/widget-01")
+_BEFORE = "738f2809723873b618de2284c709bb76d7853b787b226cfe103f1ae9b8266fa1"
+
+
+def _fixed(**kw):
+    args = dict(code="/opt/sage/current", hestia_socket="/run/hestia/h.sock", machine="host", seat_uids=[2002])
+    args.update(kw)
+    return eu.layout(_FIXED, "widget-being", "some-model:4b", args.pop("body_dir", "/var/lib/sage/body"), **args)
+
+
+def _main(monkeypatch, capsys, *argv):
+    monkeypatch.setattr(eu.ea, "instance_lct", lambda instance: "lct:widget")
+    monkeypatch.setattr(eu.ea, "find_account", lambda lct: _FIXED)
+    monkeypatch.delenv("SAGE_BODY_DIR", raising=False)
+    rc = eu.main([argv[0], "--instance", "/i", "--member", "widget-being", "--model", "m", *argv[1:]])
+    said = capsys.readouterr()
+    return rc, said.out, said.err
+
+
+def test_with_no_new_argument_the_render_is_byte_for_byte_what_it_was():
+    import hashlib
+    files = eu.render(_fixed(speak_socket="/var/lib/sage/body/speak.sock"))
+    text = "".join(f"### {p}\n{t}" for p, t in files.items())
+    assert len(text) == 6019 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
+    beat = _unit(files["/home/widget-01/.config/systemd/user/sage-heartbeat.service"])["Service"]
+    assert beat["ExecStart"].startswith("/usr/bin/python3 -m sage.gateway.heartbeat ") and beat["ExecStart"].endswith(" --max-steps 8")
+
+
+def test_a_machine_with_no_body_names_none_and_is_not_blocked_on_one(tmp_path):
+    lay = _lay(tmp_path, body_dir="", no_body=True, speak_socket="/ignored/speak.sock")
+    said = eu.render(lay)[lay["env_file"]]
+    assert "SAGE_BODY_DIR" not in said and "SAGE_SPEAK_SOCKET" not in said
+    assert f"HOME={lay['home']}\n" in said and "SAGE_MODEL=some-model:4b\n" in said    # the rest is all there
+    rows = eu.readiness(lay)
+    body = [r for r in rows if r["what"].startswith("the body")]
+    assert len(body) == 2 and all(r["ok"] and r["where"] == eu.NO_BODY for r in body)   # declared, not forgotten
+    assert "--no-body" in eu.NO_BODY and eu.describe(rows).count(eu.NO_BODY) == 2
+    with_body = [r for r in eu.readiness(_lay(tmp_path)) if r["what"].startswith("the body")]
+    assert len(with_body) == 3 and not any(r["ok"] for r in with_body)                 # unchanged without it
+
+
+def test_no_body_is_said_or_a_body_is_named_never_both_and_never_neither(monkeypatch, capsys):
+    rc, out, err = _main(monkeypatch, capsys, "render")
+    assert rc == 2 and "--body-dir is required" in err and "--no-body" in err and not out
+    for other in (["--body-dir", "/b"], ["--speak-socket", "/b/speak.sock"]):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--no-body", *other)
+        assert rc == 2 and "cannot be given with" in err and not out
+    monkeypatch.setenv("SAGE_BODY_DIR", "/b")                                # the environment names one too
+    monkeypatch.setattr(eu.ea, "instance_lct", lambda instance: "lct:widget")
+    assert eu.main(["render", "--instance", "/i", "--member", "w", "--model", "m", "--no-body"]) == 2
+    capsys.readouterr()
+    rc, out, err = _main(monkeypatch, capsys, "render", "--no-body")
+    assert rc == 0 and "sage-heartbeat.service" in out and "SAGE_BODY_DIR" not in out
+    rc, out, err = _main(monkeypatch, capsys, "check", "--no-body", "--model-url", "http://127.0.0.1:9")
+    assert rc == 1 and out.count("ok       the body") == 2 and "BLOCKED  the body" not in out
+
+
+def test_the_interpreter_named_is_the_one_run_and_the_one_checked(tmp_path, monkeypatch, capsys):
+    py = "/srv/env/bin/python"
+    lay = _lay(tmp_path, python=py)
+    files = eu.render(lay)
+    for name in ("sage-heartbeat.service", "sage-heartbeat-wake.service", "sage-seat-runner.service"):
+        assert _unit(files[os.path.join(lay["unit_dir"], name)])["Service"]["ExecStart"].startswith(py + " -m sage.gateway."), name
+    assert eu.PYTHON not in "".join(files.values())
+    mem = _unit(files[os.path.join(lay["unit_dir"], "membot.service")])["Service"]["ExecStart"]
+    assert mem.startswith(f"{lay['membot_dir']}/.venv/bin/python ")           # the memory server keeps its own
+    row = {r["what"]: r for r in eu.readiness(lay)}["the interpreter"]
+    assert row["where"] == py and not row["ok"]                              # nothing is there: it is this one that is asked
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--python", py)
+    assert rc == 0 and f"ExecStart={py} -m sage.gateway.heartbeat " in out and eu.PYTHON not in out
+
+
+def test_beat_arguments_given_replace_the_default_ones(tmp_path, monkeypatch, capsys):
+    lay = _lay(tmp_path, beat_args=["--max-steps", "0", "--idle-wake-s", "300"])
+    beat = _unit(eu.render(lay)[os.path.join(lay["unit_dir"], "sage-heartbeat.service")])["Service"]["ExecStart"]
+    assert beat.endswith(f"--instance {lay['home']}/instance --max-steps 0 --idle-wake-s 300") and "--max-steps 8" not in beat
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-arg=--max-steps", "--beat-arg=0",
+                         "--beat-arg=--resume-wake-s", "--beat-arg", "30")
+    assert rc == 0 and "/instance --max-steps 0 --resume-wake-s 30\n" in out and "--max-steps 8" not in out
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-arg=--max-steps 0")
+    assert rc == 2 and "one argument" in err and not out
+
+
+def test_a_beat_timeout_given_is_the_units_bound_and_the_one_the_beat_is_told(tmp_path, monkeypatch, capsys):
+    lay = _lay(tmp_path, beat_timeout="7200")
+    files = eu.render(lay)
+    assert _unit(files[os.path.join(lay["unit_dir"], "sage-heartbeat.service")])["Service"]["TimeoutStartSec"] == "7200"
+    assert "SAGE_BEAT_TIMEOUT_S=7200\n" in files[lay["env_file"]]
+    # A machine whose beats are not bounded: the unit says so, and the beat is told of no bound at all (a word
+    # in that variable would stop activity.py at import).
+    lay = _lay(tmp_path, beat_timeout="infinity")
+    files = eu.render(lay)
+    assert _unit(files[os.path.join(lay["unit_dir"], "sage-heartbeat.service")])["Service"]["TimeoutStartSec"] == "infinity"
+    assert "SAGE_BEAT_TIMEOUT_S" not in files[lay["env_file"]]
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-timeout", "infinity")
+    assert rc == 0 and "TimeoutStartSec=infinity\n" in out and "SAGE_BEAT_TIMEOUT_S" not in out
+    for bad in ("0", "25min", "-5", "1500 "):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", f"--beat-timeout={bad}")
+        assert rc == 2 and "--beat-timeout" in err and not out, bad
+
+
+def test_a_cap_given_changes_that_unit_and_the_slice_and_a_wrong_one_is_refused(tmp_path, monkeypatch, capsys):
+    lay = _lay(tmp_path, caps=eu.parse_caps(["sage-heartbeat=14000:16000"]))
+    files = eu.render(lay)
+    for name in ("sage-heartbeat.service", "sage-seat-runner.service"):       # the runner is capped as a beat is
+        s = _unit(files[os.path.join(lay["unit_dir"], name)])["Service"]
+        assert (s["MemoryHigh"], s["MemoryMax"], s["MemorySwapMax"]) == ("14000M", "16000M", "256M"), name
+    daemon = _unit(files[os.path.join(lay["unit_dir"], "sage-daemon.service")])["Service"]
+    assert (daemon["MemoryHigh"], daemon["MemoryMax"]) == ("192M", "320M")   # the others keep theirs
+    sl = _unit(files[lay["slice_dropin"]])["Slice"]
+    assert (sl["MemoryHigh"], sl["MemoryMax"]) == (f"{14000 * 2 + 192 + 256}M", f"{16000 * 2 + 320 + 400}M")
+    assert eu.CAPS["sage-heartbeat"] == (900, 1200)                           # the defaults are not written over
+    for bad, why in (("sage-heart=1:2", "no unit named"), ("membot=500:400", "not above MemoryMax"),
+                     ("membot=400", "UNIT=HIGH:MAX"), ("membot=a:b", "UNIT=HIGH:MAX"), ("membot=0:400", "above 0")):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--cap", bad)
+        assert rc == 2 and why in err and bad in err and not out, bad
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--cap", "membot=300:500", "--cap", "sage-daemon=200:400")
+    assert rc == 0 and "MemoryHigh=300M\nMemoryMax=500M\n" in out and f"MemoryMax={1200 * 2 + 400 + 500}M" in out
+
+
+def test_with_no_body_the_pending_set_is_one_place_beside_the_door_or_the_one_named(tmp_path, monkeypatch, capsys):
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    beside = os.path.join(lay["home"], ".local", "state", "sage", "pending")
+    assert lay["pending_dir"] == beside and os.path.dirname(lay["wake_door"]) == os.path.dirname(beside)
+    assert f"SAGE_PENDING_EVENTS={beside}/pending_events.json\n" in eu.render(lay)[lay["env_file"]]
+    row = {r["what"]: r for r in eu.readiness(lay)}[eu.PENDING_ROW]
+    assert row["where"] == beside and not row["ok"] and "install makes it" in row["fix"]   # not made yet: it is asked
+    assert eu.PENDING_ROW not in {r["what"] for r in eu.readiness(_lay(tmp_path))}       # a body names it already
+    assert not _lay(tmp_path)["pending_dir"]
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o700)
+    lay = _lay(tmp_path, body_dir="", no_body=True, pending_events=str(shared / "pending_events.json"),
+               seat_uids=[os.getuid()])
+    assert f"SAGE_PENDING_EVENTS={shared}/pending_events.json\n" in eu.render(lay)[lay["env_file"]] and not lay["pending_dir"]
+    mine, waker = [r for r in eu.readiness(lay) if r["what"] == eu.PENDING_ROW]
+    assert mine["where"] == str(shared) and not mine["ok"] and "a group or an ACL" in mine["fix"]   # the being's uid, not ours
+    assert waker["ok"] and f"for uid {os.getuid()}" in waker["where"]        # each side is asked on its own
+    rc, out, err = _main(monkeypatch, capsys, "render", "--no-body", "--pending-events", "/srv/sage/pending_events.json")
+    assert rc == 0 and "SAGE_PENDING_EVENTS=/srv/sage/pending_events.json\n" in out and "SAGE_BODY_DIR" not in out
+    rc, out, err = _main(monkeypatch, capsys, "render", "--no-body")
+    assert rc == 0 and "SAGE_PENDING_EVENTS=/home/widget-01/.local/state/sage/pending/pending_events.json\n" in out
+
+
+def test_install_makes_the_pending_set_a_place_both_accounts_write_only_where_there_is_no_body(tmp_path):
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    lay["slice_dropin"] = str(tmp_path / "etc" / "user-3000.slice.d" / "50-sage-caps.conf")
+    owned = []
+    did = eu.install(eu.render(lay), lay, chown=lambda p, u, g: owned.append((str(p), u, g)))
+    assert did[-2:] == [lay["wake_door"], lay["pending_dir"]]
+    assert os.stat(lay["pending_dir"]).st_mode & 0o7777 == 0o2770            # setgid: what a waker makes is the group's
+    lock = lay["pending_events"] + ".lock"
+    assert os.stat(lock).st_mode & 0o7777 == 0o660 and (lock, 3000, 3000) in owned    # no waker's umask owns the lock
+    assert all(os.stat(d).st_mode & 0o010 for d in (os.path.dirname(lay["pending_dir"]), os.path.join(lay["home"], ".local")))
+    assert not os.path.exists(lay["pending_events"])                         # the set is its writers' to make
+    eu.install(eu.render(lay), lay, chown=lambda p, u, g: None)              # again, over what is there
+    with_body = _lay(tmp_path / "b")
+    with_body["slice_dropin"] = str(tmp_path / "b" / "etc" / "50-sage-caps.conf")
+    eu.install(eu.render(with_body), with_body, chown=lambda p, u, g: None)
+    assert not os.path.exists(os.path.join(with_body["home"], ".local", "state", "sage", "pending"))
+
+
+def test_install_run_again_follows_no_link_the_being_or_a_seat_planted(tmp_path):
+    """install runs as root over the being's home, and is run again after cutover (the caps change through it).
+    A link planted at the lock, on a directory of the way to the door, or at a unit file must not hand its target
+    to the being (sprout on #904)."""
+    import pytest
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    lay["slice_dropin"] = str(tmp_path / "etc" / "user-3000.slice.d" / "50-sage-caps.conf")
+    files = eu.render(lay)
+    eu.install(files, lay, chown=lambda p, u, g: None)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    secret = victim / "secret"
+    secret.write_text("root's")
+    os.chmod(secret, 0o600)
+    os.chmod(victim, 0o700)
+    unit = next(p for p in files if p.startswith(lay["home"]) and p.endswith(".service"))
+    state = os.path.join(lay["home"], ".local", "state")
+    for planted, at in ((secret, lay["pending_events"] + ".lock"), (secret, unit), (victim, state)):
+        moved = at + ".real"
+        os.rename(at, moved)
+        os.symlink(planted, at)
+        owned = []
+        with pytest.raises(SystemExit, match="symlink|regular"):
+            eu.install(files, lay, chown=lambda p, u, g: owned.append(str(p)))
+        assert os.stat(secret).st_mode & 0o7777 == 0o600 and secret.read_text() == "root's", at
+        assert os.stat(victim).st_mode & 0o7777 == 0o700, at
+        assert not any(os.path.realpath(p).startswith(str(victim)) for p in owned), at
+        os.unlink(at)
+        os.rename(moved, at)
+    eu.install(files, lay, chown=lambda p, u, g: None)                       # with the links gone, it runs again
+
+
+def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
+    for bad in ("--beat-arg=50%", "--beat-arg=$HOME", "--beat-arg='x'", '--beat-arg="x"', "--beat-arg=a\\b"):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", bad)
+        assert rc == 2 and "one argument" in err and not out, bad
+    # a ";" on its own is systemd's command separator (a second command in a oneshot unit); inside an argument it
+    # is an ordinary character and renders as given
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-arg=--max-steps", "--beat-arg=0",
+                         "--beat-arg=;", "--beat-arg=/bin/true")
+    assert rc == 2 and "second command" in err and not out
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-arg=--note", "--beat-arg=a;b")
+    assert rc == 0 and " --note a;b\n" in out
+    for flag, bad in (("--python", "python3"), ("--python", "/opt/my env/python"), ("--python", "/opt/%h/python"),
+                      ("--pending-events", "pending.json")):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", flag, bad)
+        assert rc == 2 and "absolute path" in err and flag in err and not out, bad

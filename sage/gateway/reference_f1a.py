@@ -159,7 +159,8 @@ def lookable_kind(p: Path) -> str:
     return ""
 
 
-def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False) -> str:
+def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False,
+                 cannot_show: Optional[str] = None) -> str:
     try:
         st = p.stat()
         when = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%MZ")
@@ -173,7 +174,10 @@ def _binary_said(shown: str, p: Path, kind: str, in_home: bool = False) -> str:
     # afternoon asking dp for an image channel binding so the picture could go somewhere. Its model
     # reads images; nothing ever showed it a file it had made. A read of a still image in the home
     # is now the request to see that file, the way `camera` is the request to see the room.
-    if in_home and lookable_kind(p):
+    if in_home and lookable_kind(p) and cannot_show:
+        line += (f" It will NOT be shown to you as a picture: {cannot_show}. Nothing about what it "
+                 "shows is known from this read, and reading it again will not change that.")
+    elif in_home and lookable_kind(p):
         line += (" You see images as pictures, not as bytes, so because you read it, this file is "
                  "attached to your NEXT beat as a picture you can look at. It will be named there as "
                  "a file you read, not as a look through your eyes.")
@@ -693,9 +697,16 @@ def _splice_note(text: str, idx: int, old: str) -> str:
     end = idx + len(old)
     before, rest = text[ls:idx], text[end:].split("\n", 1)[0]
     at = text.count("\n", 0, idx) + 1
+    line = text[ls:].split("\n", 1)[0]
+    # THE QUOTED TAIL BECAME THE NEXT old=. cbp-being, 2026-12-01 01:38Z: this note said "old set
+    # to that line" but the only literal it held was the tail, 'e=32, shuffle=True)'. The next
+    # call sent old='e=32, shuffle=True)' new='shuffle=True)' in range 24-24; it landed and parsed,
+    # leaving 'batch_sizshuffle=True)', and a memory stored "e=32, " as a typo it had removed.
+    # So the route carries the whole line, and says a piece of it is not the line.
     fix = (f"your new text was not the problem, and memory_edit does take several lines. To "
            f"replace the whole line, call memory_edit with start_line={at} end_line={at}, old "
-           f"set to that line, and new set to the line you want. ")
+           f"set to the whole of line {at}, {line!r}, and new set to the whole line you want. "
+           f"A piece of the line, such as the part quoted above, is not the line. ")
     if not before.strip():
         if not rest:
             return ""
@@ -960,6 +971,48 @@ def _where_it_diverged(text: str, old: str, width: int = 160) -> str:
             ties.append(i)
     best_i = ties[0] if ties else -1
     cut = lambda s: s if len(s) <= width else s[:width] + "…"  # noqa: E731
+    if best_k == 0 and len(want) > 1 and want[0].strip():
+        # THE FIRST LINE MATCHED; THE SECOND MISSED ITS INDENT. memory_edit matches old as a
+        # substring, so a first line sent without its leading spaces still matches: it is the
+        # END of the file's line. Only lines 2.. must equal whole file lines. The exact-line
+        # pass above cannot see that, so this refusal used to say "Your first line is not in
+        # the file", which was false, and never named the line that actually missed. Measured
+        # 2026-12-01 on cbp-being: 255 refused multi-line edits had a first line that was the
+        # indent-stripped tail of a file line quoted in the same refusal; at 18:22Z its right
+        # fix for lines 50-51 was refused because its line 2 lacked the file's 4 spaces, and
+        # its next say explained the stop with invented arithmetic instead.
+        tail_k, tail_ties = 0, []
+        for i, line in enumerate(have):
+            if line == want[0] or not line.endswith(want[0]) or line[:-len(want[0])].strip():
+                continue
+            k = 1
+            while k < len(want) and i + k < len(have) and have[i + k] == want[k]:
+                k += 1
+            if k > tail_k:
+                tail_k, tail_ties = k, [i]
+            elif k == tail_k:
+                tail_ties.append(i)
+        if tail_k and tail_k < len(want):
+            i = tail_ties[0]
+            msg = (f" Your first line IS in the file: it is the end of line {i + 1}, after its "
+                   f"{len(have[i]) - len(want[0])} leading spaces, and old may start there.")
+            if tail_k > 1:
+                msg += (f" Your lines 2-{tail_k} match lines {i + 2}-{i + tail_k} of the file "
+                        f"exactly.")
+            if len(tail_ties) > 1:
+                msg += (" (The same lines also follow line "
+                        + ", ".join(str(t + 1) for t in tail_ties[1:4]) + ".)")
+            if i + tail_k >= len(have):
+                return msg + f" Your line {tail_k + 1} is past the end of the file."
+            mine, theirs = want[tail_k], have[i + tail_k]
+            msg += (f" The miss is your line {tail_k + 1}, {cut(mine)!r}; the file's line "
+                    f"{i + tail_k + 1} is {cut(theirs)!r}.")
+            if mine.strip() == theirs.strip():
+                msg += (f" They differ only in the spaces at the start: the file's line starts "
+                        f"with {_leading_spaces(theirs)}, yours with {_leading_spaces(mine)}. "
+                        f"Every line of old after the first needs the spaces the file has, and "
+                        f"so does every line of new, or the replaced lines will not line up.")
+            return msg
     if best_k == 0:
         # No line matches exactly. Name the nearest one, so indentation or one changed word
         # is visible rather than guessed at. Rank on the STRIPPED text, then show the line as it
@@ -1445,8 +1498,12 @@ class ReferenceF1aDispatcher:
     def __init__(self, memory_root: str,
                  witness_log: Optional[str] = None,
                  witness_fn: Optional[Callable[[str], str]] = None,
-                 max_read_chars: int = 8000):
+                 max_read_chars: int = 8000,
+                 image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.memory_root = Path(memory_root).resolve()
+        # () -> None if the being's model reads images, else the reason it does not (or that nobody
+        # could say). None here = not known to this dispatcher: the read promises, as before.
+        self.image_refusal = image_refusal
         self.witness_log = Path(witness_log) if witness_log else self.memory_root / "witness_log.jsonl"
         self._witness_fn = witness_fn  # optional real hestia witness: (event) -> witness_id
         self.max_read_chars = max_read_chars
@@ -2027,8 +2084,19 @@ class ReferenceF1aDispatcher:
         kind = _binary_kind(p)
         if kind:
             in_home = p == self.memory_root or self.memory_root in p.parents
-            looked = str(p.relative_to(self.memory_root)) if in_home and lookable_kind(p) else None
-            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home), looked=looked,
+            # THE PROMISE IS MADE ONLY IF IT CAN BE KEPT (cbp-being, 2026-11-30 09:06Z): its read of its
+            # own png was told "attached to your NEXT beat", and the next beat withheld it because the
+            # model server lists no vision for its model. A read that cannot ride says so now.
+            refusal = None
+            if in_home and lookable_kind(p) and self.image_refusal is not None:
+                try:
+                    refusal = self.image_refusal()
+                except Exception as e:
+                    refusal = f"whether your model reads images could not be checked ({type(e).__name__})"
+            looked = (str(p.relative_to(self.memory_root))
+                      if in_home and lookable_kind(p) and not refusal else None)
+            return ResultEnvelope(ok=True, result=_binary_said(shown, p, kind, in_home=in_home,
+                                                               cannot_show=refusal), looked=looked,
                                   witness_id=self._witness(f"memory_read {p.name} (binary: {kind})"))
         whole = p.read_text(errors="replace")
         if not whole:
@@ -2265,6 +2333,19 @@ class ReferenceF1aDispatcher:
         # replaces those lines with `new`. With `old` as well, the lines must equal `old` — a
         # checked edit. Either way the receipt quotes what was removed.
         rng = None
+        # A STRAY end_line BESIDE old IS NOT A RANGE (pub-being 11-20..11-29: 71 calls sent path, old, new and
+        # end_line with no start_line, and each was refused "start_line and end_line must be line numbers",
+        # which names a problem it did not have: `old` already says exactly what to replace). With old present
+        # and no start of a range, text mode is complete; the lone end_line is set aside and the receipt says so.
+        if old and "end_line" in a and not any(k in a for k in ("start_line", "line", "old_line", "delete_lines")):
+            env = self._do_memory_edit(BeingIntent(intent.effector, {k: v for k, v in a.items() if k != "end_line"}))
+            note = (f" (Your end_line {a.get('end_line')} was set aside: with no start_line it names no "
+                    f"range, and old already says what to replace.)")
+            if env.ok and isinstance(env.result, str):
+                env.result = env.result + note
+            elif not env.ok and env.error:
+                env.error = env.error + note
+            return env
         if any(k in a for k in ("start_line", "end_line", "line", "old_line")):
             try:
                 s0 = int(str(a.get("start_line", a.get("line", a.get("old_line", "")))).strip())
