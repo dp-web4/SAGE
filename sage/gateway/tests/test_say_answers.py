@@ -65,3 +65,14 @@ def test_answer_seqs_reads_the_forms_a_being_writes():
     assert _answer_seqs("#7") == ([7], [])
     assert _answer_seqs("0, x") == ([], ["0", "x"])
     assert _answer_seqs([True]) == ([], ["True"])
+
+
+def test_the_still_waiting_receipt_points_at_the_next_beat_not_a_refused_same_turn_say():
+    # #898 open question 2: the second say in a turn is refused (one utterance per conversation per
+    # turn), and 20 of 22 says that carried answers were that refused say. The receipt names the next beat.
+    d, home = _home()
+    conv.append(home, "dp", speaker="dp", text="what did the click change?", enforce_write=False)
+    r = d(BeingIntent("say", {"to": "dp", "text": "Status: still reading the source today."}), _ALLOW)
+    w = r.result["still_waiting"]
+    assert "the next say can name" not in w, w
+    assert "another say there now is not sent" in w and "your say in the next beat can name it with answers" in w, w
