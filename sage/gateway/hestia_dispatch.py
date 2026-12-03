@@ -324,6 +324,123 @@ SEARCH_LINES_SHOWN = 40
 # nothing a few hundred characters do not; the cut says how much was left out.
 SEARCH_LINE_CHARS = 400
 
+
+def _cut_line(ln: str) -> str:
+    return (ln if len(ln) <= SEARCH_LINE_CHARS else
+            ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]")
+
+
+def _page_note(total: int, skip: int, shown: int, what: str = "matches") -> Optional[str]:
+    """Which part of the answer this is and the call that gets the next part; None when it is all
+    here. A being asked for this on 2026-11-27: the 40 shown were the end of the road, and the
+    receipt said only how many more there were."""
+    if shown <= 0:
+        return f"skip={skip} is past the last of {total} {what}; send a smaller skip"
+    if not skip and shown >= total:
+        return None
+    last = skip + shown
+    return (f"showing {what} {skip + 1}-{last} of {total}; "
+            + (f"send skip={last} for the next, or narrow the path or the pattern" if last < total
+               else "these are the last"))
+
+
+def _shape_matches(cmd: str, lines: list, stdout: str, context: int, skip: int,
+                   heading: bool, one_file: bool = False) -> dict:
+    """The page of a content search the being is shown: `skip` matches passed over, then at most
+    SEARCH_LINES_SHOWN lines. Paging happens HERE, on the output of the command the law judged.
+
+    With context the page is counted in matches, as many as fit the same line budget with their
+    context, and each line is rebuilt from the parsed output: `file:12:text` is a match,
+    `file-12-text` a context line, `--` stands between places that are not adjacent. `heading`
+    is git grep's form (the path on its own line, a blank line between files); the grep form
+    carries the path before a NUL. A match beside the page's edge can show on two pages.
+
+    --max-count caps each FILE before any of this, so skip cannot reach past it; the cap is read
+    from the command that ran, and a file that reached it is named."""
+    import collections
+    import shlex
+    from sage.gateway.being_gate_client import SEARCH_MAX_N
+    if context:
+        entries, path, want_heading = [], "", heading
+        for ln in stdout.splitlines():
+            if heading and not ln:
+                want_heading = True
+            elif ln == "--":
+                continue
+            elif want_heading:
+                path, want_heading = ln, False
+            else:
+                if not heading:
+                    path, _, ln = ln.rpartition("\0")
+                m = re.match(r"(\d+)([:-])(.*)", ln, re.S)
+                if m:
+                    entries.append((path, int(m.group(1)), m.group(2) == ":", m.group(3)))
+        matches = [e for e in entries if e[2]]
+        page = matches[skip:skip + max(1, SEARCH_LINES_SHOWN // (2 * context + 1))]
+        near = {(p, n + d) for p, n, _, _ in page for d in range(-context, context + 1)}
+        shown, prev = [], None
+        for p, n, hit, text in entries:
+            if (p, n) not in near:
+                continue
+            if prev is not None and prev != (p, n - 1):
+                shown.append("--")
+            sep = ":" if hit else "-"
+            shown.append(_cut_line((f"{p}{sep}" if p else "") + f"{n}{sep}{text}"))
+            prev = (p, n)
+        total, n_shown = len(matches), len(page)
+        per_file = collections.Counter(e[0] for e in matches)
+    else:
+        shown = [_cut_line(ln) for ln in lines[skip:skip + SEARCH_LINES_SHOWN]]
+        total, n_shown = len(lines), len(shown)
+        per_file = collections.Counter(
+            "" if one_file else (re.match(r"(.+?):\d+:", ln) or re.match("()", ln)).group(1)
+            for ln in lines)
+    cap = next((int(a.split("=", 1)[1]) for a in shlex.split(cmd) if a.startswith("--max-count=")), 0)
+    full = sorted(p for p, c in per_file.items() if cap and c >= cap)
+    out = {"matches": total, "shown": n_shown, "truncated": _page_note(total, skip, n_shown)}
+    if full:
+        out["per_file_cap"] = (
+            f"{len(full)} file(s) reached the cap of {cap} matches per file and may hold more, "
+            f"which skip cannot reach (first: {full[0] or 'the file searched'}); send a larger n "
+            f"(up to {SEARCH_MAX_N}) or narrow the pattern")
+    if context:
+        out["context"] = (f"{context} lines around each match: file:LINE:text is a match, "
+                          f"file-LINE-text is context, -- separates places")
+    return {**out, "lines": shown}
+
+
+def _shape_names(stdout: str, target: str, pattern: str, skip: int, root: Optional[str]) -> dict:
+    """The page of a names search: the files the judged command listed under `target`, plus the
+    folders they sit in (a folder ends in /), matched against `pattern` as a GLOB, shallowest
+    first so that `*` reads as a listing of the folder itself.
+
+    A glob and not a regex: `*.py` is how a file name is asked for. It is matched against the
+    name alone, or against the path below `target` when the pattern has a / in it; a pattern
+    with no * ? [ matches any name containing it; `.` means `*`. The pattern is applied here,
+    in Python, and is never part of a command. `root` is the worktree for git's listing
+    (NUL-separated, worktree-relative, and so is the answer); None for find's (absolute)."""
+    import fnmatch
+    base = target if os.path.isdir(target) else os.path.dirname(target)
+    names = set()
+    for item in (stdout.split("\0") if root else stdout.splitlines()):
+        if not item:
+            continue
+        parts = os.path.relpath(os.path.join(root or "/", item), base).split(os.sep)
+        names.add("/".join(parts))
+        names.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
+    glob = pattern.strip()
+    glob = "*" if glob == "." else glob if any(c in glob for c in "*?[") else f"*{glob}*"
+    hits = sorted((r for r in names
+                   if fnmatch.fnmatchcase(r.rstrip("/") if "/" in glob
+                                          else os.path.basename(r.rstrip("/")), glob)),
+                  key=lambda r: (r.rstrip("/").count("/"), r))
+    shown = [_cut_line(os.path.relpath(os.path.join(base, r), root) + ("/" if r.endswith("/") else "")
+                       if root else os.path.join(base, r))
+             for r in hits[skip:skip + SEARCH_LINES_SHOWN]]
+    return {"names": glob, "looked_at": len(names), "matches": len(hits), "shown": len(shown),
+            "truncated": _page_note(len(hits), skip, len(shown), "names") if hits else None,
+            "lines": shown}
+
 # How much of the seat's last answer an unchanged-file receipt carries back verbatim.
 # Enough for a traceback's last frames and its exception line; not the whole transcript.
 RUN_ANSWER_CARRIED = 900
@@ -3362,9 +3479,10 @@ class HestiaF1aDispatcher:
         is a failure and never an absence, and absence names what was searched."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, reach_search_target
+        from sage.gateway.being_gate_client import search_command, reach_search_target, search_page
         try:
             cmd = search_command(intent.args, {"worktree": None, "memory_root": self.memory_root})
+            context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         # FAIL-CLOSED ON THE AUTHORIZATION, not only on a mismatch (review hold on #505): a verdict
@@ -3411,11 +3529,30 @@ class HestiaF1aDispatcher:
         # not reported but still makes it 2, so matches beside a 2 are an answer (said so below),
         # and a 2 with no match is a failure -- a bad regex must never read as an absence.
         answered = proc.returncode in (0, 1) or (proc.returncode == 2 and lines)
+        if names:
+            # find: 0 listed everything; non-zero beside names skipped something unreadable;
+            # non-zero with no name listed nothing, which is never an empty folder.
+            answered = proc.returncode == 0 or bool(lines)
         try:
             self._call("hestia_record_outcome",
                        {"action_id": action_id, "success": bool(answered), "magnitude": 0.0})
         except Exception:
             pass
+        if names and not answered:
+            stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
+            return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                f"search FAILED and this is not an empty folder: find exited {proc.returncode}, "
+                f"so nothing under {target} was listed. find said: {stderr_first[:200]}"))
+        if names:
+            got = _shape_names(proc.stdout or "", target, pattern, skip, None)
+            return ResultEnvelope(ok=True, witness_id=action_id, result={
+                "pattern": pattern, "searched": target, **got,
+                "skipped_unreadable": proc.returncode != 0 or None,
+                "note": (f"file and folder NAMES under {target} matching the glob {got['names']!r} "
+                         f"(a folder ends in /; .git is skipped), not file contents"
+                         if got["matches"] else
+                         f"no file or folder name under {target} matches the glob {got['names']!r}; "
+                         f"{got['looked_at']} names were looked at (.git is skipped)")})
         if not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
@@ -3433,17 +3570,11 @@ class HestiaF1aDispatcher:
                          f"— but an answer about WHAT WAS SEARCHED: widen the path, or check the "
                          f"pattern (it is an extended regex, so ( ) | + are special — searching "
                          f"for a literal one needs a backslash)")})
-        truncated = len(lines) > SEARCH_LINES_SHOWN
-        shown = [ln if len(ln) <= SEARCH_LINE_CHARS else
-                 ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]"
-                 for ln in lines[:SEARCH_LINES_SHOWN]]
+        got = _shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=False,
+                             one_file=os.path.isfile(target))
         return ResultEnvelope(ok=True, witness_id=action_id, result={
-            "pattern": pattern, **_literal_key(pattern), "searched": target, "matches": len(lines),
-            "shown": len(shown),
-            "truncated": (f"{len(lines) - len(shown)} further matches not shown; narrow the "
-                          f"path or the pattern" if truncated else None),
+            "pattern": pattern, **_literal_key(pattern), "searched": target, **got,
             "skipped_unreadable": proc.returncode == 2 or None,
-            "lines": shown,
             "next": "read the lines around a match with memory_read, its absolute path and start_line"})
 
     def _do_search(self, intent: BeingIntent) -> ResultEnvelope:
@@ -3456,13 +3587,14 @@ class HestiaF1aDispatcher:
         than universal."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, NO_WORKTREE_REFUSAL
+        from sage.gateway.being_gate_client import search_command, search_page, NO_WORKTREE_REFUSAL
         if not self.worktree or not os.path.isdir(self.worktree):
             if str(intent.args.get("path", "") or "").strip():
                 return self._do_reach_search(intent)
             return ResultEnvelope(ok=False, pending=True, note=NO_WORKTREE_REFUSAL["search"])
         try:
             cmd = search_command(intent.args, {"worktree": self.worktree})
+            context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         judged = getattr(getattr(self, "_verdict", None), "command", None)
@@ -3499,7 +3631,7 @@ class HestiaF1aDispatcher:
         # that was never applied. The being would have read "not in this repo" from a typo
         # in a regex. (GPT, second pass on #83.) An unanswered search is also an unsuccessful
         # action, so the witness records it as one.
-        answered = ran and proc is not None and proc.returncode in (0, 1)
+        answered = ran and proc is not None and proc.returncode in ((0,) if names else (0, 1))
         try:
             self._call("hestia_record_outcome",
                        {"action_id": action_id, "success": answered, "magnitude": 0.0})
@@ -3507,6 +3639,27 @@ class HestiaF1aDispatcher:
             pass
         if not ran:
             return ResultEnvelope(ok=False, error=error, witness_id=action_id)
+        if names:
+            # The path THE LAW JUDGED, from the command that ran (as the missing-file probe below).
+            target = shlex.split(cmd)[-1]
+            if not answered or not os.path.exists(target):
+                stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
+                return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                    f"search FAILED and this is not an empty folder: git ls-files exited "
+                    f"{proc.returncode}, so nothing was listed. git said: {stderr_first[:200]}"
+                    if not answered else
+                    f"search found no file or folder at {where} in your worktree, so nothing was "
+                    f"listed. names lists what is inside your WORKTREE, by a path relative to it; "
+                    f"your instance home (notes/, scratch/) is not there: memory_read with a "
+                    f"folder's path lists that folder."))
+            got = _shape_names(proc.stdout or "", target, pattern, skip, os.path.realpath(self.worktree))
+            return ResultEnvelope(ok=True, witness_id=action_id, result={
+                "pattern": pattern, "searched": where, **got,
+                "note": (f"file and folder NAMES in {where} matching the glob {got['names']!r} (a "
+                         f"folder ends in /; files git ignores are not listed), not file contents"
+                         if got["matches"] else
+                         f"no file or folder name in {where} matches the glob {got['names']!r}; "
+                         f"{got['looked_at']} names were looked at (files git ignores are not listed)")})
         if not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
@@ -3523,12 +3676,7 @@ class HestiaF1aDispatcher:
         # layout into its head.
         root = os.path.realpath(self.worktree) + os.sep
         lines = [ln.replace(root, "") for ln in lines]
-        truncated = len(lines) > SEARCH_LINES_SHOWN
-        shown = lines[:SEARCH_LINES_SHOWN]
-        shown = [ln if len(ln) <= SEARCH_LINE_CHARS else
-                 ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]"
-                 for ln in shown]
-        if not shown:
+        if not lines:
             # "THE PATTERN IS NOT IN THAT FILE" AND "THERE IS NO SUCH FILE" ARE THE SAME
             # EXIT CODE, and only one of them is an answer. `git grep` returns 1 for both,
             # so a search whose pathspec matched nothing came back as a confident, bounded
@@ -3579,11 +3727,8 @@ class HestiaF1aDispatcher:
                          f"check the pattern (it is an extended regex, so ( ) | + are "
                          f"special — searching for a literal one needs a backslash)")})
         return ResultEnvelope(ok=True, witness_id=action_id, result={
-            "pattern": pattern, **_literal_key(pattern), "searched": where, "matches": len(lines),
-            "shown": len(shown),
-            "truncated": (f"{len(lines) - len(shown)} further matches not shown; narrow the "
-                          f"path or the pattern" if truncated else None),
-            "lines": shown})
+            "pattern": pattern, **_literal_key(pattern), "searched": where,
+            **_shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=True)})
 
 
     def _home_find_door(self, rel: str, pattern: str) -> str:
