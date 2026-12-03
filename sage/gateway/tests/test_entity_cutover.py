@@ -6,6 +6,8 @@ import os
 import subprocess
 from collections import namedtuple
 
+import pytest
+
 from sage.gateway import entity_cutover as ec
 from sage.gateway import entity_units as eu
 
@@ -141,25 +143,50 @@ def test_the_operators_copies_are_guarded_and_its_wakers_pointed_at_the_door(tmp
     assert all(open(p).read() == t for p, t in files.items())
 
 
+def _guard_rc(lay, old, home):
+    """Run only the guard the cutover writes, as systemd hands it to /bin/sh."""
+    text = next(iter(ec.operator_files(lay, str(old), str(home), ["sage-heartbeat.service"]).values()))
+    cmd = text.split("ExecCondition=", 1)[1].strip()
+    return subprocess.run(["/bin/sh", "-c", cmd.split("-c ", 1)[1][1:-1]]).returncode
+
+
+# Every character the allowlist accepts, in one name: the guard must still read it as one pathname.
+_EVERY_ALLOWED = "in-st.ance_2@a+b,c:d=e"
+
+
 def test_the_guard_skips_the_operators_unit_only_while_the_cutover_holds(tmp_path):
     lay = _lay(tmp_path)
-    old = tmp_path / "instance"
-    old.mkdir()
-    text = next(iter(ec.operator_files(lay, str(old), str(tmp_path), ["sage-heartbeat.service"]).values()))
-    cmd = text.split("ExecCondition=", 1)[1].strip()
-    run = lambda: subprocess.run(["/bin/sh", "-c", cmd.split("-c ", 1)[1].strip("'")]).returncode
-    assert run() == 0                                                        # a directory: before, or after undo
-    old.rmdir()
-    os.symlink(lay["instance"], old)
-    assert run() == 1                                                        # the cutover's link: skipped
-
-
-def test_an_old_path_the_guard_would_misread_is_refused(tmp_path):
-    lay = _lay(tmp_path)
-    for name in ("in stance", "in'stance", "in%stance", "in$stance"):
+    for name in ("instance", _EVERY_ALLOWED):
         old = tmp_path / name
         old.mkdir()
-        assert any("written into the guard" in w for w in ec.refusals(lay, str(old), [], "inactive", True, True)), name
+        assert not any("written into the guard" in w for w in ec.refusals(lay, str(old), [], "inactive", True, True))
+        assert _guard_rc(lay, old, tmp_path) == 0, name                  # a directory: before, or after undo
+        old.rmdir()
+        os.symlink(lay["instance"], old)
+        assert _guard_rc(lay, old, tmp_path) == 1, name                  # the cutover's link: skipped
+
+
+_MISREAD = ["in stance", "in\tstance", "in\nstance", "in'stance", 'in"stance', "in%stance", "in$stance", "in\\stance",
+            "instance;true", "instance&&true", "instance||true", "instance|true", "instance&", "in`true`stance",
+            "in(stance)", "in{a,b}", "in*", "in?stance", "in[s]tance", "~instance", "in#stance", "in!stance",
+            "in<stance", "in>stance"]
+
+
+@pytest.mark.parametrize("name", _MISREAD)
+def test_an_old_path_the_guard_would_misread_is_refused(tmp_path, name):
+    lay = _lay(tmp_path)
+    old = tmp_path / name
+    old.mkdir()
+    assert any("written into the guard" in w for w in ec.refusals(lay, str(old), [], "inactive", True, True)), name
+
+
+def test_the_refused_names_are_ones_the_guard_really_misreads(tmp_path):
+    # The control for the list above: the ones that reach the shell intact show why a denylist was not enough.
+    lay = _lay(tmp_path)
+    for name in ("instance;true", "instance||true"):
+        old = tmp_path / name
+        os.symlink(lay["instance"], old)
+        assert _guard_rc(lay, old, tmp_path) == 0, name                  # a link, yet the guard lets the unit run
 
 
 def test_without_an_account_or_an_operator_the_command_stops_first(tmp_path, capsys, monkeypatch):

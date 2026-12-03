@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -61,6 +62,13 @@ def no_beat(operator: str, beat_unit: str) -> List[str]:
     """A command that succeeds only when the operator's beat unit is at rest. `is-active` prints the state; any
     answer but inactive or failed, or no answer at all, fails the step."""
     return ["sh", "-c", " ".join(_user(operator, "is-active", beat_unit)) + " | grep -qxE 'inactive|failed'"]
+
+
+# The old path is written bare into the guard, inside systemd's single quotes and then read by /bin/sh. Only these
+# characters are plain pathname text to both; anything else (';', '&', '|', '`', '(', a glob, a quote, '%', '$', a
+# space) could make the guard run more than the test, or test a different path, so refusals() refuses it. An allowlist,
+# not a list of what is known to break (Nova, #918: 'instance;true' passed the old list and made the guard always pass).
+GUARD_SAFE_PATH = re.compile(r"/[A-Za-z0-9._/@+,:=-]*")
 
 
 def operator_files(lay: dict, old: str, operator_home: str, guard_units: List[str]) -> dict:
@@ -159,9 +167,9 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
         return why
     if os.path.islink(old) or not os.path.isdir(old):
         why.append(f"{old} is not a real directory (already moved, or the wrong path)")
-    if old.split() != [old] or any(c in old for c in eu.UNIT_SPECIAL):
-        why.append(f"{old} has a space or one of {eu.UNIT_SPECIAL}: it is written into the guard on the operator's "
-                   f"units, which would read it differently")
+    if not GUARD_SAFE_PATH.fullmatch(old):
+        why.append(f"{old} has a character outside A-Z a-z 0-9 . _ / @ + , : = -: it is written into the guard on the "
+                   f"operator's units, where systemd and /bin/sh would read it as more than a pathname")
     if os.path.lexists(dest):
         why.append(f"{dest} already exists: it will not be written over")
     # With no body and no pending set named, install makes the one beside the wake door too. A set named by
