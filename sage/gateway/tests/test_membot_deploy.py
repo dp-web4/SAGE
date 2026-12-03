@@ -85,6 +85,43 @@ def test_the_copy_is_one_commit_plus_the_environment_and_can_be_checked_and_roll
     assert gone.returncode == 1 and "no current deploy" in gone.stderr and os.path.islink(root / "previous")
 
 
+def test_prune_removes_only_copies_that_neither_current_nor_previous_names(tmp_path):
+    repo, root = _repo(tmp_path), tmp_path / "opt" / "membot"
+    assert _deploy(root, "--prune").returncode == 1                       # nothing deployed: nothing to judge by
+    names = []
+    for n in (1, 2, 3):
+        (repo / "membot_server.py").write_text(f"print('n{n}')\n")
+        _git(repo, "commit", "-q", "-am", f"n{n}")
+        assert _deploy(root, "--repo", str(repo), "--apply").returncode == 0
+        names.append(os.readlink(root / "current"))
+    oldest, previous, current = names
+    (root / "0123456789ab.partial").mkdir()                               # an unfinished deploy
+    (root / "notes").mkdir()                                              # not a deploy's name: never touched
+    (root / "keep.txt").write_text("x\n")
+    os.symlink(oldest, root / "abcdefabcdef")                             # a link with a deploy's name: never followed
+    dry = _deploy(root, "--prune")
+    assert dry.returncode == 0, dry.stderr
+    assert f"would remove  {oldest}" in dry.stdout and "would remove  0123456789ab.partial" in dry.stdout
+    offered = dry.stdout.split("kept")[0]
+    assert current not in offered and previous not in offered and "abcdefabcdef" not in offered
+    assert (root / oldest).is_dir() and "dry run: nothing changed" in dry.stdout
+    r = _deploy(root, "--prune", "--apply")
+    assert r.returncode == 0, r.stderr
+    assert not (root / oldest).exists() and not (root / "0123456789ab.partial").exists()
+    assert (root / current).is_dir() and (root / previous).is_dir()
+    assert (root / "notes").is_dir() and (root / "keep.txt").exists() and os.path.islink(root / "abcdefabcdef")
+    assert _deploy(root, "--repo", str(repo), "--rollback").returncode == 0   # previous is still there to go back to
+    assert os.readlink(root / "current") == previous
+    assert _deploy(root, "--repo", str(repo), "--verify").returncode == 0
+    os.remove(root / "current")
+    os.symlink(str(root / previous), root / "current")                    # rewritten as a full path: still kept
+    full = _deploy(root, "--prune", "--apply")
+    assert full.returncode == 0 and (root / previous).is_dir() and (root / current).is_dir()
+    again = _deploy(root, "--prune", "--apply")
+    assert again.returncode == 0 and "nothing to prune" in again.stdout
+    assert _deploy(root, "--prune", "--verify").returncode == 2           # prune goes alone or with --apply
+
+
 def test_no_environment_is_said_and_a_real_deploy_needs_root_and_a_checkout(tmp_path):
     repo, root = _repo(tmp_path), tmp_path / "opt" / "membot"
     (repo / "venv" / "bin" / "python").unlink()

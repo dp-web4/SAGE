@@ -52,7 +52,8 @@ from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
 _RUN_MARKER = "[request_run]"
 # The first line of a seat run/decline receipt (seat_run_requests.py): the verb and the path.
-_SEAT_RUN_LINE = re.compile(r"\[request_run\] I (ran|did not run) (\S+)")
+# "The seat did not run" is the third-person decline head (heartbeat.decline_head_for, per instance).
+_SEAT_RUN_LINE = re.compile(r"\[request_run\] (?:I|The seat) (ran|did not run) (\S+)")
 # The window for the seat-quiet fact (_seat_quiet): how many recent seat-conversation turns it reads.
 _PENDING_SCAN = 80
 #: How far back an ANSWER to these bytes is looked for (the request scan). Wider than _PENDING_SCAN, which
@@ -422,6 +423,123 @@ SEARCH_LINES_SHOWN = 40
 # the file:line — which is the part a search is for.
 SEARCH_LINE_CHARS = 220
 
+
+def _cut_line(ln: str) -> str:
+    return (ln if len(ln) <= SEARCH_LINE_CHARS else
+            ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]")
+
+
+def _page_note(total: int, skip: int, shown: int, what: str = "matches") -> Optional[str]:
+    """Which part of the answer this is and the call that gets the next part; None when it is all
+    here. A being asked for this on 2026-11-27: the 40 shown were the end of the road, and the
+    receipt said only how many more there were."""
+    if shown <= 0:
+        return f"skip={skip} is past the last of {total} {what}; send a smaller skip"
+    if not skip and shown >= total:
+        return None
+    last = skip + shown
+    return (f"showing {what} {skip + 1}-{last} of {total}; "
+            + (f"send skip={last} for the next, or narrow the path or the pattern" if last < total
+               else "these are the last"))
+
+
+def _shape_matches(cmd: str, lines: list, stdout: str, context: int, skip: int,
+                   heading: bool, one_file: bool = False) -> dict:
+    """The page of a content search the being is shown: `skip` matches passed over, then at most
+    SEARCH_LINES_SHOWN lines. Paging happens HERE, on the output of the command the law judged.
+
+    With context the page is counted in matches, as many as fit the same line budget with their
+    context, and each line is rebuilt from the parsed output: `file:12:text` is a match,
+    `file-12-text` a context line, `--` stands between places that are not adjacent. `heading`
+    is git grep's form (the path on its own line, a blank line between files); the grep form
+    carries the path before a NUL. A match beside the page's edge can show on two pages.
+
+    --max-count caps each FILE before any of this, so skip cannot reach past it; the cap is read
+    from the command that ran, and a file that reached it is named."""
+    import collections
+    import shlex
+    from sage.gateway.being_gate_client import SEARCH_MAX_N
+    if context:
+        entries, path, want_heading = [], "", heading
+        for ln in stdout.splitlines():
+            if heading and not ln:
+                want_heading = True
+            elif ln == "--":
+                continue
+            elif want_heading:
+                path, want_heading = ln, False
+            else:
+                if not heading:
+                    path, _, ln = ln.rpartition("\0")
+                m = re.match(r"(\d+)([:-])(.*)", ln, re.S)
+                if m:
+                    entries.append((path, int(m.group(1)), m.group(2) == ":", m.group(3)))
+        matches = [e for e in entries if e[2]]
+        page = matches[skip:skip + max(1, SEARCH_LINES_SHOWN // (2 * context + 1))]
+        near = {(p, n + d) for p, n, _, _ in page for d in range(-context, context + 1)}
+        shown, prev = [], None
+        for p, n, hit, text in entries:
+            if (p, n) not in near:
+                continue
+            if prev is not None and prev != (p, n - 1):
+                shown.append("--")
+            sep = ":" if hit else "-"
+            shown.append(_cut_line((f"{p}{sep}" if p else "") + f"{n}{sep}{text}"))
+            prev = (p, n)
+        total, n_shown = len(matches), len(page)
+        per_file = collections.Counter(e[0] for e in matches)
+    else:
+        shown = [_cut_line(ln) for ln in lines[skip:skip + SEARCH_LINES_SHOWN]]
+        total, n_shown = len(lines), len(shown)
+        per_file = collections.Counter(
+            "" if one_file else (re.match(r"(.+?):\d+:", ln) or re.match("()", ln)).group(1)
+            for ln in lines)
+    cap = next((int(a.split("=", 1)[1]) for a in shlex.split(cmd) if a.startswith("--max-count=")), 0)
+    full = sorted(p for p, c in per_file.items() if cap and c >= cap)
+    out = {"matches": total, "shown": n_shown, "truncated": _page_note(total, skip, n_shown)}
+    if full:
+        out["per_file_cap"] = (
+            f"{len(full)} file(s) reached the cap of {cap} matches per file and may hold more, "
+            f"which skip cannot reach (first: {full[0] or 'the file searched'}); send a larger n "
+            f"(up to {SEARCH_MAX_N}) or narrow the pattern")
+    if context:
+        out["context"] = (f"{context} lines around each match: file:LINE:text is a match, "
+                          f"file-LINE-text is context, -- separates places")
+    return {**out, "lines": shown}
+
+
+def _shape_names(stdout: str, target: str, pattern: str, skip: int, root: Optional[str]) -> dict:
+    """The page of a names search: the files the judged command listed under `target`, plus the
+    folders they sit in (a folder ends in /), matched against `pattern` as a GLOB, shallowest
+    first so that `*` reads as a listing of the folder itself.
+
+    A glob and not a regex: `*.py` is how a file name is asked for. It is matched against the
+    name alone, or against the path below `target` when the pattern has a / in it; a pattern
+    with no * ? [ matches any name containing it; `.` means `*`. The pattern is applied here,
+    in Python, and is never part of a command. `root` is the worktree for git's listing
+    (NUL-separated, worktree-relative, and so is the answer); None for find's (absolute)."""
+    import fnmatch
+    base = target if os.path.isdir(target) else os.path.dirname(target)
+    names = set()
+    for item in (stdout.split("\0") if root else stdout.splitlines()):
+        if not item:
+            continue
+        parts = os.path.relpath(os.path.join(root or "/", item), base).split(os.sep)
+        names.add("/".join(parts))
+        names.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
+    glob = pattern.strip()
+    glob = "*" if glob == "." else glob if any(c in glob for c in "*?[") else f"*{glob}*"
+    hits = sorted((r for r in names
+                   if fnmatch.fnmatchcase(r.rstrip("/") if "/" in glob
+                                          else os.path.basename(r.rstrip("/")), glob)),
+                  key=lambda r: (r.rstrip("/").count("/"), r))
+    shown = [_cut_line(os.path.relpath(os.path.join(base, r), root) + ("/" if r.endswith("/") else "")
+                       if root else os.path.join(base, r))
+             for r in hits[skip:skip + SEARCH_LINES_SHOWN]]
+    return {"names": glob, "looked_at": len(names), "matches": len(hits), "shown": len(shown),
+            "truncated": _page_note(len(hits), skip, len(shown), "names") if hits else None,
+            "lines": shown}
+
 # How much of the seat's last answer an unchanged-file receipt carries back verbatim.
 # Enough for a traceback's last frames and its exception line; not the whole transcript.
 RUN_ANSWER_CARRIED = 900
@@ -612,7 +730,10 @@ class HestiaF1aDispatcher:
                  # game_stepper); carried here for the same reason as workspace.
                  game_stepper: Optional[str] = None,
                  # instance.json camera_source; "cortex" = frames from the running cortex (look.py)
-                 camera_source: Optional[str] = None):
+                 camera_source: Optional[str] = None,
+                 # () -> None when the being's model reads images, else why not (heartbeat.image_refusal_for).
+                 # memory_read of a picture promises it only when this says yes (cbp-being, 2026-11-30).
+                 image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.plugin_id = plugin_id
         # normalised once, here: every refusal and every composed command names the same
         # string, and a symlinked or ~-spelled worktree cannot read as two trees.
@@ -656,7 +777,8 @@ class HestiaF1aDispatcher:
         self._local = ReferenceF1aDispatcher(
             memory_root=memory_root,
             worktree=worktree,
-            witness_fn=make_hestia_witness_fn(plugin_id, endpoint) if mcp_factory is None else None)
+            witness_fn=make_hestia_witness_fn(plugin_id, endpoint) if mcp_factory is None else None,
+            image_refusal=image_refusal)
         self._c = None
         self._session_id: Optional[str] = None
 
@@ -3574,9 +3696,10 @@ class HestiaF1aDispatcher:
         is a failure and never an absence, and absence names what was searched."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, reach_search_target
+        from sage.gateway.being_gate_client import search_command, reach_search_target, search_page
         try:
             cmd = search_command(intent.args, {"worktree": None, "memory_root": self.memory_root})
+            context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         # FAIL-CLOSED ON THE AUTHORIZATION, not only on a mismatch (review hold on #505): a verdict
@@ -3623,11 +3746,30 @@ class HestiaF1aDispatcher:
         # not reported but still makes it 2, so matches beside a 2 are an answer (said so below),
         # and a 2 with no match is a failure -- a bad regex must never read as an absence.
         answered = proc.returncode in (0, 1) or (proc.returncode == 2 and lines)
+        if names:
+            # find: 0 listed everything; non-zero beside names skipped something unreadable;
+            # non-zero with no name listed nothing, which is never an empty folder.
+            answered = proc.returncode == 0 or bool(lines)
         try:
             self._call("hestia_record_outcome",
                        {"action_id": action_id, "success": bool(answered), "magnitude": 0.0})
         except Exception:
             pass
+        if names and not answered:
+            stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
+            return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                f"search FAILED and this is not an empty folder: find exited {proc.returncode}, "
+                f"so nothing under {target} was listed. find said: {stderr_first[:200]}"))
+        if names:
+            got = _shape_names(proc.stdout or "", target, pattern, skip, None)
+            return ResultEnvelope(ok=True, witness_id=action_id, result={
+                "pattern": pattern, "searched": target, **got,
+                "skipped_unreadable": proc.returncode != 0 or None,
+                "note": (f"file and folder NAMES under {target} matching the glob {got['names']!r} "
+                         f"(a folder ends in /; .git is skipped), not file contents"
+                         if got["matches"] else
+                         f"no file or folder name under {target} matches the glob {got['names']!r}; "
+                         f"{got['looked_at']} names were looked at (.git is skipped)")})
         if not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
@@ -3645,17 +3787,11 @@ class HestiaF1aDispatcher:
                          f"— but an answer about WHAT WAS SEARCHED: widen the path, or check the "
                          f"pattern (it is an extended regex, so ( ) | + are special — searching "
                          f"for a literal one needs a backslash)")})
-        truncated = len(lines) > SEARCH_LINES_SHOWN
-        shown = [ln if len(ln) <= SEARCH_LINE_CHARS else
-                 ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]"
-                 for ln in lines[:SEARCH_LINES_SHOWN]]
+        got = _shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=False,
+                             one_file=os.path.isfile(target))
         return ResultEnvelope(ok=True, witness_id=action_id, result={
-            "pattern": pattern, **_literal_key(pattern), "searched": target, "matches": len(lines),
-            "shown": len(shown),
-            "truncated": (f"{len(lines) - len(shown)} further matches not shown; narrow the "
-                          f"path or the pattern" if truncated else None),
+            "pattern": pattern, **_literal_key(pattern), "searched": target, **got,
             "skipped_unreadable": proc.returncode == 2 or None,
-            "lines": shown,
             "next": "read the lines around a match with memory_read, its absolute path and start_line"})
 
     def _do_search(self, intent: BeingIntent) -> ResultEnvelope:
@@ -3668,7 +3804,7 @@ class HestiaF1aDispatcher:
         than universal."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, NO_WORKTREE_REFUSAL
+        from sage.gateway.being_gate_client import search_command, search_page, NO_WORKTREE_REFUSAL
         if not self.worktree or not os.path.isdir(self.worktree):
             if str(intent.args.get("path", "") or "").strip():
                 return self._do_reach_search(intent)
@@ -3680,6 +3816,7 @@ class HestiaF1aDispatcher:
             cmd = search_command(intent.args, {"worktree": self.worktree,
                                                "workspace": getattr(self, "workspace", None),
                                                "memory_root": getattr(self, "memory_root", None)})
+            context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         judged = getattr(getattr(self, "_verdict", None), "command", None)
@@ -3716,7 +3853,13 @@ class HestiaF1aDispatcher:
         # that was never applied. The being would have read "not in this repo" from a typo
         # in a regex. (GPT, second pass on #83.) An unanswered search is also an unsuccessful
         # action, so the witness records it as one.
-        answered = ran and proc is not None and proc.returncode in (0, 1)
+        answered = ran and proc is not None and proc.returncode in ((0,) if names else (0, 1))
+        # Carrier: an absolute or home path composes grep -r / find, not git (search_command's
+        # `outside`). find beside names it listed skipped something unreadable, which is still
+        # an answer (as _do_reach_search).
+        in_git = cmd.startswith("git ")
+        if names and not in_git and ran and proc is not None and (proc.stdout or "").strip():
+            answered = True
         try:
             self._call("hestia_record_outcome",
                        {"action_id": action_id, "success": answered, "magnitude": 0.0})
@@ -3724,6 +3867,44 @@ class HestiaF1aDispatcher:
             pass
         if not ran:
             return ResultEnvelope(ok=False, error=error, witness_id=action_id)
+        if names:
+            # The path THE LAW JUDGED, from the command that ran (as the missing-file probe below).
+            # (find's target is its first argument, not its last: reach_search_target reads it.)
+            if in_git:
+                target = shlex.split(cmd)[-1]
+            else:
+                from sage.gateway.being_gate_client import reach_search_target
+                target = reach_search_target(cmd) or ""
+            # A target that does not exist is an absence of the PATH, whatever the lister exited
+            # (find exits 1 on it): checked first, so it never reads as a failed listing.
+            if not os.path.exists(target):
+                home = os.path.realpath(str(getattr(self, "memory_root", "") or "")) + os.sep
+                in_home = not in_git and os.path.realpath(target).startswith(home)
+                return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                    f"search found no file or folder at {where} in your instance home, so "
+                    f"nothing was listed. A relative path that starts with notes/, scratch/ or "
+                    f"conversations/ is read in your home; memory_read with a folder's path "
+                    f"lists what is there." if in_home else
+                    f"search found no file or folder at {where} in your worktree, so nothing was "
+                    f"listed. names lists what is inside your WORKTREE, by a path relative to it; "
+                    f"your instance home (notes/, scratch/) is not there: memory_read with a "
+                    f"folder's path lists that folder."))
+            if not answered:
+                stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
+                lister = "git ls-files" if in_git else "find"
+                return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                    f"search FAILED and this is not an empty folder: {lister} exited "
+                    f"{proc.returncode}, so nothing was listed. {lister} said: {stderr_first[:200]}"))
+            got = _shape_names(proc.stdout or "", target, pattern, skip,
+                               os.path.realpath(self.worktree) if in_git else None)
+            skipped = (".git is skipped" if not in_git else "files git ignores are not listed")
+            return ResultEnvelope(ok=True, witness_id=action_id, result={
+                "pattern": pattern, "searched": where, **got,
+                "note": (f"file and folder NAMES in {where} matching the glob {got['names']!r} (a "
+                         f"folder ends in /; {skipped}), not file contents"
+                         if got["matches"] else
+                         f"no file or folder name in {where} matches the glob {got['names']!r}; "
+                         f"{got['looked_at']} names were looked at ({skipped})")})
         if not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             tool = "git grep" if cmd.startswith("git ") else "grep"
@@ -3741,12 +3922,7 @@ class HestiaF1aDispatcher:
         # layout into its head.
         root = os.path.realpath(self.worktree) + os.sep
         lines = [ln.replace(root, "") for ln in lines]
-        truncated = len(lines) > SEARCH_LINES_SHOWN
-        shown = lines[:SEARCH_LINES_SHOWN]
-        shown = [ln if len(ln) <= SEARCH_LINE_CHARS else
-                 ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]"
-                 for ln in shown]
-        if not shown:
+        if not lines:
             # "THE PATTERN IS NOT IN THAT FILE" AND "THERE IS NO SUCH FILE" ARE THE SAME
             # EXIT CODE, and only one of them is an answer. `git grep` returns 1 for both,
             # so a search whose pathspec matched nothing came back as a confident, bounded
@@ -3802,11 +3978,11 @@ class HestiaF1aDispatcher:
                          f"check the pattern (it is an extended regex, so ( ) | + are "
                          f"special — searching for a literal one needs a backslash)")})
         return ResultEnvelope(ok=True, witness_id=action_id, result={
-            "pattern": pattern, **_literal_key(pattern), "searched": where, "matches": len(lines),
-            "shown": len(shown),
-            "truncated": (f"{len(lines) - len(shown)} further matches not shown; narrow the "
-                          f"path or the pattern" if truncated else None),
-            "lines": shown})
+            "pattern": pattern, **_literal_key(pattern), "searched": where,
+            # git grep's --heading form inside the worktree; the carrier's outside grep -r form
+            # carries the path before a NUL (search_command)
+            **_shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=in_git,
+                             one_file=(not in_git and os.path.isfile(shlex.split(cmd)[-1])))})
 
 
     def _home_find_door(self, rel: str, pattern: str) -> str:
@@ -4766,6 +4942,12 @@ class HestiaF1aDispatcher:
         from sage.gateway import conversations as conv
         to = str(intent.args.get("to", "")).strip()
         text = str(intent.args.get("text", "")).strip()
+        # `body` IS peer_ask's NAME FOR THE SAME THING (pub-being 11-10..11-19: `say` sent {to, body} 32 times,
+        # 25 of them right after a peer_ask). The two sibling verbs share `to` and name the words differently;
+        # refusing the other verb's spelling teaches nothing (the memory_edit `old_text` precedent). Read only
+        # when `text` is absent, so an explicit `text` always wins.
+        if not text and "text" not in intent.args:
+            text = str(intent.args.get("body", "")).strip()
         if not to or not text:
             from sage.gateway.reference_f1a import missing_args
             return ResultEnvelope(ok=False, error=missing_args(
@@ -4925,6 +5107,11 @@ class HestiaF1aDispatcher:
         result = {"conversation": to, "seq": turn["seq"],
                   "said": said, "action_id": action_id, "answers": answers}
         # WHAT IS STILL WAITING, so an answer that did not name its turn is seen the same beat.
+        # IT POINTS AT A MOVE THE HARNESS TAKES (#898, open question 2). This used to say "the next say
+        # can name it". The next say in the same turn is refused by one-utterance-per-conversation-per-turn
+        # (being_tool_loop, dp 10-04). Legion's records, 11-26 to 11-30: 22 says carried answers and 20 of
+        # them were that refused second say, each one doing what this line told it to do. The next beat is
+        # where a say is accepted, so the line names the next beat.
         try:
             still = conv.unanswered(self.memory_root, to, self.member)
         except Exception:
@@ -4934,7 +5121,8 @@ class HestiaF1aDispatcher:
                 f"{', '.join(str(t.get('seq')) for t in still)} in {to!r} "
                 f"{'is' if len(still) == 1 else 'are'} still waiting on you: this turn "
                 + (f"answered {', '.join(map(str, answers))}" if answers else "named no turn it answers")
-                + ". If it was your answer to one of them, the next say can name it with answers.")
+                + f". You have spoken in {to!r} this turn, so another say there now is not sent;"
+                + " if this was your answer to one of them, your say in the next beat can name it with answers.")
         _verbs = call_text_verbs(turn["text"])
         if _verbs:
             result["not_performed"] = _call_text_note(_verbs)
@@ -6367,6 +6555,10 @@ def _module_note(name: str) -> str:
 
 #: Python's own open() failure, as the traceback's last line prints it; the name is the path it was given.
 _MISSING_FILE = re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'")
+#: numpy's loadtxt/genfromtxt open a file through numpy/lib/_datasource.py, which raises in its own words
+#: ("FileNotFoundError: eigenvalues_7.0.txt not found."), so _MISSING_FILE never saw it. Read only when
+#: that frame is in the traceback, so another library's "... not found." is not taken for a path.
+_MISSING_FILE_NUMPY = re.compile(r"FileNotFoundError: (\S+) not found\.")
 
 
 def _missing_file(stderr: str) -> str:
@@ -6379,6 +6571,8 @@ def _missing_file(stderr: str) -> str:
     /work/... IS NOT A GRANT: it is the sandbox's own working directory, so a miss there is as much a fact
     about the run as a relative miss is (_missing_file_note says what /work held)."""
     found = _MISSING_FILE.findall(stderr)
+    if not found and "_datasource.py" in stderr:
+        found = _MISSING_FILE_NUMPY.findall(stderr)
     if not found or "subprocess.py" in stderr:
         return ""
     if found[-1].startswith("/") and not found[-1].startswith(_RUN_WORK):
@@ -6428,6 +6622,20 @@ def _missing_file_note(path: str, files: list = ()) -> str:
                 f"names it in 'data', and it arrives under its base name: if it is data/{rest} in your home, "
                 f"data=[\"data/{rest}\"] puts it at /work/{rest}. This says nothing about your disk; "
                 f"memory_read answers where it is.")
+    if "/" not in path:
+        # A BARE FILE NAME IS WHAT 'data' MAKES. cbp-being, 2026-11-29 08:37Z: its script read
+        # np.loadtxt("eigenvalues_7.0.txt"), scratch/eigenvalues_7.0.txt was in its home, and the run had
+        # no data=. It then wrote a copy script four times, ran it six times, and sent request_run for it;
+        # data=["scratch/eigenvalues_7.0.txt"] was never tried. The branch below named only request_run for
+        # this case, and its "copying cannot make a path resolve" is true only for a path with a directory.
+        # Measured on its heartbeats 2026-10-19..11-29: 70 runs stopped on a bare relative name (68 in
+        # open()'s words, 2 in numpy's), and a later run in the same beat named data for 2 of them.
+        held = ", ".join(files) or "nothing"
+        return (f"'{path}' is a bare file name, so it was looked up in the sandbox's /work, which held only "
+                f"what this run named: {held}. A file from your home reaches /work only when the run call "
+                f"names it in 'data', and it arrives under its base name: if it is scratch/{path} in your "
+                f"home, data=[\"scratch/{path}\"] puts it at /work/{path}, where this open finds it. This "
+                f"says nothing about your disk; memory_read answers where it is.")
     return (f"'{path}' is a relative path, so it was looked up inside the sandbox's /work. /work holds only "
             f"the files this run named, and your home is not there, so this miss answers for the sandbox and "
             f"says nothing about your disk (memory_read answers whether '{path}' exists there). A file passed "
@@ -6590,21 +6798,33 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
 
     YOUR OWN FILE IS A PATH, NOT A NAME. A staged `utils.py` and a library's `.../lib/utils.py`
     share a basename. A frame is the run's own only when its path is where the run put the file:
-    `/work/<name>` in the bwrap sandbox, `<stage>/<name>` under Seatbelt, or the bare name."""
+    `/work/<name>` in the bwrap sandbox, `<stage>/<name>` under Seatbelt, or the bare name.
+
+    THE CALLING LINE IS NAMED TOO. cbp-being, 2026-11-30 18:43Z: `forward` was called from both
+    `train_model` and `plot_decision_boundary`. Training finished, the plot call at line 387 sent
+    an (11250, 16) grid, and the headline named only line 413 "in forward". The being edited
+    train_model's reshape, which was already right, and stored "X_tensor has shape (11250, 16)"
+    as memory #10335. The line that sent the bad input was in stderr, one own frame up. So when
+    the traceback holds an earlier frame in the run's own file, the headline names it as well.
+    That frame is printed in stderr, so the rule above still holds. Each `Traceback` header
+    starts afresh, so a chained exception's frames are never named as callers."""
     if rc == 0 or "Traceback (most recent call last)" not in (stderr or ""):
         return ""
     lines = stderr.splitlines()
     last_frame = -1
     own = None
+    caller = None
     names = {os.path.basename(f) for f in (files or ())}
     roots = {"/work"} | ({stage, os.path.realpath(stage)} if stage else set())
     for i, ln in enumerate(lines):
+        if ln.startswith("Traceback (most recent call last)"):
+            own = caller = None   # a chained traceback's frames are not this one's callers
         m = _TB_FRAME.match(ln)
         if m:
             last_frame = i
             path, base = m.group(1), os.path.basename(m.group(1))
             if base in names and (path == base or os.path.dirname(path) in roots):
-                own = (base, m.group(2), m.group(3).strip())
+                caller, own = own, (base, m.group(2), m.group(3).strip())
     if last_frame < 0:
         return ""
     # The exception line is the first line after the last frame that is not the frame's
@@ -6625,6 +6845,9 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     where = (f" It was raised at line {own[1]} of {own[0]}, in {own[2]}: the last frame of the "
              f"traceback that is in your own file." if own else
              " No frame of the traceback is in a file this run staged.")
+    if own and caller:
+        where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
+                  f"in {caller[2]}: that line made the call.")
     stop = "" if exc.endswith((".", ":", "…")) else "."
     return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{where} "
             f"Text printed above the traceback in stderr is not what ended the run.")

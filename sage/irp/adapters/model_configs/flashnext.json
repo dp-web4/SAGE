@@ -1,0 +1,39 @@
+{
+    "family": "flashnext",
+    "aliases": [
+        "qwen3.8-flash-next",
+        "flash-next"
+    ],
+    "api_mode": "chat",
+    "bilateral_prone": false,
+    "supports_tool_calls": true,
+    "max_context_tokens": 32768,
+    "max_context_turns": 6,
+    "thinking_supported": true,
+    "think_default": true,
+    "tier": "T2",
+    "stop_sequences": [],
+    "echo_prefixes": [
+        "[{self_name}]:",
+        "{self_name}:",
+        "[SAGE]:",
+        "SAGE:"
+    ],
+    "bilateral_speakers": [
+        "Claude",
+        "System",
+        "User",
+        "Human"
+    ],
+    "strip_think_tags": true,
+    "variants": {
+        "": {
+            "num_predict": 1024,
+            "num_predict_think": 8000,
+            "think_default": true,
+            "num_ctx": 32768
+        }
+    },
+    "timeout_seconds": 600,
+    "notes": "Qwen3.8-Flash-Next as Thor serves it (llama.cpp behind an Ollama-API front, model name `flashnext` with no tag; hence the variant key \"\", which is what variant_for looks up for a name without a colon). Declared 2026-12-03 after thor-being's first beat on it: with no config the harness sent its 8192 floor, the being's prompt was estimated at 11,297 tokens (probe count 10,960), and the explore turn was stopped at preflight with zero steps. The server's own window is 131,072 (llama.cpp /props n_ctx), so 8192 was the harness default and not a limit of the model or the machine. num_ctx 32768 is a starting value, NOT a measurement: about three times the first prompt, leaving room for an 8000-token think budget; raise or lower it from the per-generate counters once beats exist. The front accepts and ignores options.num_ctx (the server's window is fixed at load), so this value governs the harness's preflight and reply budget only. think_default true: on the competition harness this model's hidden play collapsed with thinking off (2026-10-30). num_predict_think 8000 is carried from the qwen3.8 profile's measured retry budget, not measured on this model."
+}

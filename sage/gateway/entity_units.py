@@ -14,12 +14,16 @@ No path is spelled twice: the home is the account's pw_dir, the code is CODE_ROO
 directory and the endpoints are the machine's, given once on the command line and written into one environment
 file the units share. `install` writes unit files and the slice cap and stops there. It does not move the being's
 files, enable linger, or stop the operator's units: that cutover is a later slice, in a gap between beats.
+
+The defaults are the first machine's (Sprout). What differs on another machine is said on the command line, not
+edited here: `--no-body` (no cortex and no voice), `--python`, `--beat-arg=` and `--cap`.
 """
 from __future__ import annotations
 
 import argparse
 import os
 import socket
+import stat
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
@@ -30,10 +34,16 @@ from sage.gateway import entity_account as ea  # noqa: E402
 from sage.gateway import entity_runner as er  # noqa: E402
 
 CODE_ROOT = "/opt/sage"
+# The URL SAGE's own hestia client sends (hestia_witness._ENDPOINT; a test holds the two equal). Named in the
+# help and in readiness's fix, never written to a unit unasked.
+HESTIA_ENDPOINT = "http://127.0.0.1:7711/mcp"
 PYTHON = "/usr/bin/python3"
 BEAT_TIMEOUT_S = 1500
+#: What the beat is started with after its member, model and instance, unless --beat-arg names something else.
+BEAT_ARGS = ("--max-steps", "8")
 #: Per-unit caps, from sage/gateway/systemd/caps (measured on Sprout 2026-11-28). The slice cap is their sum: it
 #: bounds everything the being's account runs, its own jobs included, and no unit alone can spend it all.
+#: Another machine's measurements are given with --cap; a beat that peaks above MemoryMax is killed by it.
 CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256, 400)}
 TASKS_MAX = 64
 
@@ -44,21 +54,53 @@ TASKS_MAX = 64
 UMASK = "0007"
 
 
-def _caps(unit: str) -> str:
-    high, mx = CAPS[unit]
+def _caps(caps: dict, unit: str) -> str:
+    high, mx = caps[unit]
     return (f"UMask={UMASK}\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\n"
             f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={TASKS_MAX}\n")
 
 
+def parse_caps(specs: Iterable[str]) -> Dict[str, Tuple[int, int]]:
+    """{unit: (high, max)} in MiB from `UNIT=HIGH:MAX` strings. ValueError names the one that is wrong."""
+    out = {}
+    for spec in specs:
+        unit, _, pair = spec.partition("=")
+        if unit not in CAPS:
+            raise ValueError(f"--cap {spec}: no unit named {unit!r} is capped (the units are {', '.join(CAPS)})")
+        try:
+            high, mx = (int(v) for v in pair.split(":"))
+        except ValueError:
+            raise ValueError(f"--cap {spec}: write it as UNIT=HIGH:MAX, two whole numbers of MiB") from None
+        if not 0 < high <= mx:
+            raise ValueError(f"--cap {spec}: MemoryHigh ({high}M) must be above 0 and not above MemoryMax ({mx}M)")
+        out[unit] = (high, mx)
+    return out
+
+
 def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_socket: str = "",
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
-           seat_uids: Iterable[int] = (), speak_socket: str = "") -> dict:
-    """Every path and name the units use, derived from the account. `acct` is a passwd entry."""
+           seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
+           beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "",
+           beat_timeout: str = "", hestia_shared: str = "", hestia_endpoint: str = "") -> dict:
+    """Every path and name the units use, derived from the account. `acct` is a passwd entry.
+
+    `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
+    it, so the units name neither. `python`, `beat_args` and `caps` replace PYTHON, BEAT_ARGS and entries of
+    CAPS for a machine whose facts differ; left out, every rendered byte is what it was. `pending_events` names
+    the pending set both the beat and the machine's waker write; with a body it defaults to one inside the body
+    directory. With none and no path named it is one beside the wake door, in `pending_dir`, which `install`
+    makes and opens to the being's group as it does the door; a path named is the operator's to make."""
     code = code or os.path.join(CODE_ROOT, "current")
     home = acct.pw_dir
+    pending_dir = os.path.join(home, ".local", "state", "sage", "pending") if no_body and not pending_events else ""
+    pending_events = pending_events or (os.path.join(pending_dir, "pending_events.json") if pending_dir else "")
     return {"name": acct.pw_name, "uid": acct.pw_uid, "home": home, "member": member, "model": model,
-            "machine": machine or socket.gethostname(), "code": code, "python": PYTHON,
+            "machine": machine or socket.gethostname(), "code": code, "python": python or PYTHON,
+            "no_body": no_body, "pending_events": pending_events, "pending_dir": pending_dir,
+            "beat_args": list(beat_args) or list(BEAT_ARGS), "caps": {**CAPS, **(caps or {})},
+            "beat_timeout": beat_timeout or str(BEAT_TIMEOUT_S),
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
+            "hestia_shared": hestia_shared, "hestia_endpoint": hestia_endpoint,
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
@@ -71,12 +113,33 @@ def render(lay: dict) -> Dict[str, str]:
     """{path: text} for the environment file, the user units, and root's slice drop-in."""
     L = lay
     env = [f"HOME={L['home']}", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1",
-           f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={BEAT_TIMEOUT_S}",
+           f"PYTHONPATH={L['code']}", f"SAGE_BODY_DIR={L['body_dir']}", f"SAGE_BEAT_TIMEOUT_S={L['beat_timeout']}",
            f"SAGE_MACHINE={L['machine']}", f"SAGE_MODEL={L['model']}", f"SAGE_BEING_INSTANCE={L['instance']}",
            f"OLLAMA_HOST={L['model_url']}", f"SAGE_PENDING_EVENTS={os.path.join(L['body_dir'], 'pending_events.json')}"]
+    if L["no_body"]:
+        # No cortex, so no body directory to name. Unset, the beat reads its body where it does on such a machine
+        # today: under its own "~", where no provider writes and body.py creates nothing. Its pending set cannot
+        # be left there (arousal.PENDING_PATH): a waker of another account would write its own "~". The layout
+        # names one both write, added below; see ENTITY_ACCOUNTS.md.
+        env = [e for e in env if not e.startswith(("SAGE_BODY_DIR=", "SAGE_PENDING_EVENTS="))]
+    if L["beat_timeout"] == "infinity":
+        # A beat with no bound declares none. Unset is what being_gate_client reads as "no bound declared";
+        # activity.BEAT_TTL_S reads the variable as a whole number and would not start on a word.
+        env = [e for e in env if not e.startswith("SAGE_BEAT_TIMEOUT_S=")]
+    if L["pending_events"]:
+        env = [e for e in env if not e.startswith("SAGE_PENDING_EVENTS=")] + [f"SAGE_PENDING_EVENTS={L['pending_events']}"]
     if L["hestia_socket"]:
         env.append(f"HESTIA_SOCKET={L['hestia_socket']}")
-    if L["speak_socket"]:
+    if L["hestia_endpoint"]:
+        # Hestia's shared gate takes the daemon's URL from HESTIA_ENDPOINT, or from a file under the caller's
+        # hestia home. A being with an account of its own has no such home, so with neither its gate has no
+        # daemon to ask and every act is `gate.degraded` (Thor, 2026-12-03). Over the socket the URL's host
+        # and port are not used and its path is.
+        env.append(f"HESTIA_ENDPOINT={L['hestia_endpoint']}")
+    if L["hestia_shared"]:
+        # being_gate_client reads this first when it looks for the law (_resolve_hestia_shared)
+        env.append(f"HESTIA_SHARED_DIR={L['hestia_shared']}")
+    if L["speak_socket"] and not L["no_body"]:
         env.append(f"SAGE_SPEAK_SOCKET={L['speak_socket']}")
     head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
@@ -91,11 +154,11 @@ Wants=membot.service
 Type=oneshot
 WorkingDirectory={L['code']}
 EnvironmentFile={L['env_file']}
-ExecStart={L['python']} -m sage.gateway.heartbeat --member {L['member']} --model {L['model']} --instance {L['instance']} --max-steps 8
-TimeoutStartSec={BEAT_TIMEOUT_S}
+ExecStart={L['python']} -m sage.gateway.heartbeat --member {L['member']} --model {L['model']} --instance {L['instance']} {' '.join(L['beat_args'])}
+TimeoutStartSec={L['beat_timeout']}
 StandardOutput=append:{L['instance']}/heartbeat.log
 StandardError=inherit
-{_caps('sage-heartbeat')}"""
+{_caps(L['caps'], 'sage-heartbeat')}"""
     out[os.path.join(u, "sage-heartbeat.timer")] = head + """[Unit]
 Description=SAGE being heartbeat after 30 minutes of inactivity
 
@@ -147,7 +210,7 @@ Environment=SAGE_CHAT_HISTORY_PATH={L['instance']}/chat_history.jsonl
 ExecStart={L['code']}/bin/sage-daemon
 Restart=on-failure
 RestartSec=30
-{_caps('sage-daemon')}
+{_caps(L['caps'], 'sage-daemon')}
 [Install]
 WantedBy=default.target
 """
@@ -163,7 +226,7 @@ Environment=MEMBOT_DATA_DIR={L['home']}/membot
 ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --host 127.0.0.1 --port 8010 --writable --mount {L['member']}
 Restart=on-failure
 RestartSec=5
-{_caps('membot')}
+{_caps(L['caps'], 'membot')}
 [Install]
 WantedBy=default.target
 """
@@ -177,11 +240,11 @@ EnvironmentFile={L['env_file']}
 ExecStart={L['python']} -m sage.gateway.entity_runner serve --socket {L['runner_socket']} --root {L['instance']} --scope {' '.join(f'--allow-uid {n}' for n in L['seat_uids'])}
 Restart=on-failure
 RestartSec=5
-{_caps('sage-heartbeat')}
+{_caps(L['caps'], 'sage-heartbeat')}
 [Install]
 WantedBy=default.target
 """
-    high, mx = (sum(v[i] for v in CAPS.values()) + CAPS["sage-heartbeat"][i] for i in (0, 1))
+    high, mx = (sum(v[i] for v in L["caps"].values()) + L["caps"]["sage-heartbeat"][i] for i in (0, 1))
     out[L["slice_dropin"]] = (f"# Everything {L['name']} (uid {L['uid']}) runs, together: the sum of its units' caps (SAGE #834).\n"
                               f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={TASKS_MAX * 4}\n")
     return out
@@ -217,21 +280,77 @@ def readiness(lay: dict) -> List[dict]:
          fix="deploy_code.sh copies it when the release build exists")
     path("its instance directory (its own, to write)", lay["instance"], os.R_OK | os.W_OK,
          fix="the cutover moves the being's files here and gives them to the account")
-    path("the body's perception (read)", os.path.join(lay["body_dir"], "perception.json"),
-         fix="set SAGE_BODY_DIR, for the cortex and here, to a directory outside the operator's home")
-    path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
-         fix="an ACL entry for the account on that directory (a grant, like any reach outside its home)")
+    if lay["no_body"]:
+        # Declared absent, not forgotten: the row stays, so a reader sees the question was answered.
+        rows.append({"what": "the body's directory (perception and gaze)", "where": NO_BODY, "ok": True, "why": "", "fix": ""})
+    else:
+        path("the body's perception (read)", os.path.join(lay["body_dir"], "perception.json"),
+             fix="set SAGE_BODY_DIR, for the cortex and here, to a directory outside the operator's home")
+        path("the body's directory (it writes its gaze there)", lay["body_dir"], os.R_OK | os.W_OK,
+             fix="an ACL entry for the account on that directory (a grant, like any reach outside its home)")
     path("the memory server's code", os.path.join(lay["membot_dir"], "membot_server.py"),
          fix="deploy membot read-only beside the SAGE code (deploy_membot.sh)")
     path("the memory server's environment", os.path.join(lay["membot_dir"], ".venv", "bin", "python"),
          os.R_OK | os.X_OK, fix="deploy_membot.sh copies the checkout's virtual environment with the code")
     if lay["hestia_socket"]:
         path("hestia's socket (it is known there by its uid)", lay["hestia_socket"], os.R_OK | os.W_OK,
-             fix="hestia serve --unix, and the uid in hestia's caller map (setup_entity_user.sh --hestia-home)")
+             fix="hestia serve --unix, and the uid in hestia's caller map (setup_entity_user.sh --hestia-home); "
+                 "hestia as a system unit, not a sandboxed --user one, which sees other uids as 65534 (hestia #1784)")
     else:
         rows.append({"what": "hestia's socket (it is known there by its uid)", "where": "(none given)", "ok": False,
                      "why": "no --hestia-socket: over TCP hestia cannot tell which uid is calling",
                      "fix": "hestia serve --unix, then pass --hestia-socket"})
+    # The law its gate client imports. hestia installs it inside the operator's hestia home, which is closed to
+    # other accounts, so under its own uid the being needs a published copy, and that copy has to BE the installed
+    # law: a being judged by a stale copy is judged by another law than its seats. Asked only where the being
+    # reaches hestia by its own uid (a socket is named) or a copy is named; Thor's first beat under its own
+    # account had a ready socket and failed closed on every intent for want of this row (2026-12-03).
+    if lay["hestia_shared"]:
+        from sage.gateway import publish_hestia_shared as law
+        path(LAW_ROW, os.path.join(lay["hestia_shared"], law.CORE),
+             fix="publish_hestia_shared.py --apply, as the operator")
+        if rows[-1]["ok"]:
+            installed = law.installed_dir()
+            if os.path.isdir(installed):
+                same, why = law.compare(installed, lay["hestia_shared"])
+                if same:
+                    # the same bytes behind a path somebody else could repoint or rewrite are not the same law
+                    same, why = law.protection(lay["hestia_shared"])
+                rows.append({"what": LAW_SAME_ROW, "where": lay["hestia_shared"], "ok": same,
+                             "why": "" if same else why,
+                             "fix": "" if same else "publish_hestia_shared.py --apply, and its path unit so it follows hestia's deploys"})
+            else:
+                rows.append({"what": LAW_SAME_ROW, "where": lay["hestia_shared"], "ok": False,
+                             "why": f"the installed law at {installed} cannot be read from this account, so the "
+                                    "copy cannot be compared with it",
+                             "fix": "run the check as the operator whose hestia home it is (or set HESTIA_HOME)"})
+        # That law's gate finds the daemon by HESTIA_ENDPOINT or by a file in a hestia home; this account has no
+        # such home. Asked where the law is: that is where hestia's own gate runs under this uid.
+        # THREE QUESTIONS, NOT ONE (codex on #914): that a URL is named does not show anything answers at it,
+        # and that something answers this check does not show the daemon will know the BEING there. The first
+        # is a fact about the units; the second is tried, as whoever runs the check; the third cannot be shown
+        # before the being acts under its own uid, and says UNKNOWN instead of ok.
+        rows.append({"what": ENDPOINT_ROW, "where": lay["hestia_endpoint"] or "(none given)",
+                     "ok": bool(lay["hestia_endpoint"]),
+                     "why": "" if lay["hestia_endpoint"] else
+                            "no --hestia-endpoint: hestia's gate would have no daemon to ask under this account, "
+                            "and every act would be gate.degraded",
+                     "fix": "" if lay["hestia_endpoint"] else f"pass --hestia-endpoint (hestia's default is {HESTIA_ENDPOINT})"})
+        if lay["hestia_endpoint"]:
+            ok, why = hestia_answers(lay["hestia_endpoint"], lay["hestia_socket"])
+            via = f" through {lay['hestia_socket']}" if lay["hestia_socket"] else ""
+            rows.append({"what": ENDPOINT_ANSWERS_ROW, "where": lay["hestia_endpoint"] + via, "ok": ok, "why": why,
+                         "fix": "" if ok else "the URL's path must be the one hestia serves MCP on, and hestia must "
+                                              "be listening there (hestia serve --unix for a socket)"})
+            rows.append({"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", "ok": True, "unknown": True,
+                         "why": "not shown by this check: whether hestia knows this uid as the member and answers "
+                                "its gate with that member's policy is only seen when the being acts under its "
+                                "own account (look for a hestia witness naming it after one beat)", "fix": ""})
+    elif lay["hestia_socket"]:
+        rows.append({"what": LAW_ROW, "where": "(none given)", "ok": False,
+                     "why": "no --hestia-shared: the installed law is inside the operator's hestia home, which this "
+                            "account cannot read, and every intent would fail closed (gate.unreachable)",
+                     "fix": "publish_hestia_shared.py --apply, then pass --hestia-shared <root>/current"})
     # The wake door: made by install with its parents (an existing ~/.local at 0700 would shut it), and written
     # by each seat's account through the being's group. Answered here for that account AS a member of the group;
     # whether it really is one is `id <account>`, and a running user manager has it only after it restarts.
@@ -245,7 +364,23 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
                      "ok": ok, "why": why,
                      "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
-    if lay["speak_socket"]:
+    if lay["no_body"]:
+        # Without a body directory nothing else names a set both sides share: the beat's default is under the
+        # being's own home, the waker's under its account's, and events written to one are lost without an
+        # error. So the directory is asked about twice: for the being, and for each waker as the door is.
+        where = os.path.dirname(lay["pending_events"])
+        fix = ("install makes it beside the wake door; if a parent already exists closed, open it to the group"
+               if lay["pending_dir"] else
+               "the beat and the machine's waker both write it: put it where both accounts can (a group or an ACL)")
+        path(PENDING_ROW, where, os.R_OK | os.W_OK | os.X_OK, fix=fix)
+        for seat in lay["seat_uids"]:
+            ok, why = ea.can_reach(where, seat, {uid}, os.R_OK | os.W_OK | os.X_OK)
+            rows.append({"what": PENDING_ROW, "where": f"{where} (for uid {seat}, in the being's group)",
+                         "ok": ok, "why": why, "fix": "" if ok else fix})
+    if lay["no_body"]:
+        rows.append({"what": "the body's voice (it speaks through the machine's speak service)", "where": NO_BODY,
+                     "ok": True, "why": "", "fix": ""})
+    elif lay["speak_socket"]:
         path("the body's voice (it speaks through the machine's speak service)", lay["speak_socket"], os.R_OK | os.W_OK,
              fix="run sage.embodiment.speak_service as the machine's account, with --allow-uid for this account")
     else:
@@ -261,50 +396,242 @@ def readiness(lay: dict) -> List[dict]:
 def describe(rows: List[dict]) -> str:
     out = []
     for r in rows:
+        if r.get("unknown"):
+            # Not a pass and not a block: a question this check cannot answer, said where a reader looks.
+            out.append(f"UNKNOWN  {r['what']}: {r['where']}")
+            out.append(f"         {r['why']}")
+            continue
         out.append(f"{'ok     ' if r['ok'] else 'BLOCKED'}  {r['what']}: {r['where']}")
         if not r["ok"]:
             out.append(f"         refused at {r['why']}")
             if r["fix"]:
                 out.append(f"         needs: {r['fix']}")
     n = sum(not r["ok"] for r in rows)
-    out.append(f"\n{n} of {len(rows)} blocked." if n else f"\nAll {len(rows)} reachable by the account.")
+    unknown = sum(bool(r.get("unknown")) for r in rows)
+    if n:
+        out.append(f"\n{n} of {len(rows)} blocked." + (f" {unknown} unknown." if unknown else ""))
+    elif unknown:
+        out.append(f"\n{len(rows) - unknown} of {len(rows)} reachable by the account; {unknown} UNKNOWN, not shown "
+                   f"by this check.")
+    else:
+        out.append(f"\nAll {len(rows)} reachable by the account.")
     return "\n".join(out)
 
 
+def hestia_answers(endpoint: str, socket_path: str = "", timeout: float = 3.0) -> Tuple[bool, str]:
+    """(True, "") when an MCP `initialize` sent to `endpoint` is answered as MCP; else (False, why).
+
+    Through `socket_path` when one is named, with no fallback to TCP, as the being's calls go. `initialize` opens
+    a session and claims no member: nothing is asked in the being's name and nothing is recorded as its act. The
+    peer the daemon sees is whoever runs this check, so a pass says the listener and the path are right and says
+    nothing about how the daemon will know the being."""
+    import json
+    import urllib.error
+    import urllib.request
+    body = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                       "clientInfo": {"name": "sage-entity-units-check", "version": "1"}}}
+    req = urllib.request.Request(endpoint, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          "Accept": "application/json, text/event-stream"})
+    from sage.gateway import hestia_witness as hw
+    try:
+        if socket_path:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), hw._UnixHandler(socket_path))
+            text = opener.open(req, timeout=timeout).read().decode("utf-8", errors="replace")
+        else:
+            text = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code} from hestia at this path (the listener is there; the path is not MCP's)"
+    except Exception as e:  # no listener, refused, timed out: all are "not shown to answer"
+        return False, f"no answer: {type(e).__name__}: {e}"
+    reply = hw._parse(text)
+    if isinstance(reply.get("result"), dict) and reply["result"].get("protocolVersion"):
+        return True, ""
+    return False, f"answered, but not as MCP initialize: {text[:120]!r}"
+
+
+LAW_ROW = "hestia's law (the shared engine its gate client imports)"
+LAW_SAME_ROW = "hestia's law is the installed one (not a stale copy)"
+ENDPOINT_ROW = "hestia's endpoint is named for that law's gate (configured; the next row tries it)"
+ENDPOINT_ANSWERS_ROW = "hestia answers MCP at that endpoint (asked by this check, not as the being)"
+GATE_AS_BEING_ROW = "hestia answers the being's gate with its own member's policy"
 WAKE_DOOR_ROW = "its wake door (a waker of another account leaves a file there)"
+#: What systemd's ExecStart reads specially besides space: specifiers, variables, quotes and escapes.
+UNIT_SPECIAL = "%$\"'\\"
+PENDING_ROW = "the pending set (written by the beat and by the machine's waker)"
+NO_BODY = "(none on this machine: --no-body says it has no cortex and no voice)"
 
 
-def make_door(lay: dict, chown=os.chown) -> str:
+def make_door(lay: dict, chown=os.lchown) -> str:
     """Make the wake door and open the way to it: each directory from the home down gets group traverse, and the
     door itself is setgid and group-writable. Made here, not by the path unit, because the unit cannot open a
     parent that already exists closed (nomad on #879)."""
-    home, door = Path(lay["home"]), Path(lay["wake_door"])
-    chain = [d for d in reversed(door.parents) if d != home and home in d.parents] + [door]
+    return _open_to_group(lay, lay["wake_door"], chown)
+
+
+def make_pending(lay: dict, chown=os.lchown) -> str:
+    """Make the pending set's directory on a machine with no body, as the door is made, and its lock file.
+
+    The lock is opened for append by every writer (arousal._locked) and never replaced, so whoever made it
+    first would own it: made by a waker under the usual umask, the beat could not open it. It is made here, the
+    being's and group-writable. The set itself is replaced whole on every write, so it is its last writer's
+    file, in the being's group because the directory is setgid: the other side reads it through the group
+    unless the writer's umask hides its files from its group (077)."""
+    d = _open_to_group(lay, lay["pending_dir"], chown)
+    lock = lay["pending_events"] + ".lock"
+    _refuse_links(lay["home"], lock)
+    fd = _open_regular(lock, os.O_WRONLY | os.O_CREAT, 0o660)
+    try:
+        os.fchmod(fd, 0o660)
+    finally:
+        os.close(fd)
+    chown(lock, lay["uid"], lay["uid"])
+    return d
+
+
+# install runs as root and writes in the being's home, where the being (and, below the door, every seat in its
+# group) can plant a symlink. Nothing here follows one: a link anywhere between the home and the file is refused,
+# a file is opened O_NOFOLLOW and must be regular, modes are set on the open descriptor, and the default chown is
+# lchown, so a link swapped in after the check is the only thing that changes hands (sprout on #904).
+def _refuse_links(home: str, path: str) -> None:
+    h, p = Path(home), Path(path)
+    for d in [d for d in reversed(p.parents) if _below_home(h, d)] + [p]:
+        if os.path.islink(d):
+            raise SystemExit(f"{d} is a symlink; install does not follow one in the being's home. Remove it and run again")
+
+
+def _below_home(home: Path, d: Path) -> bool:
+    return d != home and home in d.parents
+
+
+def _open_regular(path: str, flags: int, mode: int) -> int:
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SystemExit(f"{path} is not a regular file; install does not write through it")
+    return fd
+
+
+def _chmod_dir(d: Path, mode_of) -> None:
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(fd, mode_of(os.fstat(fd).st_mode & 0o7777))
+    finally:
+        os.close(fd)
+
+
+def _open_to_group(lay: dict, target: str, chown) -> str:
+    home, door = Path(lay["home"]), Path(target)
+    _refuse_links(lay["home"], target)
+    chain = [d for d in reversed(door.parents) if _below_home(home, d)] + [door]
     for d in chain:
         fresh = not d.exists()
         d.mkdir(exist_ok=True)
         if fresh:
             chown(d, lay["uid"], lay["uid"])
-        os.chmod(d, 0o2770 if d == door else (os.stat(d).st_mode & 0o7777) | 0o050)
+        _chmod_dir(d, (lambda m: 0o2770) if d == door else (lambda m: m | 0o050))
     return str(door)
 
 
-def install(files: Dict[str, str], lay: dict, chown=os.chown) -> List[str]:
+def install(files: Dict[str, str], lay: dict, chown=os.lchown) -> List[str]:
     """Write the rendered files: the being's under its home and owned by it, the slice drop-in root's."""
     did = []
     for path, text in files.items():
         mine = path.startswith(lay["home"] + os.sep)
         p = Path(path)
+        if mine:
+            _refuse_links(lay["home"], path)
         made = [d for d in reversed(p.parents) if not d.exists()]
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
-        os.chmod(p, 0o644)
+        fd = _open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(fd, 0o644)
+            f.write(text)
         if mine:
             for d in made + [p]:
                 chown(d, lay["uid"], lay["uid"])
         did.append(path)
     did.append(make_door(lay, chown))
+    if lay["pending_dir"]:
+        did.append(make_pending(lay, chown))
     return did
+
+
+NO_BODY_DIR = ("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes. "
+               "On a machine with no cortex and no voice, say so with --no-body")
+
+
+def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
+    """What differs on a machine that is not the first one. The cutover takes the same ones (entity_cutover.py)."""
+    ap.add_argument("--hestia-shared", default="", metavar="DIR",
+                    help="the published copy of hestia's installed shared law the being imports "
+                         "(publish_hestia_shared.py; its <root>/current), written to the units as HESTIA_SHARED_DIR")
+    ap.add_argument("--hestia-endpoint", default="", metavar="URL",
+                    help=f"the URL of hestia's endpoint, written to the units as HESTIA_ENDPOINT for hestia's own "
+                         f"gate (with --hestia-socket use http://; only its path is used); "
+                         f"hestia's default is {HESTIA_ENDPOINT}")
+    ap.add_argument("--no-body", action="store_true",
+                    help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
+    ap.add_argument("--pending-events", default="", metavar="PATH",
+                    help="the pending set the beat and the machine's waker share (default: in the body directory; "
+                         "with --no-body, <home>/.local/state/sage/pending/pending_events.json, made by install)")
+    ap.add_argument("--python", default="", help=f"the interpreter the being's units run (default {PYTHON})")
+    ap.add_argument("--beat-arg", action="append", default=[], metavar="ARG",
+                    help=f"one argument of the beat, in place of `{' '.join(BEAT_ARGS)}` (repeatable, in order; "
+                         "written with `=` because it starts with dashes: --beat-arg=--max-steps --beat-arg=0)")
+    ap.add_argument("--beat-timeout", default="", metavar="SECONDS",
+                    help=f"how long one beat may run before systemd kills it: whole seconds, or `infinity` for a "
+                         f"machine whose beats are not bounded (default {BEAT_TIMEOUT_S})")
+    ap.add_argument("--cap", action="append", default=[], metavar="UNIT=HIGH:MAX",
+                    help=f"this machine's measured MemoryHigh and MemoryMax for one unit, in MiB (repeatable; "
+                         f"units: {', '.join(CAPS)})")
+
+
+def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
+    """(those arguments as layout()'s keywords, "") or ({}, why one of them is refused)."""
+    if a.no_body and (a.body_dir or a.speak_socket):
+        return {}, ("--no-body says this machine has no cortex and no voice; it cannot be given with --body-dir "
+                    "(or SAGE_BODY_DIR) or --speak-socket")
+    try:
+        caps = parse_caps(a.cap)
+    except ValueError as e:
+        return {}, f"refused: {e}"
+    # systemd's ExecStart splits on space, expands % and $, and reads quotes and backslashes: any of those would
+    # render to something other than the argument given.
+    # A ";" standing alone is systemd's command separator: in a oneshot unit it ends the beat's command line and
+    # starts a second command. One inside an argument ("a;b") is an ordinary character and stays allowed.
+    if any(not s or s == ";" or s.split() != [s] or any(c in s for c in UNIT_SPECIAL) for s in a.beat_arg):
+        return {}, (f"refused: a --beat-arg is one argument with no space and none of {UNIT_SPECIAL} in it, and not "
+                    "a \";\" on its own (systemd would start a second command there); give each its own "
+                    "--beat-arg=")
+    for flag, val in (("--python", a.python), ("--pending-events", a.pending_events)):
+        if val and (not os.path.isabs(val) or val.split() != [val] or any(c in val for c in UNIT_SPECIAL)):
+            return {}, f"refused: {flag} {val!r} must be an absolute path with no space and none of {UNIT_SPECIAL}"
+    if a.beat_timeout and a.beat_timeout != "infinity" and not (a.beat_timeout.isascii() and a.beat_timeout.isdigit()
+                                                                 and int(a.beat_timeout) > 0):
+        return {}, f"refused: --beat-timeout {a.beat_timeout!r} must be a whole number of seconds above 0, or `infinity`"
+    if a.hestia_shared and (not os.path.isabs(a.hestia_shared) or a.hestia_shared.split() != [a.hestia_shared]
+                            or any(c in a.hestia_shared for c in UNIT_SPECIAL)):
+        return {}, (f"refused: --hestia-shared {a.hestia_shared!r} must be an absolute path with no space and none "
+                    f"of {UNIT_SPECIAL}")
+    if a.hestia_endpoint:
+        try:
+            endpoint = urlparse(a.hestia_endpoint)
+            port = endpoint.port             # parsing the authority alone does not validate a port's spelling
+            valid = bool(endpoint.hostname) and (port is None or 0 <= port <= 65535)
+        except ValueError:
+            valid = False
+        if (not valid or not a.hestia_endpoint.startswith(("http://", "https://"))
+                or a.hestia_endpoint.split() != [a.hestia_endpoint]
+                or any(c in a.hestia_endpoint for c in UNIT_SPECIAL)):
+            return {}, (f"refused: --hestia-endpoint {a.hestia_endpoint!r} must be an http(s) URL with a host and "
+                        f"a valid port when given, no space and none of {UNIT_SPECIAL}")
+        if a.hestia_socket and endpoint.scheme != "http":
+            return {}, "refused: --hestia-endpoint must use http:// with --hestia-socket (the Unix transport does not use TLS)"
+    return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
+            "pending_events": a.pending_events, "beat_timeout": a.beat_timeout,
+            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint}, ""
 
 
 def main(argv=None) -> int:
@@ -324,8 +651,13 @@ def main(argv=None) -> int:
     ap.add_argument("--alias", default="", help="with `check`, before the account is made: answer for the account "
                                                  "the setup script would create for this alias")
     ap.add_argument("--registry", default=str(ea.REGISTRY))
+    add_machine_arguments(ap)
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
+    facts, refused = machine_facts(a)
+    if refused:
+        print(refused, file=sys.stderr)
+        return 2
     lct = ea.instance_lct(a.instance)
     acct = ea.find_account(lct)
     if acct is None and a.verb == "check" and a.alias and lct:
@@ -344,11 +676,11 @@ def main(argv=None) -> int:
     if acct is None:
         print(f"no account is made for {lct or a.instance} yet: run setup_entity_user.sh first", file=sys.stderr)
         return 2
-    if not a.body_dir:
-        print("--body-dir is required (or SAGE_BODY_DIR): the directory the machine's cortex writes", file=sys.stderr)
+    if not a.body_dir and not a.no_body:
+        print(NO_BODY_DIR, file=sys.stderr)
         return 2
     lay = layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, a.model_url, a.membot_dir,
-                 seat_uids=a.seat_uid, speak_socket=a.speak_socket)
+                 seat_uids=a.seat_uid, speak_socket=a.speak_socket, **facts)
     if a.verb == "check":
         rows = readiness(lay)
         print(describe(rows))

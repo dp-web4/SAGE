@@ -944,11 +944,32 @@ EMPTY_THINKING_NAME_MIN_CHARS = 4000
 # drafted", it was read, then journaled as "Results confirmed ... (exit code 0)" and stored as
 # remember #7968 -- the script had exited 1 at the seat 4 min earlier. legion-being's drafts
 # (smallest 7,203 chars) clear the size bar unaided, so size alone decides.
+# A REPEATED LINE IS NOT A DRAFT EITHER (2026-11-30). Size was counted with repeats in it. cbp-being
+# 19:43Z: a `length` cut of 7,880 chars was a premise list, then "The last run ... printed:" and
+# ~95 alternating `"Predicted: 0.0000000000000000"` / `"Predicted: 1.0000000000000000"` lines no
+# run ever printed (the script has no such print). Named as "what you drafted", it was read, and
+# the next say answered the seat's "what is the last line that run prints?" with that invented
+# line. Each distinct line once, it is 392 chars. Of the instance's 73 kept files at or over the
+# bar that day, 15 fall under it once repeated lines are dropped. So the bar is measured on the
+# distinct lines (first occurrence each, in order): a real draft repeats few whole lines.
+def _distinct_line_chars(text: str) -> int:
+    seen, total = set(), 0
+    for line in text.splitlines():
+        key = line.strip()
+        if key and key not in seen:
+            seen.add(key)
+            total += len(line) + 1
+    return total
+
+
 def empty_thinking_worth_naming(raw: dict, thinking: str) -> bool:
     """Whether the stopped-thinking nudge should point the being at its kept thinking:
-    only when the returned text is long enough to hold a draft. `raw` is unused, kept for
-    the call signature (a `length` cut with little text returned is a restatement)."""
-    return len(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
+    only when the returned text, each distinct line counted once, is long enough to hold a
+    draft. `raw` is unused, kept for the call signature (a `length` cut with little text
+    returned is a restatement; one that loops on a line is a loop, not a draft)."""
+    if len(thinking) < EMPTY_THINKING_NAME_MIN_CHARS:
+        return False
+    return _distinct_line_chars(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
 
 
 def keep_empty_thinking(root: Optional[str], raw: dict, msg: dict) -> Optional[str]:
@@ -1538,6 +1559,80 @@ SERVER_CUT_RATIO = 0.75
 _TAIL_USER = "user"
 
 
+# A REPLY THAT RAN TO THE OUTPUT CAP REPEATING ITSELF (SAGE #275, pub 11-08..11-21). `looped` names identical
+# CALLS repeated; a generate that degenerates into one phrase until num_predict stops it set nothing. 19 such
+# cuts on pub-being in ten days (2-5 a day, 4-9% of beats), 17 of them one physical line, so a line count misses
+# them: 6 distinct words in 335; 11 in 998; 159 distinct word 8-grams in 1,518. Judged only on a reply the cap
+# cut, on the share of distinct 8-word sequences in its tail: prose and code sit near 1.0, these at 0.02-0.11.
+REPEAT_TAIL_WORDS = 600
+REPEAT_MIN_WORDS = 200
+REPEAT_DISTINCT_BELOW = 0.3
+
+
+def repeat_loop(text: str) -> Optional[dict]:
+    """{"words", "tail_ngrams", "distinct"} when `text`'s tail is mostly repeated 8-word sequences, else None."""
+    import re as _re
+    words = _re.findall(r"\w+", text or "")
+    if len(words) < REPEAT_MIN_WORDS:
+        return None
+    tail = [w.lower() for w in words[-REPEAT_TAIL_WORDS:]]
+    grams = [tuple(tail[i:i + 8]) for i in range(len(tail) - 7)]
+    if not grams:
+        return None
+    distinct = len(set(grams))
+    if distinct / len(grams) >= REPEAT_DISTINCT_BELOW:
+        return None
+    return {"words": len(words), "tail_ngrams": len(grams), "distinct": distinct}
+
+
+# THE ARGUMENT NAMES, RESTATED WHERE THE TEMPLATE DROPS THE SCHEMAS (#275 option b, pub 2026-11-29). On a
+# `tools_on_last_user_only` template (ollama's llama3.1) a prompt that ends in a tool result carries no tool
+# schemas at all, so from the second call of a phase the model names arguments from memory. Measured on
+# pub-being 11-10..11-19 (argument-shape failures only): memory_edit 0/6 at step 0 vs 212/465 at steps 1+, say
+# 0/27 vs 56/139; 25 of the say failures came right after a peer_ask and sent peer_ask's `body` (10-21 first
+# call 1.9% vs later 28.7%). Re-sending the schemas costs ~4.3k tokens a step; one line of names costs a few
+# hundred. Required names first, then optional ones; the two-mode verb says which names go together.
+_ARG_HINTS = {
+    "memory_edit": "path, new, and EITHER old (exact text) OR start_line and end_line",
+}
+
+
+def arg_reminder(tools) -> str:
+    """One compact line per offered verb: `name(required; optional: …)`. Empty when there are no tools."""
+    parts = []
+    for t in tools or []:
+        f = (t or {}).get("function") or {}
+        name = f.get("name")
+        if not name:
+            continue
+        if name in _ARG_HINTS:
+            parts.append(f"{name}({_ARG_HINTS[name]})")
+            continue
+        params = f.get("parameters") or {}
+        req = list(params.get("required") or [])
+        opt = [k for k in (params.get("properties") or {}) if k not in req]
+        sig = ", ".join(req) + (("; optional: " if req else "optional: ") + ", ".join(opt) if opt else "")
+        parts.append(f"{name}({sig})")
+    if not parts:
+        return ""
+    return ("[Tool argument names, restated because the full tool descriptions are not shown after a tool "
+            "result: " + " · ".join(parts) + "]")
+
+
+def _wants_arg_reminder(client) -> bool:
+    """Per instance, opt-out: instance.json `post_tool_arg_reminder: false` turns it off."""
+    root = getattr(client, "memory_root", None)
+    if not root:
+        return True
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        cfg = _json.loads((_P(root) / "instance.json").read_text())
+        return cfg.get("post_tool_arg_reminder", True) is not False
+    except Exception:
+        return True
+
+
 def _tail_kind(llm, msgs) -> Optional[str]:
     """None for a template whose prompt has the same parts whatever comes last (one anchor, as
     before); else whether the last message is a user turn (tools sent) or not (tools dropped)."""
@@ -1892,6 +1987,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
     except Exception:
         reserve = _ANSWER_RESERVE
     tools = tools if tools is not None else ollama_tools()
+    _reminder = (arg_reminder(tools) if getattr(llm, "tools_on_last_user_only", False)
+                 and _wants_arg_reminder(client) else "")
     # THE SCHEMAS THIS TURN ACTUALLY SENDS (#490). Step 1's preflight used _UNCOUNTED_CHARS, a constant
     # set when the schemas were ~11,700 chars; by 2026-10-19 the 35 verbs measured 26,649 (full) and
     # 17,781 (brief), so the preflight under-counted step 1 by up to ~4.9k tokens -- the direction the
@@ -2061,6 +2158,10 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
             compacted.append({"step": len(thoughts), "elisions": len(_elided),
                               "chars": sum(e["chars"] for e in _elided),
                               "after": convo_composition(msgs)})
+        # After compaction, so the line is never elided and the window arithmetic below counts it.
+        if (act_form == "tools" and _reminder and _tail_kind(llm, msgs) == "after_turn"
+                and msgs and msgs[-1].get("role") == "tool"):
+            msgs[-1] = {**msgs[-1], "content": f"{msgs[-1].get('content', '')}\n\n{_reminder}"}
         try:
             _ctx = int(getattr(llm, "num_ctx", None) or 0)
         except (TypeError, ValueError):
@@ -2369,6 +2470,13 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
         # would break every caller that compares the entry exactly
         if compacted and compacted[-1]["step"] == len(thoughts) - 1:
             entry["compacted"] = compacted[-1]
+        if raw.get("done_reason") == "length":
+            _rep = repeat_loop(" ".join([str(resp.get("content") or "")] + [
+                json.dumps(c["function"].get("arguments"), default=str)
+                for c in (resp.get("tool_calls") or [])
+                if isinstance(c, dict) and isinstance(c.get("function"), dict)]))
+            if _rep:
+                entry["repeat_loop"] = _rep
         # WHAT WAS SENT, IN THE PREFLIGHT'S OWN UNITS (#582 part 2). Beside the server's count of the same
         # prompt it is a measured chars-per-token for this model on this being's real seed, which the next
         # beat's preflight calibrates from (heartbeat.measured_preflight_cpt). The phase's first generate

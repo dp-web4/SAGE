@@ -115,6 +115,95 @@ def test_without_an_account_or_an_operator_the_command_stops_first(tmp_path, cap
     assert "setup_entity_user.sh first" in capsys.readouterr().err
 
 
+# The cutover takes the machine arguments entity_units.py takes (#899) and hands them on. With none given, the
+# units it would install and every line it prints are what they were: both digests were taken from that code.
+_FIXED = PW("widget-01", 3000, "", "/home/widget-01")
+_UNITS_BEFORE = "738f2809723873b618de2284c709bb76d7853b787b226cfe103f1ae9b8266fa1"
+_PLAN_BEFORE = "fab95369974c23985f7631b149686f5bb0275d56d9d9974261310e97e76d2f1d"
+_OLD = ["--hestia-socket", "/run/hestia/h.sock", "--operator", "op", "--stop", "sage-heartbeat.timer",
+        "--stop", "sage-daemon.service", "--grant-moved", "--record-still-in-home"]
+
+
+def _main(monkeypatch, capsys, tmp_path, *argv):
+    """The command against a stand-in account and operator; (exit code, stdout, stderr, the layout it built)."""
+    import pwd
+    import socket
+    lays = []
+    old = tmp_path / "instance"
+    old.mkdir(exist_ok=True)
+    monkeypatch.setattr(ec.ea, "instance_lct", lambda instance: "lct:widget")
+    monkeypatch.setattr(ec.ea, "find_account", lambda lct: _FIXED)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid")(2002, 2002))
+    monkeypatch.setattr(socket, "gethostname", lambda: "host")
+    monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
+    monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
+    monkeypatch.chdir(tmp_path)
+    rc = ec.main(["--instance", "instance", "--member", "widget-being", "--model", "some-model:4b", *_OLD, *argv])
+    said = capsys.readouterr()
+    return rc, said.out.replace(str(tmp_path), "<tmp>"), said.err, (lays or [None])[0]
+
+
+def test_with_no_new_argument_the_units_and_the_plan_are_byte_for_byte_what_they_were(tmp_path, monkeypatch, capsys):
+    import hashlib
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--body-dir", "/var/lib/sage/body",
+                              "--speak-socket", "/var/lib/sage/body/speak.sock")
+    assert rc == 0 and not err and "Dry run: nothing changed" in out
+    text = "".join(f"### {p}\n{t}" for p, t in eu.render(lay).items())
+    assert len(text) == 6019 and hashlib.sha256(text.encode()).hexdigest() == _UNITS_BEFORE
+    assert hashlib.sha256(out.encode()).hexdigest() == _PLAN_BEFORE, out
+    assert "SAGE_PENDING_EVENTS" not in out and not lay["pending_dir"]        # a body's directory holds its set
+
+
+def test_a_machine_with_no_body_can_plan_a_cutover_and_its_facts_reach_the_units(tmp_path, monkeypatch, capsys):
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", "--python", "/srv/env/bin/python",
+                              "--beat-arg=--max-steps", "--beat-arg=0", "--cap", "sage-heartbeat=14000:16000")
+    assert rc == 0 and not err and "Dry run: nothing changed" in out
+    files = eu.render(lay)
+    beat = files["/home/widget-01/.config/systemd/user/sage-heartbeat.service"]
+    assert "ExecStart=/srv/env/bin/python -m sage.gateway.heartbeat " in beat and beat.count("--max-steps 0\n") == 1
+    assert "MemoryHigh=14000M\nMemoryMax=16000M\n" in beat and "--max-steps 8" not in beat
+    said = files[lay["env_file"]]
+    assert "SAGE_BODY_DIR" not in said and "SAGE_SPEAK_SOCKET" not in said
+    # One pending set, said twice: in the being's settings, and to the operator for the wakers' side.
+    pending = "/home/widget-01/.local/state/sage/pending/pending_events.json"
+    assert f"SAGE_PENDING_EVENTS={pending}\n" in said
+    assert f"SAGE_PENDING_EVENTS={pending}\n" in out and "SAGE_WAKE_DOOR=/home/widget-01/.local/state/sage/wake\n" in out
+    assert lay["seat_uids"] == [2002]                                         # the operator is the waker asked about
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", "--pending-events", "/srv/sage/pending_events.json")
+    assert rc == 0 and "SAGE_PENDING_EVENTS=/srv/sage/pending_events.json\n" in out and not lay["pending_dir"]
+
+
+def test_a_body_is_named_or_said_absent_and_a_wrong_machine_argument_stops_the_command(tmp_path, monkeypatch, capsys):
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path)
+    assert rc == 2 and "--body-dir is required" in err and "--no-body" in err and "SAGE_BODY_DIR" not in err
+    assert not out and lay is None
+    for bad, why in ((["--no-body", "--body-dir", "/b"], "cannot be given with"),
+                     (["--no-body", "--speak-socket", "/b/speak.sock"], "cannot be given with"),
+                     (["--body-dir", "/b", "--cap", "membot=500:400"], "not above MemoryMax"),
+                     (["--body-dir", "/b", "--beat-arg=--max-steps 0"], "one argument"),
+                     (["--body-dir", "/b", "--beat-arg=--max-steps", "--beat-arg=0", "--beat-arg=;",
+                       "--beat-arg=/bin/true"], "second command"),
+                     (["--body-dir", "/b", "--python", "python3"], "absolute path"),
+                     (["--no-body", "--pending-events", "pending.json"], "absolute path")):
+        rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, *bad)
+        assert rc == 2 and why in err and not out and lay is None, bad
+
+
+def test_the_pending_set_install_makes_is_not_held_against_the_cutover_and_a_named_one_is(tmp_path):
+    acct = PW("widget-01", 3000, "", str(tmp_path / "home" / "widget-01"))
+    old = tmp_path / "instance"
+    old.mkdir()
+    lay = eu.layout(acct, "widget-being", "m:4b", "", code=str(tmp_path / "opt"), machine="host", seat_uids=[2002],
+                    no_body=True)
+    pending = [r for r in eu.readiness(lay) if r["what"] == eu.PENDING_ROW]
+    assert len(pending) == 2 and not any(r["ok"] for r in pending)           # the being, and the waker: not made yet
+    assert ec.refusals(lay, str(old), pending, "inactive", True, True) == []
+    named = eu.layout(acct, "widget-being", "m:4b", "", code=str(tmp_path / "opt"), machine="host", seat_uids=[2002],
+                      no_body=True, pending_events=str(tmp_path / "shared" / "pending_events.json"))
+    why = ec.refusals(named, str(old), [r for r in eu.readiness(named) if r["what"] == eu.PENDING_ROW], "inactive", True, True)
+    assert len(why) == 2 and all(str(tmp_path / "shared") in w for w in why)  # the operator's to make: held
+
+
 def test_a_beat_that_started_after_the_first_check_stops_the_cutover_before_anything_moves(tmp_path):
     """nomad on #878: a timer can fire between the check and the stop. The second check is a step, so its failure
     puts the stops back and nothing has been moved."""
@@ -132,3 +221,18 @@ def test_a_beat_that_started_after_the_first_check_stops_the_cutover_before_anyt
     assert ec.run_steps(todo, run, say=lambda s: None) == "confirm no beat started in the meantime"
     assert not any(c.startswith(("mv ", "chown ", "ln ")) for c in ran)
     assert ran[-1] == "systemctl --user -M op@ start " + " ".join(STOP)
+
+
+def test_a_second_machines_model_server_and_seats_reach_the_units(tmp_path, monkeypatch, capsys):
+    """Without them the cutover installed units that call the default port and admit only the operator's uid."""
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body")
+    assert rc in (0, 1) and lay["model_url"] == "http://127.0.0.1:11434" and lay["seat_uids"] == [2002]
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", "--model-url", "http://127.0.0.1:11435",
+                              "--seat-uid", "2003", "--seat-uid", "2004")
+    assert rc in (0, 1) and lay["model_url"] == "http://127.0.0.1:11435" and lay["seat_uids"] == [2002, 2003, 2004]
+    assert any("OLLAMA_HOST=http://127.0.0.1:11435\n" in text for text in eu.render(lay).values())
+    for bad, why in ((["--model-url", "127.0.0.1:11435"], "http(s) URL"),
+                     (["--model-url", "http://h/$x"], "http(s) URL"),
+                     (["--seat-uid", "0"], "root is not a seat")):
+        rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", *bad)
+        assert rc == 2 and why in err and not out and lay is None, bad

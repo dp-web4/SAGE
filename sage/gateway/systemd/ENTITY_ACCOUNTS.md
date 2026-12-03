@@ -23,6 +23,11 @@ This slice only makes the account. Nothing runs as it yet: the being's beats and
 - **Registry.** `/etc/sage/entities.json`, root-owned and world-readable: LCT, digest, name, uid, state.
 - **hestia's caller map** (optional, `--hestia-home` with `--member`): the uid is added to
   `<hestia home>/caller-uids.json`, so a unix-socket caller of that uid can connect only as that member.
+  **hestia must not run as a sandboxed `systemd --user` unit** for this to work (hestia #1784). A user manager can
+  only apply `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=` or `ReadWritePaths=` inside a user namespace where
+  only the owner's uid is mapped, so every other account reaches the socket as uid 65534 and is refused
+  `hestia.caller.unmapped`, map or no map. Run it as a system unit with `User=<operator>` (the same sandbox works
+  there), as Sprout does since 2026-12-03. The beat reads the daemon's log and unit from whichever manager has it.
 - **What the group grants.** Beyond read on the home, the entity's own units open two places to its group: the
   wake door and the seat runner's socket. So the reader is also the account that can wake the being and hand
   it approved runs. A process has a new group only if it started after the change: a long-running user manager
@@ -92,7 +97,12 @@ environment cannot stay in the operator's home either:
     sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --apply    # /opt/sage/membot/<commit>, and current -> it
     bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --verify
     sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --rollback
+    sudo bash sage/gateway/systemd/deploy_membot.sh --prune [--apply]                   # drop copies nothing points at
 
+- Every deploy leaves a whole copy behind, environment included. `--prune` lists, and with `--apply` removes,
+  every copy that neither `current` nor `previous` ends at, and any unfinished one. Those two are always kept,
+  so `--rollback` still works afterwards. It touches only directories a deploy makes (twelve hex digits), never
+  a link, and does nothing when there is no `current` to judge by.
 - It copies the tracked files of one commit, and the checkout's virtual environment (`venv/` or `.venv/`, or
   `--venv <dir>`) as `.venv/`. The environment is copied, not rebuilt: nothing is downloaded or installed as
   root. It is a build, so `--verify` compares the tracked files with the commit and, for the environment, checks
@@ -119,6 +129,60 @@ is refused, and what would fix that. File reach is computed for the account's ui
 named-user ACL entry where the mode bits refuse, so the answer is the being's and not the operator's. Exit 1
 while anything is blocked. Before the account exists, add `--alias <name>` and it answers for the account the
 setup script would make.
+
+### A machine that is not the first one
+
+The defaults are the first machine's measurements and layout. A second machine's facts are arguments to
+`check`, `render` and `install`, so none of them is edited into the code; with none given, every line is as before.
+
+- `--no-body`: the machine has no cortex and no voice. No body directory or speak socket is named or checked;
+  the check prints the two lines as `(none on this machine: ...)`, so the body reads as declared absent, not
+  forgotten. It cannot be combined with `--body-dir` (or `SAGE_BODY_DIR`) or `--speak-socket`, and one of
+  `--body-dir` and `--no-body` must be given.
+- `--python <path>`: the interpreter the beat, the wake door and the seat runner run, and the one "the
+  interpreter" line checks. The memory server keeps its own environment's.
+- `--beat-arg=<arg>` (repeatable, in order): the beat's arguments after member, model and instance, in place of
+  `--max-steps 8`. Written with `=`, one argument each, because they start with dashes:
+  `--beat-arg=--max-steps --beat-arg=0`.
+- `--beat-timeout <seconds|infinity>`: how long one beat may run before systemd kills it, in place of 1500. A
+  machine that runs its beats without a step cap gives `infinity`, or a beat past 25 minutes dies mid-work; the
+  beat is then told of no bound (`SAGE_BEAT_TIMEOUT_S` is left out). Unset is not neutral everywhere:
+  `activity.py` then falls back to 1500+90 s, so the state display reads "rest" during any one phase longer than
+  about 26 minutes while the beat is still awake. That is what such a machine shows today, not a regression.
+- `--cap <unit>=<high>:<max>` (repeatable; MiB; `sage-heartbeat`, `sage-daemon`, `membot`): that unit's measured
+  `MemoryHigh` and `MemoryMax`. The slice cap is summed again from the result. A beat that peaks above its
+  `MemoryMax` is killed, so measure first: one machine's beat peaked at a median 2.8 GB with spikes to 13.2 GB
+  (n=89, page cache included), far above the default 1200M.
+
+`install` runs as root over the being's home, and is run again whenever a cap or argument changes. It follows no
+symlink there: a link on any directory between the home and a file it writes (a unit, `entity.conf`, the door,
+the pending directory or its lock) stops it with the link's path. It opens each file without following a link,
+writes only a regular file, and sets owner and mode on what it opened. Remove the link and run it again.
+
+With `--no-body` the units set no `SAGE_BODY_DIR`, as the beat's unit on such a machine does today. The beat
+then looks for a body under its own `~/.sprout`: nothing in `body.py` creates that directory, and with no cortex
+nothing writes a reading there. Its pending set is a different matter. It defaults to
+`~/.sprout/pending_events.json`, and every beat creates that directory when it claims the set. Under the being's
+own account that is the being's `~`, while a waker of another account still writes the operator's: two sets,
+and events written to one are never read.
+
+So with `--no-body` the units name one set, beside the wake door:
+`<home>/.local/state/sage/pending/pending_events.json`. `render` writes it into the environment file as
+`SAGE_PENDING_EVENTS`. `install` makes the directory as it makes the door (the being's, mode `2770`, group
+traverse on each directory above it) and the set's lock file in it (the being's, `0660`), so that no waker's
+umask decides who can open the lock. `check` holds a row for the directory for the being's uid and one for each
+`--seat-uid` as a member of the being's group; both are blocked until `install` has run. The waker's side is
+given the same path (see "Waking a being that runs as its own account").
+
+`--pending-events PATH` names another place instead. Then nothing is made: the directory, a lock file both
+accounts can open, and both accounts' reach are the operator's to arrange, and the same two rows ask about it.
+
+Two limits on such a machine:
+- A waker whose umask hides its files from its group (`077`) writes a set the beat cannot read, and the beat
+  reads an unreadable set as an empty one. The usual `022` or `002` is fine.
+- The wake marker (`beat_wake.json`, who woke this beat) is read from the body's directory, which is still each
+  account's own `~/.sprout` here. A waker of another account writes one the beat never sees, so the beat's
+  record says it was woken by its timer. The event itself is in the pending set and is not lost.
 
 ## The body's directory
 
@@ -191,7 +255,9 @@ If no gap comes, start the feeder and resume anyway, and change nothing.
 `install` writes, owned by the account, `~/.config/sage/entity.conf` (the settings its units share) and its user
 units (beat, timer, daemon, memory server) under `~/.config/systemd/user`. As root's file it writes the cap on
 `user-<uid>.slice`, which is the sum of the units' measured caps. It does not enable linger, move the being's
-files, or stop the operator's units.
+files, or stop the operator's units. `render` and `install` take the same machine arguments as the check
+(`--no-body`, `--python`, `--beat-arg=`, `--cap`, `--pending-events`; see "A machine that is not the first
+one"). With `--no-body`, `install` also makes the pending set's directory.
 
 Undo: delete the files it printed, then `sudo systemctl daemon-reload`.
 
@@ -214,6 +280,19 @@ found running stops the cutover before anything has moved.
 What undo does not restore: every file comes back owned by the operator's uid and primary group, so a file
 that had another owner before the cutover loses it, and the group-write bit the cutover added stays. The unit
 files written into the being's home stay too; nothing starts them.
+
+On a machine that is not the first one, the cutover takes the machine arguments the check takes, and the units
+it installs are the ones `render` prints for them: `--no-body` in place of `--body-dir` (one of the two must be
+given), `--python`, `--beat-arg=`, `--cap` and `--pending-events`. With none given, the plan and the units are
+as before.
+
+    sudo python3 sage/gateway/entity_cutover.py --instance sage/instances/<being> --member <id> --model <model> \
+        --no-body --python <path> --cap sage-heartbeat=<high>:<max> --hestia-socket <path> --operator <you> --stop sage-heartbeat.timer ...
+
+With `--no-body` the plan ends with the two settings the operator's wakers need afterwards (`SAGE_WAKE_DOOR`
+and `SAGE_PENDING_EVENTS`), and the pending set's rows do not hold the cutover back when the set is the one
+`install` makes. After `--undo`, take both settings away from the wakers again: they would knock on a door
+nothing watches and write a set the operator's beat does not read.
 
 ## Seat-approved runs execute as the account
 
@@ -271,6 +350,12 @@ runs `sage.gateway.wake_door`, which empties the door and starts a beat, or queu
 A knock carries no words, sender or authority. What happened is recorded in the pending set as before. The
 being's units are given `SAGE_PENDING_EVENTS=<body dir>/pending_events.json`; give the machine's side the same
 value, or the two keep separate sets and events written to one are never read. Its default is unchanged.
+
+On a machine with no body (`--no-body`) there is no body directory to hold it. The being's units are given
+`SAGE_PENDING_EVENTS=<home>/.local/state/sage/pending/pending_events.json`, a directory beside the door that
+`install` makes and opens to the being's group the same way. Give the machine's side that value together with
+`SAGE_WAKE_DOOR`: one without the other either wakes a beat that finds nothing or records an event no beat is
+woken for. The cutover's dry run prints both lines.
 
 The door is made by `install`, with group traverse on each directory from the home down to it. The being's
 side removes everything it finds there, not only knocks, so a stray file cannot keep it firing. If the watcher

@@ -136,6 +136,14 @@ def raising_num_ctx(model: str, instance_root) -> int:
         return 8192
 
 
+def _RAISING_IMAGE_REFUSAL():
+    """A raising session is not a heartbeat: a picture read here is never attached to a beat
+    (heartbeat.looked_file_paths reads only the previous BEAT's record), so memory_read must not
+    promise it (SAGE #850 follow-up, 2026-11-30)."""
+    return ("this is a raising session, not a heartbeat, and only a heartbeat's next beat carries a "
+            "picture you read; read it during a beat to see it")
+
+
 class OllamaRaisingSession:
     """
     Raising session for any SAGE instance using OllamaIRP.
@@ -1587,7 +1595,8 @@ RESPONSE STYLE:
                 dispatcher = HestiaF1aDispatcher(
                     _pid, memory_root=str(self.instance.root),
                     publish_fn=make_forum_publisher(_ppd, _pid) if os.path.isdir(_ppd) else None,
-                    worktree=worktree, camera_source=camera_source)
+                    worktree=worktree, camera_source=camera_source,
+                    image_refusal=_RAISING_IMAGE_REFUSAL)
             except Exception as _e:
                 print(f"[tools] real F1a unavailable ({type(_e).__name__}); using reference dispatcher")
                 from sage.gateway.hestia_witness import make_hestia_witness_fn
@@ -1598,7 +1607,8 @@ RESPONSE STYLE:
                 # being sees the same verdict on both dispatchers.
                 dispatcher = ReferenceF1aDispatcher(
                     memory_root=str(self.instance.root),
-                    witness_fn=make_hestia_witness_fn(f"{getattr(self, 'machine', 'sprout')}-being"))
+                    witness_fn=make_hestia_witness_fn(f"{getattr(self, 'machine', 'sprout')}-being"),
+                    image_refusal=_RAISING_IMAGE_REFUSAL)
             client = BeingGateClient(
                 member_id=f"{getattr(self, 'machine', 'sprout')}-being",
                 identity_path=str(self.instance.identity),
