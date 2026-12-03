@@ -420,6 +420,13 @@ def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
     for bad in ("--beat-arg=50%", "--beat-arg=$HOME", "--beat-arg='x'", '--beat-arg="x"', "--beat-arg=a\\b"):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", bad)
         assert rc == 2 and "one argument" in err and not out, bad
+    # a ";" on its own is systemd's command separator (a second command in a oneshot unit); inside an argument it
+    # is an ordinary character and renders as given
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-arg=--max-steps", "--beat-arg=0",
+                         "--beat-arg=;", "--beat-arg=/bin/true")
+    assert rc == 2 and "second command" in err and not out
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--beat-arg=--note", "--beat-arg=a;b")
+    assert rc == 0 and " --note a;b\n" in out
     for flag, bad in (("--python", "python3"), ("--python", "/opt/my env/python"), ("--python", "/opt/%h/python"),
                       ("--pending-events", "pending.json")):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", flag, bad)

@@ -181,6 +181,8 @@ def test_a_body_is_named_or_said_absent_and_a_wrong_machine_argument_stops_the_c
                      (["--no-body", "--speak-socket", "/b/speak.sock"], "cannot be given with"),
                      (["--body-dir", "/b", "--cap", "membot=500:400"], "not above MemoryMax"),
                      (["--body-dir", "/b", "--beat-arg=--max-steps 0"], "one argument"),
+                     (["--body-dir", "/b", "--beat-arg=--max-steps", "--beat-arg=0", "--beat-arg=;",
+                       "--beat-arg=/bin/true"], "second command"),
                      (["--body-dir", "/b", "--python", "python3"], "absolute path"),
                      (["--no-body", "--pending-events", "pending.json"], "absolute path")):
         rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, *bad)
