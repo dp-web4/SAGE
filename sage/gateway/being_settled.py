@@ -807,6 +807,36 @@ def _copyable(q: str) -> str:
     return f"«{q}»"
 
 
+#: A cut is offered only for a field this short: a longer one would put most of a page into the refusal.
+CAP_CUT_OFFER_MAX = 600
+
+
+def _fitting_cut(val: str, cap: int) -> str:
+    """The head of val that fits cap: up to its last whole sentence when that keeps at least 40% of the cap,
+    else up to its last whole word. "" when nothing sensible fits."""
+    head = val[:cap]
+    if len(val) > cap:
+        ends = [i + 1 for i, ch in enumerate(head) if ch in ".!?" and (i + 1 == len(head) or head[i + 1].isspace())]
+        if ends and ends[-1] >= 0.4 * cap:
+            head = head[:ends[-1]]
+        elif " " in head.strip():
+            head = head[:head.rstrip().rfind(" ")]
+    return head.rstrip().rstrip(",;:—-").rstrip()
+
+
+def cap_refusal(verb: str, field: str, val: str, cap: int) -> str:
+    """The refusal for a field over its cap, with the way through: how much to cut, and a cut of the being's own
+    text that fits, between « and » so it can be copied back. The count alone ("holds at most 200; this is 239")
+    was followed by the SAME over-cap call 64 times in 134 (cbp-being, 10-28..12-02; one beat sent settle with the
+    same 239-character evidence 8 times, its whole explore)."""
+    msg = (f"{field} holds at most {cap} characters; this is {len(val)}, {len(val) - cap} too many. Nothing was "
+           f"changed. Send {verb} again with a shorter {field}")
+    cut = _fitting_cut(val, cap) if cap <= CAP_CUT_OFFER_MAX else ""
+    if cut:
+        return msg + f". This cut of your {field} fits ({len(cut)} characters): {_copyable(cut)}"
+    return msg + "."
+
+
 def _uncopied(q: str) -> str:
     """A question as the being sends it, without the « » a copy from a receipt may carry along."""
     # with the sentence's period, or outer quote marks, carried along too (cbp's re-check of #661): otherwise the
@@ -821,8 +851,8 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
     if err:
         return False, f"cannot change it: {err}. Your seat can look at it. Nothing was changed."
     why = a.get("why", "")[:WHY_MAX_CHARS]
-    if a.get("question"):
-        a = dict(a, question=_uncopied(a["question"]))
+    # every field: a cut offered by cap_refusal comes between « and », and is copied back with them
+    a = dict(a, **{k: _uncopied(a[k]) for k in ("question", "answer", "evidence") if a.get(k)})
     target = None
     if a.get("id"):
         # the first token: an id copied from the block reads "[s3 ≈s1]" (cbp's review of #661)
@@ -886,7 +916,7 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
     for name, val, cap in (("question", question, QUESTION_MAX_CHARS), ("answer", answer, ANSWER_MAX_CHARS),
                            ("evidence", a.get("evidence", ""), EVIDENCE_MAX_CHARS)):
         if len(val) > cap:
-            return False, f"{name} holds at most {cap} characters; this is {len(val)}. Nothing was changed."
+            return False, cap_refusal("settle", name, val, cap)
     at = _iso(now)
     new = {"id": (target or {}).get("id") or f"s{nxt}", "question": question, "answer": answer,
            "evidence": a.get("evidence", ""), "at": at}
