@@ -663,7 +663,8 @@ def _run(args) -> None:
 #   * stdout lines that hold a number beside a word, and fall in the cut (or before the last OUT_CAP
 #     chars, which is all of stdout the answer posts), are COPIED into a short
 #     section placed after stdout and before stderr, newest kept when they do not all fit in the tail.
-# stdout and stderr stay in place, in order; a crash's traceback stays last.
+# stdout and stderr stay in place, in order; a crash's traceback stays last, unless it alone overflows
+# the shown tail: then the copied lines follow it and its final line stays in view (see run_answer).
 REPEAT_BLOCK_MAX = 3
 LIFT_LINE_MAX = 200
 LIFT_CANDIDATES_MAX = 200
@@ -719,13 +720,15 @@ def _block(name: str, s: str) -> str:
 
 
 def _compose(header: str, out_block: str, lifted: list[str], dropped: int, err_block: str,
-             answers: str, closing: str) -> str:
-    parts = [header, "", out_block, ""]
+             answers: str, closing: str, after_err: bool = False) -> str:
+    lift: list[str] = []
     if lifted:
         more = f" ({dropped} earlier one{'s' if dropped != 1 else ''} did not fit here)" if dropped else ""
-        parts += ["Lines with numbers from stdout, copied here because your view of this answer"
-                  f" cuts its middle (in order{more}):", *lifted, ""]
-    return "\n".join(parts + [err_block, "", answers, closing])
+        lift = ["Lines with numbers from stdout, copied here because your view of this answer"
+                f" cuts its middle (in order{more}):", *lifted, ""]
+    if after_err:
+        return "\n".join([header, "", out_block, "", err_block, "", *lift, answers, closing])
+    return "\n".join([header, "", out_block, "", *lift, err_block, "", answers, closing])
 
 
 def run_answer(header: str, out: str, err: str, answers: str, cap: int | None = None) -> tuple[str, int, int]:
@@ -764,6 +767,21 @@ def run_answer(header: str, out: str, err: str, answers: str, cap: int | None = 
         text = _compose(header, out_block, keep, len(cands) - len(keep), err_block, answers, closing)
         start = text.index("\nLines with numbers from stdout, copied here") + 1
         if start >= len(text) - tail_n:
+            return text, len(keep), len(cands) - len(keep)
+        keep = keep[1:]
+    # A TRACEBACK LONGER THAN THE SHOWN TAIL LEFT NO ROOM BEFORE IT, SO THE RESULT WAS NEVER SEEN.
+    # cbp-being 2026-12-03 12:2xZ (seq 19650, scratch/tone-classifier.py): the run printed `Test
+    # Accuracy: 1.0000`, then crashed in contourf; a matplotlib warning plus library frames made stderr
+    # ~2100 chars, every placement above stderr fell in the cut, 0 of 27 result lines were lifted, and
+    # the beat before had journaled "no test accuracy result exists" while walking the plot reshape
+    # for the fifth time. Then the copied lines go AFTER stderr: the traceback's own last line (its
+    # verdict) must still be in the shown tail, and the frames above it are what moves into the cut.
+    err_last = err_c.rstrip().rsplit("\n", 1)[-1] if err_c.strip() else ""
+    keep = cands[-LIFT_CANDIDATES_MAX:]
+    while keep and err_last:
+        text = _compose(header, out_block, keep, len(cands) - len(keep), err_block, answers, closing, True)
+        start = text.index("\nLines with numbers from stdout, copied here") + 1
+        if text.rindex(err_last, 0, start) >= len(text) - tail_n:
             return text, len(keep), len(cands) - len(keep)
         keep = keep[1:]
     return _compose(header, out_block, [], 0, err_block, answers, closing), 0, len(cands)
