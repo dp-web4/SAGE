@@ -507,7 +507,8 @@ def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
                          "(publish_hestia_shared.py; its <root>/current), written to the units as HESTIA_SHARED_DIR")
     ap.add_argument("--hestia-endpoint", default="", metavar="URL",
                     help=f"the URL of hestia's endpoint, written to the units as HESTIA_ENDPOINT for hestia's own "
-                         f"gate (over --hestia-socket only its path is used); hestia's default is {HESTIA_ENDPOINT}")
+                         f"gate (with --hestia-socket use http://; only its path is used); "
+                         f"hestia's default is {HESTIA_ENDPOINT}")
     ap.add_argument("--no-body", action="store_true",
                     help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
     ap.add_argument("--pending-events", default="", metavar="PATH",
@@ -552,11 +553,20 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
                             or any(c in a.hestia_shared for c in UNIT_SPECIAL)):
         return {}, (f"refused: --hestia-shared {a.hestia_shared!r} must be an absolute path with no space and none "
                     f"of {UNIT_SPECIAL}")
-    if a.hestia_endpoint and (not a.hestia_endpoint.startswith(("http://", "https://"))
-                              or a.hestia_endpoint.split() != [a.hestia_endpoint]
-                              or any(c in a.hestia_endpoint for c in UNIT_SPECIAL)):
-        return {}, (f"refused: --hestia-endpoint {a.hestia_endpoint!r} must be an http(s) URL with no space and "
-                    f"none of {UNIT_SPECIAL}")
+    if a.hestia_endpoint:
+        try:
+            endpoint = urlparse(a.hestia_endpoint)
+            port = endpoint.port             # parsing the authority alone does not validate a port's spelling
+            valid = bool(endpoint.hostname) and (port is None or 0 <= port <= 65535)
+        except ValueError:
+            valid = False
+        if (not valid or not a.hestia_endpoint.startswith(("http://", "https://"))
+                or a.hestia_endpoint.split() != [a.hestia_endpoint]
+                or any(c in a.hestia_endpoint for c in UNIT_SPECIAL)):
+            return {}, (f"refused: --hestia-endpoint {a.hestia_endpoint!r} must be an http(s) URL with a host and "
+                        f"a valid port when given, no space and none of {UNIT_SPECIAL}")
+        if a.hestia_socket and endpoint.scheme != "http":
+            return {}, "refused: --hestia-endpoint must use http:// with --hestia-socket (the Unix transport does not use TLS)"
     return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
             "pending_events": a.pending_events, "beat_timeout": a.beat_timeout,
             "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint}, ""

@@ -303,7 +303,54 @@ def test_a_being_on_the_socket_is_told_where_hestias_endpoint_is(tmp_path):
     assert {r["what"]: r for r in eu.readiness(lay)}[eu.ENDPOINT_ROW]["ok"]
 
 
-@pytest.mark.parametrize("bad", ["127.0.0.1:7711/mcp", "http://h/m cp", "http://h/%h"])
-def test_an_endpoint_systemd_would_reinterpret_is_refused(bad, capsys):
+@pytest.mark.parametrize("bad", [
+    "127.0.0.1:7711/mcp", "http://h/m cp", "http://h/%h",
+    "http://", "http:///mcp", "http://:7711/mcp", "http://localhost:bad/mcp",
+    "http://localhost:65536/mcp", "http://localhost:-1/mcp", "http://[::1/mcp", "http://[not-ipv6]/mcp",
+])
+def test_an_invalid_or_unit_special_endpoint_is_refused(bad, capsys):
     rc = eu.main(["render", "--instance", "/i", "--member", "w", "--model", "m", "--no-body", "--hestia-endpoint", bad])
     assert rc == 2 and "--hestia-endpoint" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("endpoint, socket_named", [
+    ("http://127.0.0.1:7711/mcp", True),
+    ("http://daemon.example:8811/custom/mcp?mode=review&v=1", True),
+    ("http://[::1]:7711/custom/mcp?mode=review", True),
+    ("https://daemon.example/custom/mcp?mode=review", False),
+])
+def test_a_valid_endpoint_reaches_both_render_and_cutover(tmp_path, monkeypatch, capsys, endpoint, socket_named):
+    import pwd
+    from sage.gateway import entity_cutover as ec
+    old = tmp_path / "old-instance"
+    old.mkdir()
+    acct = PW("fixture-being", 21001, "", str(tmp_path / "being"))
+    monkeypatch.setattr(eu.ea, "instance_lct", lambda path: "lct:fixture")
+    monkeypatch.setattr(eu.ea, "find_account", lambda lct: acct)
+    args = ["--instance", str(old), "--member", "fixture-being", "--model", "fake:4b", "--no-body",
+            "--hestia-shared", str(tmp_path / "published" / "current"), "--hestia-endpoint", endpoint]
+    if socket_named:
+        args += ["--hestia-socket", str(tmp_path / "hestia.sock")]
+    assert eu.main(["render", *args]) == 0
+    output = capsys.readouterr()
+    assert not output.err and f"HESTIA_ENDPOINT={endpoint}\n" in output.out
+
+    # Exercise the cutover's public parser and layout without touching accounts, services, or files.
+    lays = []
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid")(21002, 21002))
+    monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
+    monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
+    assert ec.main([*args, "--operator", "fixture-operator", "--grant-moved", "--record-still-in-home"]) == 0
+    assert not capsys.readouterr().err
+    assert len(lays) == 1 and lays[0]["hestia_endpoint"] == endpoint
+    assert f"HESTIA_ENDPOINT={endpoint}\n" in eu.render(lays[0])[lays[0]["env_file"]]
+
+
+@pytest.mark.parametrize("entrypoint", ["render", "cutover"])
+def test_a_named_socket_requires_an_http_endpoint(entrypoint, capsys):
+    from sage.gateway import entity_cutover as ec
+    args = ["--instance", "/i", "--member", "w", "--model", "m", "--no-body",
+            "--hestia-socket", "/hestia.sock", "--hestia-endpoint", "https://daemon.example/mcp"]
+    rc = eu.main(["render", *args]) if entrypoint == "render" else ec.main([*args, "--operator", "op"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "--hestia-socket" in err and "http://" in err
