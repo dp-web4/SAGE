@@ -884,6 +884,34 @@ def test_a_missing_relative_file_names_the_sandbox_and_request_run():
     assert "is a relative path" not in _run_note(0, "", ["m.py"], "data/train.npy loaded")
 
 
+def test_a_missing_bare_name_names_data_including_numpys_wording():
+    """cbp-being, 2026-11-29 08:37Z: np.loadtxt("eigenvalues_7.0.txt") stopped the run with numpy's own
+    wording, which no note read, and the being spent the beat on a copy script and a request_run. A bare
+    name is exactly what data= produces, so the note names data= with the base name, and what /work held."""
+    from sage.gateway.hestia_dispatch import _run_note
+    np_tb = ('Traceback (most recent call last):\n  File "/work/power-iter-drops.py", line 67, in main\n'
+             '    eigenvalues_true = np.loadtxt("eigenvalues_7.0.txt")\n'
+             '  File "/usr/lib/python3/dist-packages/numpy/lib/_datasource.py", line 533, in open\n'
+             '    raise FileNotFoundError(f"{path} not found.")\n'
+             "FileNotFoundError: eigenvalues_7.0.txt not found.")
+    note = _run_note(1, np_tb, ["power-iter-drops.py"])
+    assert "'eigenvalues_7.0.txt' is a bare file name" in note, note
+    assert "held only what this run named: power-iter-drops.py" in note
+    assert 'data=["scratch/eigenvalues_7.0.txt"] puts it at /work/eigenvalues_7.0.txt' in note
+    assert "says nothing about your disk" in note and "memory_read" in note
+    low = note.lower()
+    assert "does not exist on" not in low and "is missing from your home" not in low, note
+    # open()'s wording, bare name: the same note
+    op = "FileNotFoundError: [Errno 2] No such file or directory: 'test_image.png'"
+    assert 'data=["scratch/test_image.png"]' in _run_note(1, op, ["check_image.py"])
+    # a path with a directory keeps the old note: data cannot make it resolve
+    assert "is a bare file name" not in _run_note(1, "FileNotFoundError: [Errno 2] No such file or "
+                                                     "directory: 'data/x.npy'", ["m.py"])
+    # "... not found." from anything but numpy's opener is not read as a path
+    other = "FileNotFoundError: libcuda.so not found."
+    assert "is a bare file name" not in _run_note(1, other, ["m.py"])
+
+
 def test_a_miss_under_work_names_what_work_held_and_data():
     """cbp-being, 2026-11-15 02:57Z: the same fit-weights.py run that loaded /work/train.npy at 02:48 with
     data=[...] was sent without data=, stopped on FileNotFoundError: '/work/train.npy', and the being told its
