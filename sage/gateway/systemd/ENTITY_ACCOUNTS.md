@@ -92,7 +92,12 @@ environment cannot stay in the operator's home either:
     sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --apply    # /opt/sage/membot/<commit>, and current -> it
     bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --verify
     sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --rollback
+    sudo bash sage/gateway/systemd/deploy_membot.sh --prune [--apply]                   # drop copies nothing points at
 
+- Every deploy leaves a whole copy behind, environment included. `--prune` lists, and with `--apply` removes,
+  every copy that neither `current` nor `previous` ends at, and any unfinished one. Those two are always kept,
+  so `--rollback` still works afterwards. It touches only directories a deploy makes (twelve hex digits), never
+  a link, and does nothing when there is no `current` to judge by.
 - It copies the tracked files of one commit, and the checkout's virtual environment (`venv/` or `.venv/`, or
   `--venv <dir>`) as `.venv/`. The environment is copied, not rebuilt: nothing is downloaded or installed as
   root. It is a build, so `--verify` compares the tracked files with the commit and, for the environment, checks

@@ -10,6 +10,8 @@
 #   sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --apply    # deploy HEAD
 #   bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --verify        # compare with its commit
 #   sudo bash sage/gateway/systemd/deploy_membot.sh --repo <membot checkout> --rollback
+#   sudo bash sage/gateway/systemd/deploy_membot.sh --prune            # lists the copies it would remove
+#   sudo bash sage/gateway/systemd/deploy_membot.sh --prune --apply    # removes them
 #
 # What is copied: every tracked file at that revision, and the checkout's virtual environment (venv/ or .venv/,
 # or the one named by --venv) as .venv/. The environment is a build, not part of the commit: --verify covers the
@@ -18,7 +20,9 @@
 # It can be large (several GB when it holds a GPU framework). Nothing untracked besides it is copied.
 # A copy is named by its commit alone: deploying the same commit again keeps the copy and its environment as they
 # are, and says so. To pick up a changed environment, deploy a new commit or remove that copy first.
-# Root for --apply and --rollback. A trial deploy to another place (SAGE_MEMBOT_ROOT set) may be made without
+# Every deploy leaves a whole copy behind, environment included. --prune removes every copy that neither `current`
+# nor `previous` points at, and any unfinished one; those two are always kept, so --rollback still works after it.
+# Root for --apply, --rollback and --prune --apply. A trial deploy to another place (SAGE_MEMBOT_ROOT set) may be made without
 # root; its files stay the caller's, and it says so.
 set -euo pipefail
 
@@ -27,11 +31,13 @@ mode=dry
 rev=HEAD
 repo=
 venv=
+prune=
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) mode=apply ;;
     --verify) mode=verify ;;
     --rollback) mode=rollback ;;
+    --prune) prune=1 ;;
     --repo) repo=$2; shift ;;
     --venv) venv=$2; shift ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
@@ -39,6 +45,37 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ -n "$prune" ]; then
+  [ "$mode" = dry ] || [ "$mode" = apply ] || { echo "--prune goes alone, or with --apply" >&2; exit 2; }
+  # Without `current` there is no telling which copy is in use, so nothing is offered for removal.
+  [ -L "$ROOT/current" ] && [ -d "$ROOT/current/" ] || { echo "no current deploy at $ROOT: nothing is pruned without one" >&2; exit 1; }
+  # By where each link ends up, not by how it is written: a link somebody rewrote as a full path still keeps its copy.
+  keep=" $(basename "$(readlink -f "$ROOT/current")") "
+  [ ! -L "$ROOT/previous" ] || keep="$keep$(basename "$(readlink -f "$ROOT/previous")") "
+  if [ "$mode" = apply ]; then
+    [ "$(id -u)" = 0 ] || [ -n "${SAGE_MEMBOT_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
+  fi
+  n=0
+  for d in "$ROOT"/*; do
+    name=${d##*/}
+    # Only what a deploy makes: a directory (never a link) named by twelve hex digits, or its unfinished form.
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [[ "$name" =~ ^[0-9a-f]{12}(\.partial)?$ ]] || continue
+    case "$keep" in *" $name "*) continue ;; esac
+    n=$((n+1))
+    size=$(du -sh "$d" | cut -f1)
+    if [ "$mode" = apply ]; then
+      rm -rf -- "$d"
+      echo "removed   $name ($size)"
+    else
+      echo "would remove  $name ($size)"
+    fi
+  done
+  echo "kept     $keep"
+  if [ "$n" = 0 ]; then echo "nothing to prune"; elif [ "$mode" = dry ]; then echo; echo "dry run: nothing changed. Add --apply (as root)."; fi
+  exit 0
+fi
 
 if [ "$mode" = rollback ]; then
   [ "$(id -u)" = 0 ] || [ -n "${SAGE_MEMBOT_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
