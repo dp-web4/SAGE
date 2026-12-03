@@ -120,6 +120,35 @@ named-user ACL entry where the mode bits refuse, so the answer is the being's an
 while anything is blocked. Before the account exists, add `--alias <name>` and it answers for the account the
 setup script would make.
 
+### A machine that is not the first one
+
+The defaults are the first machine's measurements and layout. A second machine's facts are arguments to
+`check`, `render` and `install`, so none of them is edited into the code; with none given, every line is as before.
+
+- `--no-body`: the machine has no cortex and no voice. No body directory or speak socket is named or checked;
+  the check prints the two lines as `(none on this machine: ...)`, so the body reads as declared absent, not
+  forgotten. It cannot be combined with `--body-dir` (or `SAGE_BODY_DIR`) or `--speak-socket`, and one of
+  `--body-dir` and `--no-body` must be given.
+- `--python <path>`: the interpreter the beat, the wake door and the seat runner run, and the one "the
+  interpreter" line checks. The memory server keeps its own environment's.
+- `--beat-arg=<arg>` (repeatable, in order): the beat's arguments after member, model and instance, in place of
+  `--max-steps 8`. Written with `=`, one argument each, because they start with dashes:
+  `--beat-arg=--max-steps --beat-arg=0`.
+- `--cap <unit>=<high>:<max>` (repeatable; MiB; `sage-heartbeat`, `sage-daemon`, `membot`): that unit's measured
+  `MemoryHigh` and `MemoryMax`. The slice cap is summed again from the result. A beat that peaks above its
+  `MemoryMax` is killed, so measure first: one machine's beat peaked at a median 2.8 GB with spikes to 13.2 GB
+  (n=89, page cache included), far above the default 1200M.
+
+With `--no-body` the units set no `SAGE_BODY_DIR` and no `SAGE_PENDING_EVENTS`, as the beat's unit on such a
+machine does today. The beat then looks for a body under its own `~/.sprout`: nothing in `body.py` creates that
+directory, and with no cortex nothing writes a reading there. Its pending set is a different matter. It
+defaults to `~/.sprout/pending_events.json`, and every beat creates that directory when it claims the set. Under
+the being's own account that is the being's `~`, while a waker of another account still writes the operator's:
+before a cutover on such a machine, both sides need one `SAGE_PENDING_EVENTS`, in a place both can write. That
+place is not chosen here, but it is checked: with `--no-body`, `check` holds a row for the pending set BLOCKED
+until `--pending-events PATH` names it, and then asks whether the being's account can write its directory
+(give the waker's side the same path). `render` writes that path into the environment file.
+
 ## The body's directory
 
 The cortex and the beat share one directory (perception, gaze, presence log, wake marker). By default it is
@@ -191,7 +220,8 @@ If no gap comes, start the feeder and resume anyway, and change nothing.
 `install` writes, owned by the account, `~/.config/sage/entity.conf` (the settings its units share) and its user
 units (beat, timer, daemon, memory server) under `~/.config/systemd/user`. As root's file it writes the cap on
 `user-<uid>.slice`, which is the sum of the units' measured caps. It does not enable linger, move the being's
-files, or stop the operator's units.
+files, or stop the operator's units. `render` and `install` take the same machine arguments as the check
+(`--no-body`, `--python`, `--beat-arg=`, `--cap`; see "A machine that is not the first one").
 
 Undo: delete the files it printed, then `sudo systemctl daemon-reload`.
 
