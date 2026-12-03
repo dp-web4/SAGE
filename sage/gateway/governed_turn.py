@@ -25,7 +25,9 @@ import os
 import sys
 import time
 import uuid
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 
 def _plain(obj):
@@ -97,17 +99,52 @@ def review_task(view: dict, diff: str) -> str:
         f"## Diff (quoted)\n\n```diff\n{diff}\n```\n")
 
 
-def is_reasoning_model(model: str) -> bool:
+DEFAULT_MODEL_HOST = "http://localhost:11434"
+
+
+def model_host(explicit: str = "") -> str:
+    """The model server a governed turn talks to: the one given, else OLLAMA_HOST, else Ollama's default.
+
+    A being's units name its server in OLLAMA_HOST (entity_units writes it from --model-url). Until 2026-12-03
+    nothing here read it: OllamaIRP was built with no host and chatted with localhost:11434 whatever the unit
+    said, so on a machine whose model is on another port the beat called a different server (Thor's first beat
+    under its own account). Match Ollama's port defaults: an explicit HTTP/HTTPS URL uses 80/443, while a
+    bare host uses HTTP on 11434. Preserve an explicit port and any reverse-proxy path prefix. Unset or empty,
+    the default is unchanged."""
+    raw = (explicit or os.environ.get("OLLAMA_HOST") or "").strip()
+    if not raw:
+        return DEFAULT_MODEL_HOST
+    scheme, separator, host_path = raw.partition("://")
+    if not separator:
+        scheme, host_path = "http", raw
+    default_port = {"http": 80, "https": 443}.get(scheme.lower(), 11434) if separator else 11434
+    authority, slash, path = host_path.partition("/")
+    # Ollama also accepts a bare IPv6 literal. Bracket it before URL parsing so its
+    # address colons cannot be mistaken for a port separator.
+    if not authority.startswith("["):
+        try:
+            if ip_address(authority).version == 6:
+                authority = f"[{authority}]"
+        except ValueError:
+            pass
+    parsed = urlsplit(f"{scheme}://{authority}{slash}{path}")
+    netloc = parsed.netloc
+    if parsed.port is None:
+        netloc = f"{netloc.removesuffix(':')}:{default_port}"
+    return urlunsplit(parsed._replace(netloc=netloc, path=parsed.path.rstrip("/")))
+
+
+def is_reasoning_model(model: str, host: str = "") -> bool:
     """Whether this model's turn runs with `think` on, by policy (ollama_irp.resolve_think): a
     config's declared think_default, else the server's capability list, else thinking_supported.
     dp 2026-10-30: think whenever that's an option. The name is historical: it began as "models
     that only emit structured tool calls with think on" (empero Qwen3.8 distills, R1-style;
     Sprout 2026-09-05, think off narrated a summary with steps=0). The switch is the request's
     `think` field; a `/no_think` prompt suffix never was one and is no longer sent.
-    The probe uses ollama_irp's default host, the same server governed_turn's OllamaIRP chats with."""
+    The probe asks `model_host(host)`, the same server governed_turn's OllamaIRP chats with."""
     try:
         from sage.irp.plugins.ollama_irp import resolve_think
-        return resolve_think(model)
+        return resolve_think(model, model_host(host))
     except Exception:
         return any(k in model.lower() for k in ("distill", "qwen3.8", "heretic", "r1"))
 
@@ -293,7 +330,8 @@ def build_client(member: str, instance: Path, model: str, workspace: str,
     # with `think` on — off, they narrate a bracketed placeholder instead of acting
     # (measured on Sprout 2026-08-28 and again on the first governed turn, 2026-09-03:
     # steps=0, trace=[], a lovely "record" and no act). Mirror the raising runner.
-    _reasoning = is_reasoning_model(model)
+    host = model_host()                      # one read, given to the probe and to the client
+    _reasoning = is_reasoning_model(model, host)
     # num_ctx: a governed turn's prompt (posture, own state, digest, 8 tool schemas) is
     # over Ollama's 4096 default; the first Sprout heartbeat 400'd at 4324 tokens. The
     # 8192 floor is a floor: a model whose config declares a larger window per size
@@ -303,7 +341,7 @@ def build_client(member: str, instance: Path, model: str, workspace: str,
     num_ctx = tuned_num_ctx(instance, num_ctx)
     llm = OllamaIRP({"model_name": model, "temperature": temperature, "think": _reasoning,
                      "max_response_tokens": max_tokens, "timeout_seconds": 600,
-                     "num_ctx": num_ctx})
+                     "num_ctx": num_ctx, "ollama_host": host})
     return client, llm
 
 
