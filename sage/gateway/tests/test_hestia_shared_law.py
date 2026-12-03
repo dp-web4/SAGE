@@ -282,3 +282,28 @@ def test_publish_refuses_a_non_directory_digest_before_changing_any_target(tmp_p
     else:
         assert dest.is_symlink()
         assert os.readlink(dest) == str(external if kind == "matching-symlink" else tmp_path / "absent")
+
+
+def test_a_being_on_the_socket_is_told_where_hestias_endpoint_is(tmp_path):
+    """Thor, 2026-12-03: socket ready, law importable, and every act `gate.degraded`: hestia's own gate takes the
+    daemon's URL from HESTIA_ENDPOINT or from a file under a hestia home the being's account does not have."""
+    from sage.gateway import hestia_witness
+    assert eu.HESTIA_ENDPOINT == hestia_witness._ENDPOINT                 # one URL, written in two places
+    line, sock, shared = "HESTIA_ENDPOINT=", str(tmp_path / "hestia.sock"), str(tmp_path / "pub" / "current")
+    assert line not in "".join(eu.render(_lay(tmp_path, hestia_socket=sock)).values())     # not named: bytes as before
+    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, hestia_socket=sock))}
+    assert eu.ENDPOINT_ROW not in rows                                    # no law named: the law row already blocks
+    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, hestia_socket=sock, hestia_shared=shared))}
+    assert not rows[eu.ENDPOINT_ROW]["ok"] and "gate.degraded" in rows[eu.ENDPOINT_ROW]["why"]
+    lay = _lay(tmp_path, hestia_socket=sock, hestia_shared=shared, hestia_endpoint=eu.HESTIA_ENDPOINT)
+    units = eu.render(lay)
+    named = {n for n, t in units.items() if f"HESTIA_SOCKET={sock}\n" in t}
+    assert named and all(f"{line}{eu.HESTIA_ENDPOINT}\n" in units[n] for n in named)
+    assert not [n for n, t in units.items() if line in t and n not in named]
+    assert {r["what"]: r for r in eu.readiness(lay)}[eu.ENDPOINT_ROW]["ok"]
+
+
+@pytest.mark.parametrize("bad", ["127.0.0.1:7711/mcp", "http://h/m cp", "http://h/%h"])
+def test_an_endpoint_systemd_would_reinterpret_is_refused(bad, capsys):
+    rc = eu.main(["render", "--instance", "/i", "--member", "w", "--model", "m", "--no-body", "--hestia-endpoint", bad])
+    assert rc == 2 and "--hestia-endpoint" in capsys.readouterr().err
