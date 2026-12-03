@@ -1,0 +1,123 @@
+"""A being under its own account imports a published copy of hestia's installed law, and only that law.
+
+Thor, 2026-12-03: the first being cut over to its own uid had a ready socket and no readable law; every intent
+failed closed on `gate.unreachable: No module named 'hestia_gate_core'` and readiness had read ready.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections import namedtuple
+
+from sage.gateway import entity_units as eu
+from sage.gateway import publish_hestia_shared as law
+
+PW = namedtuple("PW", "pw_name pw_uid pw_gecos pw_dir")
+
+
+def _installed(tmp_path, files=None):
+    """A stand-in hestia home: shared -> shared.builds/<x>, as hestia's install leaves it."""
+    home = tmp_path / "hestia-home"
+    build = home / "shared.builds" / "abc"
+    build.mkdir(parents=True)
+    for name, text in (files or {law.CORE: "LAW = 1\n", "hestia_single_gate.py": "X = 2\n"}).items():
+        (build / name).write_text(text)
+    (build / "__pycache__").mkdir()
+    (build / "__pycache__" / "junk.pyc").write_text("not law")
+    os.symlink(build, home / "shared")
+    return home
+
+
+def test_publish_copies_the_installed_build_and_a_dry_run_changes_nothing(tmp_path):
+    home, root, said = _installed(tmp_path), tmp_path / "pub" / "shared", []
+    (tmp_path / "pub").mkdir(mode=0o755)
+    inst = law.installed_dir(str(home))
+    assert law.publish(inst, str(root), apply=False, say=said.append) == 0
+    assert not root.exists() and "Dry run: nothing changed" in said[-1]
+    assert law.compare(inst, str(root / "current")) == (False, f"nothing is published at {root / 'current'}")
+    assert law.publish(inst, str(root), apply=True, say=said.append) == 0
+    same, why = law.compare(inst, str(root / "current"))
+    assert same and "2 files" in why
+    cur = root / "current"
+    assert os.path.islink(cur) and sorted(os.listdir(cur)) == ["hestia_gate_core.py", "hestia_single_gate.py"]
+    assert (cur / law.CORE).read_text() == "LAW = 1\n" and oct((cur / law.CORE).stat().st_mode & 0o777) == "0o644"
+    assert law.publish(inst, str(root), apply=True, say=said.append) == 0 and said[-1].startswith("nothing to do")
+
+
+def test_a_new_installed_build_is_drift_until_published_and_then_current_flips(tmp_path):
+    home, root = _installed(tmp_path), tmp_path / "pub" / "shared"
+    (tmp_path / "pub").mkdir(mode=0o755)
+    inst = law.installed_dir(str(home))
+    law.publish(inst, str(root), apply=True, say=lambda s: None)
+    first = os.readlink(root / "current")
+    # hestia's deploy: a new build, one file changed, one gone, one new; the link flips
+    new = home / "shared.builds" / "def"
+    new.mkdir()
+    (new / law.CORE).write_text("LAW = 2\n")
+    (new / "hestia_new.py").write_text("N = 1\n")
+    os.remove(home / "shared")
+    os.symlink(new, home / "shared")
+    inst = law.installed_dir(str(home))
+    same, why = law.compare(inst, str(root / "current"))
+    assert not same and "1 missing (hestia_new.py)" in why and "not in the installed law (hestia_single_gate.py)" in why
+    assert "1 different (hestia_gate_core.py)" in why
+    assert law.main(["--hestia-home", str(home), "--root", str(root), "--check"]) == 1
+    assert law.publish(inst, str(root), apply=True, say=lambda s: None) == 0
+    assert os.readlink(root / "current") != first and law.compare(inst, str(root / "current"))[0]
+    assert sorted(os.listdir(root / "current")) == ["hestia_gate_core.py", "hestia_new.py"]     # the gone file is gone
+    assert law.main(["--hestia-home", str(home), "--root", str(root), "--check"]) == 0
+
+
+def test_it_refuses_a_place_others_can_write_and_a_home_with_no_law(tmp_path):
+    home, said = _installed(tmp_path), []
+    open_parent = tmp_path / "open"
+    open_parent.mkdir()
+    os.chmod(open_parent, 0o777)
+    assert law.publish(law.installed_dir(str(home)), str(open_parent / "shared"), True, said.append) == 1
+    assert "writable by another account" in said[-1] and not (open_parent / "shared").exists()
+    empty = tmp_path / "empty-home"
+    (empty / "shared").mkdir(parents=True)
+    assert law.publish(law.installed_dir(str(empty)), str(tmp_path / "x"), True, said.append) == 1
+    assert "no installed law" in said[-1]
+
+
+def test_the_published_copy_imports_as_the_law_with_only_that_variable_set(tmp_path):
+    """What the being's unit does: HESTIA_SHARED_DIR and nothing else, and the gate client's own resolver."""
+    home, root = _installed(tmp_path), tmp_path / "pub" / "shared"
+    (tmp_path / "pub").mkdir(mode=0o755)
+    law.publish(law.installed_dir(str(home)), str(root), apply=True, say=lambda s: None)
+    code = ("import sys; from sage.gateway.being_gate_client import _resolve_hestia_shared as r; d = r(); "
+            "sys.path.insert(0, d); import hestia_gate_core as c; print(d, c.LAW, c.__file__)")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "nobody-home"), "HESTIA_SHARED_DIR": str(root / "current"),
+           "PYTHONPATH": os.getcwd()}
+    out = subprocess.run([sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split()[0] == str(root / "current") and out.stdout.split()[1] == "1"
+
+
+def _lay(tmp_path, **kw):
+    acct = PW("widget-01", os.getuid(), "", str(tmp_path / "home" / "widget-01"))
+    return eu.layout(acct, "widget-being", "m:4b", "", code=str(tmp_path / "opt"), machine="host", no_body=True, **kw)
+
+
+def test_the_units_name_the_law_and_readiness_asks_for_it(tmp_path, monkeypatch):
+    home, root = _installed(tmp_path), tmp_path / "pub" / "shared"
+    (tmp_path / "pub").mkdir(mode=0o755)
+    monkeypatch.setenv("HESTIA_HOME", str(home))
+    sock = str(tmp_path / "hestia.sock")
+    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, hestia_socket=sock))}
+    assert not rows[eu.LAW_ROW]["ok"] and "gate.unreachable" in rows[eu.LAW_ROW]["why"]     # a socket and no law: blocked
+    assert eu.LAW_ROW not in {r["what"] for r in eu.readiness(_lay(tmp_path))}              # neither named: as before
+    assert "HESTIA_SHARED_DIR" not in "".join(eu.render(_lay(tmp_path, hestia_socket=sock)).values())
+
+    lay = _lay(tmp_path, hestia_socket=sock, hestia_shared=str(root / "current"))
+    assert any(f"HESTIA_SHARED_DIR={root / 'current'}\n" in t for t in eu.render(lay).values())
+    rows = {r["what"]: r for r in eu.readiness(lay)}
+    assert not rows[eu.LAW_ROW]["ok"] and eu.LAW_SAME_ROW not in rows                         # named, not published yet
+    law.publish(law.installed_dir(str(home)), str(root), apply=True, say=lambda s: None)
+    rows = {r["what"]: r for r in eu.readiness(lay)}
+    assert rows[eu.LAW_ROW]["ok"] and rows[eu.LAW_SAME_ROW]["ok"]
+    (home / "shared" / law.CORE).write_text("LAW = 3\n")                                    # the installed law moves on
+    rows = {r["what"]: r for r in eu.readiness(lay)}
+    assert rows[eu.LAW_ROW]["ok"] and not rows[eu.LAW_SAME_ROW]["ok"] and "1 different" in rows[eu.LAW_SAME_ROW]["why"]
