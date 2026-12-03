@@ -33,3 +33,34 @@ def test_a_clean_run_and_non_run_results_are_unchanged():
     assert "-> ok" in _record_line(I("run", {"path": "t.py"}), E(True, {"exit": "1"}))
     assert "-> ok" in _record_line(I("run", {"path": "t.py"}), E(True, {"exit": True}))
     assert "-> ok" in _record_line(I("memory_read", {"path": "x"}), E(True, {"exit": 1}))
+
+
+# Measured 2026-11-30, cbp-being scratch/power-iter-drops.py: 20 rising rate rows then a summary.
+RATES = [0.1662, 0.2772, 0.2660, 0.2749, 0.2855, 0.2960, 0.3064, 0.3164, 0.3256, 0.3336,
+         0.3402, 0.3455, 0.3495, 0.3525, 0.3547, 0.3562, 0.3574, 0.3582, 0.3587, 0.3635]
+LONG_OK = {"script": "power-iter-drops.py", "files": ["power-iter-drops.py"], "exit": 0, "stderr": "",
+           "stdout": "Convergence achieved at iteration 27\n"
+                     + "".join(f"  rates[{i}] = {r:.4f}\n" for i, r in enumerate(RATES))
+                     + "\nConvergence rate analysis:\n  Expected rate (λ₂/λ₁)² = 0.360000000000000\n"
+                     + "  Observed rate ≈ 0.319201128696129\n\nConvergence plot saved to power-iter-convergence.png\n"}
+
+
+def test_a_clean_runs_long_stdout_keeps_its_end_and_names_the_cut():
+    from sage.gateway.heartbeat import _record_line
+    line = _record_line(I("run", {"path": "scratch/power-iter-drops.py"}), E(True, LONG_OK))
+    assert "-> ok: ran power-iter-drops.py, exit 0." in line
+    assert "rates[0] = 0.1662" in line                       # the head is still there
+    assert "rates[18] = 0.3587" in line                      # the rows near the end now arrive
+    assert "Observed rate ≈ 0.319201128696129" in line       # and the summary the script printed last
+    assert "chars of stdout not shown here" in line          # the cut says it is a cut
+    assert '"files"' not in line                             # JSON keys no longer eat the budget
+
+
+def test_a_short_clean_run_shows_all_its_stdout_and_its_last_stderr_line():
+    from sage.gateway.heartbeat import _record_line
+    ok = {**RUN_FAIL, "exit": 0, "stdout": "3 passed\n", "stderr": "warn a\nUserWarning: tight_layout"}
+    line = _record_line(I("run", {"path": "t.py"}), E(True, ok))
+    assert line.endswith("-> ok: ran test_chat_handler.py, exit 0. stdout: 3 passed (stderr ends: UserWarning: tight_layout)")
+    assert "not shown" not in line
+    empty = _record_line(I("run", {"path": "t.py"}), E(True, {**ok, "stdout": "", "stderr": ""}))
+    assert empty.endswith("exit 0. no stdout")
