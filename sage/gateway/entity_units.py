@@ -408,9 +408,12 @@ def main(argv=None) -> int:
         return 2
     # systemd's ExecStart splits on space, expands % and $, and reads quotes and backslashes: any of those would
     # render to something other than the argument given.
-    if any(not s or s.split() != [s] or any(c in s for c in UNIT_SPECIAL) for s in a.beat_arg):
-        print(f"refused: a --beat-arg is one argument with no space and none of {UNIT_SPECIAL} in it; "
-              "give each its own --beat-arg=", file=sys.stderr)
+    # A ";" standing alone is systemd's command separator: in a oneshot unit it ends the beat's command line and
+    # starts a second command. One inside an argument ("a;b") is an ordinary character and stays allowed.
+    if any(not s or s == ";" or s.split() != [s] or any(c in s for c in UNIT_SPECIAL) for s in a.beat_arg):
+        print(f"refused: a --beat-arg is one argument with no space and none of {UNIT_SPECIAL} in it, and not a "
+              "\";\" on its own (systemd would start a second command there); give each its own --beat-arg=",
+              file=sys.stderr)
         return 2
     for flag, val in (("--python", a.python), ("--pending-events", a.pending_events)):
         if val and (not os.path.isabs(val) or val.split() != [val] or any(c in val for c in UNIT_SPECIAL)):
