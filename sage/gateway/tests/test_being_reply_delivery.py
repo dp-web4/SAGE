@@ -320,6 +320,21 @@ def test_a_daemon_on_a_system_unit_is_read_from_the_system_manager():
     unit = (inst / "notes" / name).read_text()
     assert "User=dp" in unit and "SYSTEM unit" in unit and "USER unit" not in unit
 
+    # The note can be right while the beat's own prompt still calls it a USER unit. Execute
+    # that actual pointer branch, without starting a beat/model, so the two cannot disagree.
+    import ast
+    import inspect
+    from sage.gateway import heartbeat
+    branches = [n for n in ast.walk(ast.parse(inspect.getsource(heartbeat.main)))
+                if isinstance(n, ast.If) and isinstance(n.test, ast.BoolOp)
+                and isinstance(n.test.values[0], ast.Name) and n.test.values[0].id == "_unit"]
+    assert len(branches) == 1, "the beat must have one unit-note pointer"
+    context = {"_unit": name, "_services": ""}
+    exec(compile(ast.Module(body=branches, type_ignores=[]), "unit-note pointer", "exec"), context)
+    assert f"notes/{name}" in context["_services"]
+    assert "USER unit" not in context["_services"] and "SYSTEM unit" not in context["_services"], \
+        "the pointer must leave the manager and location to the exported note"
+
     # Still a user unit (every other machine today): read exactly as before.
     def user_unit(cmd):
         if cmd[:1] == ["systemctl"] and "LoadState" in cmd:

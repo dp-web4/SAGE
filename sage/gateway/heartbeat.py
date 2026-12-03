@@ -6152,7 +6152,7 @@ def main(argv=None) -> int:
                       f"reach into /var/log or /etc, which hold nothing you can open.")
     if _unit and not _unit.startswith("("):
         _services += (f" Its systemd unit, as systemd itself resolves it, is in your notes as "
-                      f"`notes/{_unit}` — it is a USER unit and does not live in /etc/systemd/system.")
+                      f"`notes/{_unit}`; that note names its systemd manager and resolved location.")
 
     # Composed WITHOUT marking conversation turns seen; they are marked after the beat, and
     # only if it could act (mark_conversations_after_beat). The fitter renders several rungs,
