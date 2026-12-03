@@ -35,6 +35,32 @@ def test_a_clean_run_and_non_run_results_are_unchanged():
     assert "-> ok" in _record_line(I("memory_read", {"path": "x"}), E(True, {"exit": 1}))
 
 
+# cbp-being 2026-11-30 15:26Z: trained, printed its accuracy, then crashed in the plot call.
+RUN_FAIL_AFTER_OUTPUT = {
+    "script": "xor-visualization-final.py", "files": ["xor-visualization-final.py"], "exit": 1,
+    "stdout": "Generating XOR data...\nEpoch [2000/2000], Loss: 0.000119\nFinal Accuracy: 0.5000\n",
+    "stderr": "Traceback (most recent call last):\n  File \"/work/xor-visualization-final.py\", line 413, "
+              "in forward\nRuntimeError: mat1 and mat2 shapes cannot be multiplied (180000x1 and 2x16)",
+    "note": "Exit 1."}
+
+
+def test_a_failed_run_keeps_the_last_line_it_printed():
+    from sage.gateway.heartbeat import _record_line
+    line = _record_line(I("run", {"path": "xor-visualization-final.py"}), E(True, RUN_FAIL_AFTER_OUTPUT))
+    assert "FAILED (exit 1): RuntimeError: mat1 and mat2 shapes cannot be multiplied" in line
+    assert line.endswith("(stdout ended: Final Accuracy: 0.5000)")
+
+
+def test_a_failed_run_with_no_stderr_or_no_stdout_is_unchanged():
+    from sage.gateway.heartbeat import _record_line
+    # stdout already IS the reason when stderr is empty: not shown twice
+    only_out = {**RUN_FAIL_AFTER_OUTPUT, "stderr": ""}
+    line = _record_line(I("run", {"path": "t.py"}), E(True, only_out))
+    assert line.endswith("FAILED (exit 1): Final Accuracy: 0.5000") and "stdout ended" not in line
+    # nothing printed: no stdout clause
+    assert "stdout ended" not in _record_line(I("run", {"path": "t.py"}), E(True, RUN_FAIL))
+
+
 # Measured 2026-11-30, cbp-being scratch/power-iter-drops.py: 20 rising rate rows then a summary.
 RATES = [0.1662, 0.2772, 0.2660, 0.2749, 0.2855, 0.2960, 0.3064, 0.3164, 0.3256, 0.3336,
          0.3402, 0.3455, 0.3495, 0.3525, 0.3547, 0.3562, 0.3574, 0.3582, 0.3587, 0.3635]
