@@ -23,6 +23,11 @@ This slice only makes the account. Nothing runs as it yet: the being's beats and
 - **Registry.** `/etc/sage/entities.json`, root-owned and world-readable: LCT, digest, name, uid, state.
 - **hestia's caller map** (optional, `--hestia-home` with `--member`): the uid is added to
   `<hestia home>/caller-uids.json`, so a unix-socket caller of that uid can connect only as that member.
+  **hestia must not run as a sandboxed `systemd --user` unit** for this to work (hestia #1784). A user manager can
+  only apply `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=` or `ReadWritePaths=` inside a user namespace where
+  only the owner's uid is mapped, so every other account reaches the socket as uid 65534 and is refused
+  `hestia.caller.unmapped`, map or no map. Run it as a system unit with `User=<operator>` (the same sandbox works
+  there), as Sprout does since 2026-12-03. The beat reads the daemon's log and unit from whichever manager has it.
 - **What the group grants.** Beyond read on the home, the entity's own units open two places to its group: the
   wake door and the seat runner's socket. So the reader is also the account that can wake the being and hand
   it approved runs. A process has a new group only if it started after the change: a long-running user manager

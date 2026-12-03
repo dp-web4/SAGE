@@ -187,7 +187,7 @@ def test_the_daemon_journal_tail_is_exported_into_the_beings_notes():
     assert name == "hestia-recent.log"
     body = (inst / "notes" / name).read_text()
     assert "Vault unlocked" in body and "rewritten every beat" in body
-    assert seen[0][:5] == ["journalctl", "--user", "-u", "hestia.service", "-n"]
+    assert [c for c in seen if c[0] == "journalctl"][0][:5] == ["journalctl", "--user", "-u", "hestia.service", "-n"]
 
     def empty(cmd):
         return SimpleNamespace(returncode=1, stdout="", stderr="No journal files were found.")
@@ -290,6 +290,42 @@ def test_the_unit_file_is_exported_from_systemds_own_answer():
     assert "USER unit" in body and str(frag) in body
     name = export_unit_file(inst, run=lambda cmd: SimpleNamespace(returncode=0, stdout="FragmentPath=\n", stderr=""))
     assert "(no unit file at that path)" in (inst / "notes" / name).read_text(), "never a silent blank"
+
+
+def test_a_daemon_on_a_system_unit_is_read_from_the_system_manager():
+    """hestia #1784: Sprout's hestia moved to a system unit (a sandboxed user unit sees other accounts as
+    uid 65534), and a being on its own account (SAGE #834) has no hestia in its user manager. Asking only
+    `--user` would tell the being a healthy daemon is inactive and that its unit is a user unit."""
+    from types import SimpleNamespace
+    from sage.gateway.heartbeat import export_service_log, export_unit_file
+    inst = Path(tempfile.mkdtemp(prefix="sysunit-"))
+    frag = inst / "hestia.service"
+    frag.write_text("[Service]\nUser=dp\nExecStart=/usr/bin/true\n")
+    calls = []
+    def system_only(cmd):
+        calls.append(cmd)
+        user = "--user" in cmd
+        if cmd[:1] == ["systemctl"] and "LoadState" in cmd:
+            return SimpleNamespace(returncode=0, stdout="masked\n" if user else "loaded\n", stderr="")
+        if cmd[:1] == ["systemctl"] and "is-active" in cmd:
+            return SimpleNamespace(returncode=0, stdout="inactive\n" if user else "active\n", stderr="")
+        if cmd[:1] == ["systemctl"] and "FragmentPath" in cmd:
+            return SimpleNamespace(returncode=0, stdout="FragmentPath=/dev/null\n" if user else f"FragmentPath={frag}\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="-- No entries --\n", stderr="")
+    export_service_log(inst, run=system_only)
+    body = (inst / "notes" / "hestia-recent.log").read_text()
+    assert "is 'active'" in body and "'inactive'" not in body
+    assert ["journalctl", "-u", "hestia.service"] == [c for c in calls if c[0] == "journalctl"][0][:3]
+    name = export_unit_file(inst, run=system_only)
+    unit = (inst / "notes" / name).read_text()
+    assert "User=dp" in unit and "SYSTEM unit" in unit and "USER unit" not in unit
+
+    # Still a user unit (every other machine today): read exactly as before.
+    def user_unit(cmd):
+        if cmd[:1] == ["systemctl"] and "LoadState" in cmd:
+            return SimpleNamespace(returncode=0, stdout="loaded\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=f"FragmentPath={frag}\n", stderr="")
+    assert "USER unit" in (inst / "notes" / export_unit_file(inst, run=user_unit)).read_text()
 
 
 def test_a_peer_ask_to_someone_it_can_only_say_to_names_the_open_door():
