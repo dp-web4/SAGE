@@ -41,6 +41,23 @@ def test_an_ok_act_carries_its_result_so_an_older_claim_cannot_outweigh_it():
     assert "REFUSED nope" in _record_line(intent, SimpleNamespace(ok=False, refused=True, error="nope"))
 
 
+def test_a_cut_argument_says_it_was_cut_so_it_cannot_run_into_the_verdict():
+    # cbp-being 2026-11-30 01:53Z: a refused settle's args, cut mid-answer at 200, read as
+    # `"answer": "0.3635 (approximately 0.36, which -> error evidence holds ...`, and reflect
+    # quoted that run to the seat as the stored answer.
+    from sage.gateway.heartbeat import _record_line
+    q = "What convergence rate does power iteration achieve for the dominant eigenvalue, given eigenvalues [10.0, 6.0, 5.0, 3.0, 1.0]?"
+    intent = SimpleNamespace(effector="settle", args={"id": "s948", "question": q,
+                                                       "answer": "0.3635 (approximately 0.36, which equals the square)"})
+    err = "evidence holds at most 200 characters; this is 219. Nothing was changed."
+    line = _record_line(intent, SimpleNamespace(ok=False, refused=False, error=err))
+    assert "…(cut)} -> error " + err in line
+    assert ", which -> error" not in line
+    short = SimpleNamespace(effector="memory_read", args={"path": "s.py"})
+    assert _record_line(short, SimpleNamespace(ok=True, refused=False, error=None)) == \
+        '- memory_read {"path": "s.py"} -> ok'
+
+
 def test_a_pending_act_is_recorded_as_not_run_with_its_reason_never_as_error_none():
     # sprout-being 2026-10-13/14: 125 request_run calls returned pending ("no seat conversation
     # is configured ... nobody to hand this to"), and the reflect record said "-> error None" for

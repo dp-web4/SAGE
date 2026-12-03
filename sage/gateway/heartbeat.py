@@ -1783,7 +1783,7 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
     """{"value": float|None, "samples": n, "rejected": n, "min": .., "median": ..} from this being's own
     recent beats on `model`: explore's first generate, with prompt_chars and a whole server count. None below
     MEASURED_CPT_MIN_SAMPLES, and the caller keeps the declared or default ratio (`prior`)."""
-    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN, text_tokens
     out = {"value": None, "samples": 0, "rejected": 0}
     path = Path(instance) / "heartbeats.jsonl"
     try:
@@ -1809,7 +1809,21 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
         chars, toks = g.get("prompt_chars"), g.get("prompt_eval_count")
         if not (isinstance(chars, int) and isinstance(toks, int) and toks > 0) or g.get("server_cut"):
             continue
-        ratio = chars / toks
+        # A TEXT RATIO: the images in that count are taken out (text_tokens; Nova, post-merge on #850).
+        # Samples from before step 1 recorded `prompt_images` fall back to the record's `images_attached`,
+        # which counts the images on that same seed. A record that shows frames but neither count is not
+        # guessed at: it is rejected, since its images may be inside the count.
+        imgs = g.get("prompt_images")
+        if imgs is None:
+            imgs = r.get("images_attached")
+        if imgs is None and r.get("frames"):
+            out["rejected"] += 1
+            continue
+        text = text_tokens(toks, imgs if isinstance(imgs, int) and not isinstance(imgs, bool) else 0)
+        if text is None:
+            out["rejected"] += 1
+            continue
+        ratio = chars / text
         ctx = r.get("num_ctx")
         if (not 1.5 <= ratio <= 8.0
                 or (prior and ratio > prior * MEASURED_CPT_MAX_OVER_PRIOR)
@@ -1828,6 +1842,20 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
         # prior is certain to cost the whole beat (provisional_cpt_for_refused_seed).
         out["provisional"] = round(min(ratios) * MEASURED_CPT_MARGIN, 3)
     return out
+
+
+def seed_estimates(seed, uncounted: int, used: float, prior: float) -> tuple:
+    """(estimate at the ratio used, estimate at the prior) for the sent seed: the calibration record's
+    `seed_est_used` / `seed_est_prior`, beside the server's own count of the same prompt.
+
+    THE SAME ARITHMETIC AS THE PREFLIGHT, IMAGES INCLUDED (Nova, post-merge on #872). Since #850/#872 the
+    preflight charges IMAGE_TOKENS per image on top of a text ratio; this record divided chars only, so on an
+    image-bearing beat it read low against the count and against the line, and `admitted_by_calibration`
+    could claim calibration let in a seed the preflight itself had measured as heavier."""
+    from sage.gateway.being_tool_loop import _convo_chars, prompt_images, IMAGE_TOKENS
+    chars = _convo_chars(seed) + uncounted
+    images = prompt_images(seed) * IMAGE_TOKENS
+    return int(chars / used + images), int(chars / prior + images)
 
 
 def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
@@ -1868,9 +1896,12 @@ def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
 SEED_PROBE_TIMEOUT_S = 90
 # The one HTTP refusal that answers the question: ollama's own reply when truncate=false and the prompt is
 # over num_ctx (measured on cbp's ollama 0.20.7: 400 {"error":"the input length exceeds the context length"}).
+# Ollama 0.40.19 words it differently (cbp, 2026-11-30, upgraded from 0.20.7): 400 {"error":"the prompt is
+# longer than the context length currently available to the model; shorten the prompt, ..."}. Both are kept:
+# the fleet runs both generations of server.
 # Any other status (401, 404, 429, 5xx, or a 400 for some other reason) says nothing about the seed's size.
 SEED_PROBE_CONTEXT_REFUSAL = ("exceeds the context length", "context length exceeded",
-                              "input length exceeds")
+                              "input length exceeds", "longer than the context length")
 
 
 def _ollama_post(url: str, payload: dict, timeout: float) -> dict:
@@ -1913,7 +1944,7 @@ def probe_seed_count(llm, msgs, tools, *, num_ctx, prior: float = None, act_form
     else "error"; none of them says anything about the seed, and none sets a value."""
     import socket
     import urllib.error
-    from sage.gateway.being_tool_loop import _convo_chars, uncounted_chars
+    from sage.gateway.being_tool_loop import _convo_chars, uncounted_chars, prompt_images, text_tokens
     out = {"result": None}
     if act_form == "json":
         out["result"] = "skipped_json_form"       # the JSON form sends another prompt shape (see #774)
@@ -1977,8 +2008,15 @@ def probe_seed_count(llm, msgs, tools, *, num_ctx, prior: float = None, act_form
     if not isinstance(toks, int) or isinstance(toks, bool) or toks <= 0:
         out["result"] = "no_count"
         return out
-    ratio = chars / toks
-    out.update(prompt_eval_count=toks, ratio=round(ratio, 3))
+    # a TEXT ratio, as measured_preflight_cpt's: the seed's images are out of the count (Nova, post-merge #850)
+    imgs = prompt_images(msgs)
+    out.update(prompt_eval_count=toks, prompt_images=imgs)
+    text = text_tokens(toks, imgs)
+    if text is None:
+        out["result"] = "implausible"
+        return out
+    ratio = chars / text
+    out["ratio"] = round(ratio, 3)
     if not 1.5 <= ratio <= 8.0 or (prior and ratio > prior * MEASURED_CPT_MAX_OVER_PRIOR):
         out["result"] = "implausible"
         return out
@@ -2127,6 +2165,17 @@ def measure_service(name: str, url: str, timeout: float = 3.0) -> str:
     in the same prompt is the fact the stale claim has to meet."""
     import socket
     from urllib.parse import urlparse
+    if url.startswith("unix:"):          # a unix socket: the same connect-only probe, at the path
+        path = url[len("unix:"):]
+        t0 = time.monotonic()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(path)
+                ms = (time.monotonic() - t0) * 1000
+            return f"- {name} (unix socket {path}): reachable, connected in {ms:.0f} ms"
+        except OSError as e:
+            return f"- {name} (unix socket {path}): NOT reachable ({type(e).__name__}: {e})"
     u = urlparse(url)
     host, port = u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)
     t0 = time.monotonic()
@@ -2855,7 +2904,7 @@ _RUNNING_CLAIM = re.compile(
     r"has(?:n'?t| not)(?: yet)? (?:completed|finished)|not (?:yet )?(?:completed|finished)|"
     r"results? (?:are |is )?(?:pending|coming|on (?:its|their|the) way)|"
     r"await\w*[^.\n]{0,60}results?|waiting (?:for|on)[^.\n]{0,60}results?)")
-_RUN_ANSWER = re.compile(r"^\[request_run\] I (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
+_RUN_ANSWER = re.compile(r"^\[request_run\] (?:I|The seat) (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
 # A seat answer written without the prefix ("I did not run scratch/x.py (sha ...)"): read only when the
 # path is plainly a runnable file, so "I ran into ..." is never taken for an answer.
 _RUN_ANSWER_BARE = re.compile(r"^I (ran|did not run) (\S+?\.(?:py|sh))[.,;:]?(?:\s|$)")
@@ -3613,6 +3662,24 @@ def decline_closing_for(cfg: Optional[dict]) -> Optional[str]:
     return v if v in DECLINE_CLOSINGS else None
 
 
+DECLINE_HEADS = ("third_person",)
+
+
+def decline_head_for(cfg: Optional[dict]) -> Optional[str]:
+    """instance.json `decline_head`: who a seat's request_run decline says did not run the file.
+    PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): absent, or any value not in DECLINE_HEADS, keeps
+    "[request_run] I did not run <path>." `"third_person"` writes "[request_run] The seat did not
+    run <path>." Measured on cbp-being alone (cbp-claude thread, 2026-11-29): the being turn after
+    a seat decline opened in the decline's own voice ("I did not run X ... I am declining to run
+    it") 18 times in 1,609 (1.1%), against 5 in 3,544 after other seat turns (0.1%) and 2 in 1,485
+    after a seat run (0.1%, so the run head "I ran" is not echoed); 23 of its 92 decline-voice
+    turns came in one echo loop on 2026-11-28. Copied with the being as subject, the first-person
+    head is a false claim about the being (it declined, it chose not to run); the third-person head
+    copied verbatim is still true. Recorded in every beat record where it is on."""
+    v = (cfg or {}).get("decline_head")
+    return v if v in DECLINE_HEADS else None
+
+
 NO_RESULT_LINES = ("on",)
 
 
@@ -4290,6 +4357,46 @@ def pending_turns(instance: Path, member: str) -> list:
     return ids, pend[-PENDING_TURNS:]
 
 
+def _nameable(cid: str, turn: dict, member: str) -> bool:
+    """True when a say can close `turn` by naming its seq in `answers`: someone else's written turn
+    with a seq. Not the room (say to room is spoken and records no answers) and not a heard line."""
+    try:
+        return bool(isinstance(turn, dict) and int(turn.get("seq") or 0) > 0 and cid != "room"
+                    and turn.get("from") != member and turn.get("via") != "voice")
+    except Exception:
+        return False
+
+
+class AnswerNamesSelected:
+    """The gate client, for the tool-form answer turn only: a say to the selected conversation that
+    names no `answers` is dispatched as answering the selected turn.
+
+    The JSON answer turn has always done this (answer_turn_json: "the one link this harness KNOWS
+    rather than the being asserting it", #675). The tool form did not, and its ask (ANSWER_ASK) names
+    `to` and the text only, so an answer given in the turn that exists to answer ONE selected turn
+    was recorded as answering nothing: on legion-being 2026-11-26..12-01, 8 of 8 answer-turn says.
+    What the being names itself is left exactly as it named it, and so is a say to anywhere else."""
+
+    def __init__(self, client, selected):
+        self._client, self._selected = client, selected
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def dispatch(self, intent):
+        sel = self._selected
+        try:
+            args = dict(getattr(intent, "args", None) or {})
+            if (getattr(intent, "effector", None) == "say" and sel is not None and int(sel.seq or 0) > 0
+                    and sel.cid != "room" and str(args.get("to") or "").strip() == sel.cid
+                    and args.get("answers") in (None, "", [])):
+                from sage.gateway.being_gate_client import BeingIntent
+                intent = BeingIntent("say", {**args, "answers": [int(sel.seq)]})
+        except Exception:
+            pass                       # fail-open: the say goes as the being wrote it
+        return self._client.dispatch(intent)
+
+
 def pending_selection(instance: Path, member: str, woke: Optional[list] = None) -> tuple:
     """(say_line, pending_block, say_first, target, selected) for the reflect turn: what is
     waiting on the being, the instruction naming who to answer, and the ONE turn selected to be
@@ -4321,8 +4428,17 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                              f"chars were not shown. It is seq {t.get('seq')}: memory_read path "
                              f"conversations/{cid}.jsonl start_line {t.get('seq')}]")
                 lines.append(f'- in "{cid}", {t.get("from")} said: {txt}')
+            # THE SEQ IS SAID HERE, WITH WHAT NAMING IT DOES. Since #675 a say closes only the turns its
+            # `answers` names, and this block (the reflect turn carries no conversation block) showed no
+            # seq and never mentioned answers. Measured on legion-being 2026-11-26..12-01: 110 of its 112
+            # delivered says to its seat recorded answers [], so every one of them left the turn in this
+            # list; the same two notes were selected, and replied to, in 18 consecutive beats.
+            named = ", ".join(f'seq {t.get("seq")} in "{cid}"' for cid, t in pend
+                              if _nameable(cid, t, member))
             block = ("Addressed to you and not yet answered:\n" + "\n".join(lines)
-                     + "\nYou may answer with say, or leave it. Both are allowed.")
+                     + "\nYou may answer with say, or leave it. Both are allowed."
+                     + (f" These are {named}. A say that puts the seq it answers in answers takes that "
+                        f"turn off this list; a say without answers leaves it here." if named else ""))
             # THE SELECTION POLICY: the newest turn that asks something; failing that, the newest
             # turn. Asks first because only an ask opens the answer phase — picking a newer
             # statement (a run result, say) over an older question would pass the question over
@@ -4383,20 +4499,28 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                                                    "kind": e["kind"]} for e in _ents],
                                        "chars": len(sel.context), "verbatim_cap": _cap_used,
                                        "delivered_reflect": False, "delivered_answer": False}
+            # THE CALL THIS LINE ASKS FOR NAMES THE TURN IT ANSWERS. It said "to set to <cid> and your
+            # message as the text"; a say made exactly as asked recorded answers [] and closed nothing, so
+            # the next beat selected the same turn and said again that it "has no answer yet". The seq is
+            # the real one, not a slot (see NO LITERAL EXAMPLE above).
+            _seq = sel.seq if _nameable(cid, t, member) else 0
+            _with_text = (f'{cid}, answers set to {_seq}, and your message as the text' if _seq
+                          else f'{cid} and your message as the text')
+            _to = f'{cid} and answers set to {_seq}' if _seq else f'{cid}'
             if sel.woke and not sel.asks:
                 first = (f'FIRST, before the numbered writes below: {who} just wrote to you, and that is '
                          f'what woke you. If you have something to say back, call say with to set to '
-                         f'{cid} and your message as the text. Replying is not required; the writes '
+                         f'{_with_text}. Replying is not required; the writes '
                          f'below happen either way.\n')
             elif sel.expects_reply:
                 first = (f'FIRST, before the numbered writes below: {who} asked you something '
                          f'and has no answer yet. If you have something to say, call say with '
-                         f'to set to {cid} and your message as the text. Answering is not '
+                         f'to set to {_with_text}. Answering is not '
                          f'required; the writes below happen either way.\n')
             elif sel.answers_ask:
                 first = (f'FIRST, before the numbered writes below: {who} replied to what you '
                          f'asked for, and no reply is owed. If you have something to say about what they sent — what '
-                         f'it shows, or what you will do next — call say with to set to {cid}. '
+                         f'it shows, or what you will do next — call say with to set to {_to}. '
                          f'Replying is not required; the writes below happen either way.\n')
             else:
                 # SAY ONLY WHAT WAS MEASURED (GPT on #147, seat seq 2966). This said "asked
@@ -4409,7 +4533,7 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                          f'reply was detected in what {who} last said, so no reply is owed. It may '
                          f'still tell you to do something; whether you do it is your choice. If '
                          f'you have something of your own to add — a follow-up question, or what '
-                         f'you will do now — call say with to set to {cid}. The writes below happen '
+                         f'you will do now — call say with to set to {_to}. The writes below happen '
                          f'either way.\n')
             return "", block, first, cid, sel
         if ids:
@@ -4495,7 +4619,7 @@ def recall_uptake(record: dict, results: list) -> dict:
             elif eff == "recall":
                 recalled += 1
             elif eff == "say" and getattr(env, "ok", False) and terms:
-                text = str(args.get("text") or "").lower()
+                text = str((args.get("text") if "text" in args else args.get("body")) or "").lower()  # say reads body when text is absent
                 if any(t in text for t in terms):
                     reuse += 1
     out["uptake"] = {"opened": opened, "recalled": recalled, "lexical_reuse": reuse}
@@ -4707,6 +4831,158 @@ def camera_frame_paths(last: Optional[dict], instance: Path) -> list:
     return out
 
 
+# --- a file the being looks at ----------------------------------------------------------
+#
+# A PICTURE IT MADE IS ONE IT CAN SEE. cbp-being, 2026-11-27 15:45Z: it drew xor-visualization.png
+# (training points and the decision boundary of the XOR network it had just trained), read it, and
+# was told its bytes were withheld and to "capture a new frame". Its model reads images (the same
+# one sprout-being sees its camera through), but the only images that ever reached it were camera
+# frames: JPEGs under scratch/camera/ or where a `camera` act wrote. So it asked dp four times in an
+# hour for an image channel binding, which could not have shown it anything: channel_egress carries
+# text, and a channel is an address, not a pair of eyes.
+#
+# WHAT COUNTS AS A REQUEST TO SEE A FILE. The being's own memory_read of a still image inside its
+# home, and nothing else, by the same rule as `camera` (dp, 2026-09-13: direct control, at its
+# discretion; no ambient feed). The picture rides the beat AFTER the read, like a capture does, and
+# is named as a file it read, never as a look through its eyes: a chart presented as "your last
+# look ... the room may have changed" would be a lie about the room.
+#
+# Bounded like a frame: at most LOOK_MAX_FILES per beat (the most recent reads), each shrunk to
+# FRAME_MAX_EDGE and re-encoded as JPEG (~FRAME_TOKENS each), and only for a model that reads images
+# (frames_the_model_can_read), so a seat on a text model loses the picture, never the beat.
+LOOK_MAX_FILES = 2
+LOOK_MAX_BYTES = 20_000_000  # a still image larger than this is not a chart or a frame; refuse to guess
+
+
+def looked_file_paths(last: Optional[dict], instance: Path) -> list:
+    """The still images the previous beat's successful memory_reads promised to show, inside the home only.
+
+    Most recent last, each once, at most LOOK_MAX_FILES. THE PATH IS THE ONE THE READ ACTUALLY READ:
+    the trace's `looked` (ResultEnvelope.looked), which memory_read sets exactly when its receipt says
+    the picture rides the next beat. Never the raw `args.path` re-resolved here: memory_read repairs
+    paths (`/scratch/x.png` is read as the home's scratch/x.png), and a second resolver drops what the
+    first one read and promised (Nova on SAGE #850). A read with no `looked` promised nothing. The home
+    check stays as a guard on the record itself."""
+    from sage.gateway.reference_f1a import lookable_kind
+    home = Path(instance).resolve()
+    out: list = []
+    for phase in ("explore", "posture", "reflect", "act_after_answer"):
+        rec = (last or {}).get(phase) if isinstance(last, dict) else None
+        for t in (rec or {}).get("trace") or [] if isinstance(rec, dict) else []:
+            if not (isinstance(t, dict) and t.get("effector") == "memory_read" and t.get("ok")):
+                continue
+            # BYTE FOR BYTE, never trimmed: " image.png" is a valid name and a different file from
+            # "image.png" (Nova, post-merge on #850: a trimmed red " image.png" rode as a blue "image.png").
+            rel = t.get("looked")
+            if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+                continue
+            try:
+                p = (home / rel).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if home not in p.parents or not p.is_file():
+                continue
+            if p in out:
+                out.remove(p)
+            out.append(p)
+    return [p for p in out if lookable_kind(p)][-LOOK_MAX_FILES:]
+
+
+def _image_b64(p: Path):
+    """(b64 JPEG or None, why) for a still image in any format PIL reads; transparency lands on white."""
+    try:
+        if p.stat().st_size > LOOK_MAX_BYTES:
+            return None, f"larger than {LOOK_MAX_BYTES} bytes"
+        import io
+        from PIL import Image
+        with Image.open(p) as im:
+            im.seek(0)  # a GIF's first frame
+            im.load()
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                flat = Image.new("RGB", rgba.size, "white")
+                flat.paste(rgba, mask=rgba.split()[3])
+            else:
+                flat = im.convert("RGB")
+        w, h = flat.size
+        if max(w, h) > FRAME_MAX_EDGE:
+            scale = FRAME_MAX_EDGE / max(w, h)
+            flat = flat.resize((max(1, round(w * scale)), max(1, round(h * scale))))
+        buf = io.BytesIO()
+        flat.save(buf, "JPEG", quality=85)
+        return base64.b64encode(buf.getvalue()).decode("ascii"), None
+    except Exception as e:
+        return None, f"could not be decoded as an image ({type(e).__name__})"
+
+
+def looked_files(paths: list, instance: Path, now: Optional[float] = None) -> list:
+    """Every (b64, meta) for the files in `paths`, in order. meta names the file as the being does."""
+    now = time.time() if now is None else now
+    home = Path(instance).resolve()
+    out = []
+    for p in paths:
+        try:
+            st = p.stat()
+            shown = str(p.relative_to(home))
+        except (OSError, ValueError):
+            continue
+        written = datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+        b64, why = _image_b64(p)
+        out.append((b64, {"kind": "file", "path": str(p), "shown": shown, "written": written,
+                          "age_s": round(now - st.st_mtime, 1), "carried": b64 is not None, "why": why}))
+    return out
+
+
+def attached_images(pairs) -> list:
+    """The b64 images of (b64 or None, meta) pairs that will actually ride: what the window is charged for."""
+    return [b for b, _m in (pairs or []) if b is not None]
+
+
+#: Why a file picture was taken back off a seed that would not fit (heartbeat.main, after fit_seed_calibrating).
+NO_ROOM_FOR_LOOK = "the window had no room for it this beat; read it again to see it"
+
+
+def withhold_for_room(pairs) -> list:
+    """The same (b64, meta) pairs with every attached file picture withheld, saying why: the seed did not fit."""
+    return [(None, dict(m, carried=False, why=NO_ROOM_FOR_LOOK)) if b is not None else (b, m)
+            for b, m in (pairs or [])]
+
+
+def look_line(metas, frames_carried: int = 0) -> str:
+    """One line naming the files attached because the being read them; '' when it read none.
+
+    UNMEASURED WORDING. It borrows the shape vision_line measured for frames (a concrete thing to
+    produce, "naming the file", and verbs after), but it has not had vision_line's trial on a vision
+    model. Run that trial (both branches, twice) before reading anything into how the being uses it."""
+    metas = list(metas or [])
+    if not metas:
+        return ""
+    carried = [m for m in metas if m.get("carried")]
+    if not carried:
+        names = ", ".join(str(m.get("shown", "?")) for m in metas)
+        why = str(metas[-1].get("why") or "it could not be attached")
+        return (f"Image: the file{'s' if len(metas) > 1 else ''} you read last beat ({names}) "
+                f"{'are' if len(metas) > 1 else 'is'} NOT attached ({why}). Nothing you say about "
+                f"{'their' if len(metas) > 1 else 'its'} contents this beat is a look.")
+    n = len(carried)
+    it = "them" if n > 1 else "it"
+    shown = ", ".join(f"{m.get('shown', '?')} (written {m.get('written', '?')})" for m in carried)
+    # A FILE THAT DID NOT RIDE BESIDE ONE THAT DID is still named, with why (Nova on #850), so the being
+    # does not take the one picture it holds for both.
+    missed = [m for m in metas if not m.get("carried")]
+    tail = ("" if not missed else " Not attached: " + "; ".join(
+        f"{m.get('shown', '?')} ({m.get('why') or 'it could not be attached'})" for m in missed) + ".")
+    lead = (f"After the camera frame{'s' if frames_carried > 1 else ''} named above, " if frames_carried
+            else "")
+    when = "after describing the frame" if frames_carried else "as your first output"
+    return (f"Image: {lead}{n} file{'s' if n > 1 else ''} you read last beat "
+            f"{'are' if n > 1 else 'is'} attached to this turn as {'pictures' if n > 1 else 'a picture'}, "
+            f"in this order: {shown}. {'They are files' if n > 1 else 'It is a file'} in your home, not a "
+            f"look through your eyes. {'They are' if n > 1 else 'It is'} ALREADY here: you are holding "
+            f"{it} now. Describe {it} in text {when}, naming {'which file' if n > 1 else 'the file'}; act "
+            f"with verbs after that.{tail}")
+
+
 def _frame_b64(p: Path) -> Optional[str]:
     """One captured frame becomes a b64 string for the seed — or None.
 
@@ -4821,6 +5097,22 @@ def model_reads_images(model: str, host: Optional[str] = None, timeout: float = 
         return _READS_IMAGES[model]
     _VISION_UNKNOWN[model] = err
     return False
+
+
+def image_refusal_for(model: str, reads=None) -> Optional[str]:
+    """None when `model` reads images, else why a picture it reads cannot be shown to it: memory_read's
+    question before it promises a file "attached to your NEXT beat" (cbp-being, 2026-11-30 09:06Z: promised,
+    then withheld one beat later with "your model cannot read images").
+
+    Only a DEFINITE no refuses. An unanswered question (a busy server; model_reads_images's _VISION_UNKNOWN) is
+    not a fact about the model: the read keeps its promise, and the next beat asks again and, if it still cannot
+    attach the picture, says why (vision_withheld_why)."""
+    if (reads or model_reads_images)(model):
+        return None
+    if reads is None and model in _VISION_UNKNOWN:
+        return None
+    return (f"the model server lists no vision for your model ({model}), and a picture is only ever shown "
+            f"to a model it says reads images")
 
 
 def vision_withheld_why(model: str) -> str:
@@ -4949,7 +5241,7 @@ def fresh_frames(instance: Path, worktree: Optional[str], since: Optional[float]
     return out
 
 
-def vision_line(metas) -> str:
+def vision_line(metas, files_attached: int = 0) -> str:
     """One line telling the being whether it can SEE this beat, and what to do either way.
 
     THE HARNESS KNEW AND NEVER SAID. `compose` sets `user_msg["images"]` and the seed text
@@ -5030,6 +5322,14 @@ def vision_line(metas) -> str:
                 f"capture rides your NEXT beat, not this one. Describe {it} in text as your "
                 f"first output, naming {'which frame' if n > 1 else 'the frame'}; act with "
                 f"verbs after that.")
+    if files_attached:
+        # NOT "anything you see is confabulation" when a picture IS attached: the file the being read
+        # rides this turn (look_line names it), and only the room is unseen.
+        return (f"Vision: no camera frame this beat, so nothing attached shows the room; the "
+                f"{'pictures' if files_attached > 1 else 'picture'} with this turn "
+                f"{'are files' if files_attached > 1 else 'is a file'} you read, named below. Your "
+                f"`camera` act IS the request to see the room, and a frame rides the beat AFTER the "
+                f"one that captured it.")
     if metas:
         why = str(metas[-1].get("why") or "it was not fresh")
         return (f"Vision: NO frame this beat — {len(metas)} candidate"
@@ -5077,7 +5377,8 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
             header: str, state: str, recall: str, inbox: str, digest: str,
             frame: Optional[str] = None, frames: Optional[list] = None,
             frame_metas: Optional[list] = None, museum: str = "",
-            tools: Optional[list] = None, posture_framing: Optional[str] = None):
+            tools: Optional[list] = None, posture_framing: Optional[str] = None,
+            looks: Optional[list] = None):
     """The explore turn(s) of a beat: (seed messages, second user turn or None).
 
     Posture-first: posture in the system prompt; one user turn with state, inbox, recall,
@@ -5109,7 +5410,17 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
     if not _frames:
         _metas = [dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
                   for m in _metas]
-    header = header + "\n" + vision_line(_metas)
+    # FILES THE BEING READ ride after its camera frames, and the same rule holds: the line is built
+    # from the list that is attached, so a file that is not attached is never said to be.
+    # `looks` is looked_files' (b64 or None, meta) pairs: ONE keyword, because main's compose call is
+    # pinned from bytecode (test_frame_producer) and two more keywords tip CPython into a dict call.
+    _looks = attached_images(looks)
+    _lmetas = [m if b is not None else dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
+               for b, m in (looks or [])]
+    header = header + "\n" + vision_line(_metas, files_attached=len(_looks))
+    if (_ll := look_line(_lmetas, frames_carried=len(_frames))):
+        header = header + "\n" + _ll
+    _frames = _frames + _looks
     if not act_first:
         system = SYSTEM.format(name=name, machine=machine, member=member,
                                posture=posture_text, museum=_museum_block(museum))
@@ -5152,6 +5463,7 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
 # text over the bare "ok": journal, todo.md and memory #363 all record the edit as refused.
 # An act the being did is the one thing the record is sure of; let it say what happened.
 RECORD_RESULT_CHARS = 240
+RECORD_STDOUT_TAIL_CHARS = 160   # a failed run's last stdout line, shown beside its error
 
 
 # A RUN THAT EXITED NON-ZERO IS NOT "ok". A successful dispatch envelope means the run
@@ -5168,13 +5480,63 @@ def _script_exit(i, e):
     return None
 
 
+# A CLEAN RUN'S STDOUT KEEPS ITS END, AND SAYS WHERE IT WAS CUT. Measured 2026-11-30 on
+# cbp-being: scratch/power-iter-drops.py exited 0 with 2,912 chars of stdout, 20 lines
+# "rates[i] = ..." rising 0.1662 -> 0.3587 and then a summary line. The JSON-head cut above
+# spent ~100 of its 240 chars on "script"/"files"/"exit" keys and stopped at "rates[5] = …".
+# Four beats in a row journaled "rates[5]=..." and the 02:01Z beat concluded the rate was
+# "~0.27-0.28, slower than 0.36": the mean of rates[1..4], the only rows it was shown. A script
+# prints its conclusion LAST, so a head-only cut drops exactly the lines a run is for.
+RECORD_STDOUT_HEAD = 100
+RECORD_STDOUT_TAIL = 220
+
+
+def _clean_run_verdict(i, e):
+    """'ok: ...' for a run that exited 0 with string stdout (head + tail, cut named), else None."""
+    if getattr(i, "effector", None) != "run":
+        return None
+    res = getattr(e, "result", None)
+    if not isinstance(res, dict) or type(res.get("exit")) is not int or res.get("exit") != 0:
+        return None
+    out = res.get("stdout")
+    if not isinstance(out, str):
+        return None
+    flat = " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())
+    if not flat:
+        shown = "no stdout"
+    elif len(flat) <= RECORD_STDOUT_HEAD + RECORD_STDOUT_TAIL:
+        shown = f"stdout: {flat}"
+    else:
+        cut = len(flat) - RECORD_STDOUT_HEAD - RECORD_STDOUT_TAIL
+        shown = (f"stdout begins: {flat[:RECORD_STDOUT_HEAD]} [… {cut} chars of stdout not shown here …]"
+                 f" stdout ends: {flat[-RECORD_STDOUT_TAIL:]}")
+    err = [ln.strip() for ln in str(res.get("stderr") or "").splitlines() if ln.strip()]
+    if err:
+        shown += f" (stderr ends: {err[-1][:120]})"
+    script = res.get("script")
+    return f"ok: ran{' ' + str(script) if script else ''}, exit 0. {shown}"
+
+
 def _record_line(i, e) -> str:
     code = _script_exit(i, e) if e.ok else None
+    clean = _clean_run_verdict(i, e) if e.ok and code is None else None
     if code is not None:
         res = e.result
         tail = [ln.strip() for ln in str(res.get("stderr") or res.get("stdout") or "").splitlines() if ln.strip()]
         why = tail[-1][:RECORD_RESULT_CHARS] if tail else "no output"
         verdict = f"ran, and the script FAILED (exit {code}): {why}"
+        # WHAT IT PRINTED BEFORE IT FAILED IS STILL WHAT IT PRINTED. cbp-being 2026-11-30 15:26Z
+        # (beat heartbeat-3600cae71695): the seat asked which Final Accuracy line the run prints. The
+        # run trained, printed "Final Accuracy: 0.5000" as its last stdout line, then crashed in a
+        # plot call (exit 1). This record showed only the stderr line, the explore stub had elided
+        # stdout, and the say reported "0.9999999999999998 ... runs successfully": an answer with
+        # no line in view to read it from. A failed run's last stdout line rides beside its error.
+        if res.get("stderr"):
+            out = [ln.strip() for ln in str(res.get("stdout") or "").splitlines() if ln.strip()]
+            if out:
+                verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
+    elif clean is not None:
+        verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
@@ -5205,7 +5567,17 @@ def _record_line(i, e) -> str:
         verdict = "failed, and nothing said why (a harness defect, not something you did)"
     else:
         verdict = ("error " + str(e.error))[:200]
-    return f"- {i.effector} {json.dumps(i.args, default=str)[:200]} -> {verdict}"
+    # A CUT ARGUMENT MUST SAY IT WAS CUT. Measured on cbp-being 2026-11-30 01:53Z: a settle was
+    # refused ("evidence holds at most 200 characters") and retried at once, and the retry landed.
+    # The refused call's args, cut at 200 inside the answer string, ran straight into its verdict:
+    # `"answer": "0.3635 (approximately 0.36, which -> error evidence holds at most ...`. Reflect
+    # quoted that whole run to the seat as the entry's stored answer, said the entry "does NOT
+    # match", and promised the settle it had already made. 91 such splices sit in its journal and
+    # todo files since October. An ellipsis and a closed brace mark where the call's text stops.
+    args = json.dumps(i.args, default=str)
+    if len(args) > 200:
+        args = args[:200] + "…(cut)}"
+    return f"- {i.effector} {args} -> {verdict}"
 
 
 REFLECT_SYSTEM = HEAD + " " + STEPS + """
@@ -5416,6 +5788,11 @@ def main(argv=None) -> int:
     _frames = frames_the_model_can_read(_frames, args.model)
     _frame_b64s = [b for b, m in _frames if b is not None]
     _frame_metas = [m for _, m in _frames]
+    # A FILE IT READ, shown as a file (looked_file_paths). A camera frame already riding is not shown twice.
+    _riding = {m.get("path") for b, m in _frames if b is not None}
+    _looks = looked_files([p for p in looked_file_paths(last, instance) if str(p) not in _riding], instance)
+    _looks = frames_the_model_can_read(_looks, args.model)
+    _look_metas = [m for _, m in _looks]
 
     scope_record = {}
 
@@ -5729,6 +6106,11 @@ def main(argv=None) -> int:
     _services = measure_service("long-term memory (membot)", _membot_url)
     _hestia_url = getattr(getattr(client, "_dispatcher", None), "endpoint", None) \
         or "http://127.0.0.1:7711/mcp"
+    # Probe the way the beat's own calls go (legion on #877): with HESTIA_SOCKET named, a TCP probe would report on
+    # a door the being does not use, and "reachable" there says nothing about its socket.
+    from sage.gateway.hestia_witness import _ENDPOINT as _hestia_default, hestia_socket as _hestia_socket
+    if _hestia_url == _hestia_default and _hestia_socket():
+        _hestia_url = "unix:" + _hestia_socket()
     _services += "\n" + measure_service("governance daemon (hestia)", _hestia_url)
     # PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): `service_notes: false` stops the per-beat journal
     # and unit exports and retires the beat-written copies (service_notes_for).
@@ -5772,7 +6154,7 @@ def main(argv=None) -> int:
     # third of the working room at a 24k window — un-budgeted it pushes the beat over the wall
     # and the conversation block takes the blame.
     from sage.gateway.being_tool_loop import uncounted_chars, preflight_tokens, preflight_cpt
-    from sage.gateway.being_tool_loop import _convo_chars as btl_convo_chars, WINDOW_SEND_MARGIN as _WSM
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN as _WSM
     # the step-1 ratio, measured on this being's own recent beats when there are enough (#582 part 2)
     try:
         llm.preflight_cpt_measured = None      # the prior is the declared/default ratio, never last beat's
@@ -5793,7 +6175,9 @@ def main(argv=None) -> int:
     # well under the window. Recorded as preflight_cpt.fit_cpt.
     _fit_cpt = fit_cpt(_cpt_cal)
     _cpt_cal["fit_cpt"] = _fit_cpt
-    _frame_chars = sum(int(FRAME_TOKENS * _fit_cpt) for _ in _frame_b64s)
+    # EVERY ATTACHED IMAGE: camera frames and the files the being read (Nova on #850: this charged only
+    # _frame_b64s, so a file picture cost the part-wise fitters nothing). A withheld one costs nothing.
+    _frame_chars = sum(int(FRAME_TOKENS * _fit_cpt) for _ in _frame_b64s + attached_images(_looks))
     _other = (len(posture()) + len(inbox) + _schema_chars + 1200 + _frame_chars
               + 1200 + 400 + LOOP_GROWTH_CHARS)
     state_block, conv_rung, conv_intervention = fit_state(
@@ -5823,6 +6207,7 @@ def main(argv=None) -> int:
         return compose(
             act_first, name=name, machine=machine, member=args.member, posture_text=posture(),
             museum=museum_line, frames=_frame_b64s, frame_metas=_frame_metas, tools=_explore_tools,
+            looks=_looks,
             posture_framing=posture_framing_for(instance_config(instance)),
             header=(f"Heartbeat at {now:%Y-%m-%d %H:%M} UTC. Window since your last beat: about {hours:.1f}h.\n"
                     f"{render_clock(_clock)}\n"
@@ -5871,11 +6256,22 @@ def main(argv=None) -> int:
             cpt=preflight_cpt(llm))
 
     _probe_form = explore_turn_mode(instance)       # the form explore will send the seed in
-    (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = fit_seed_calibrating(
-        _fit_seed,
-        lambda: probe_seed_count(llm, _render_seed(CONV_LADDER[_rung_index0], _digest0, _recall0)[0],
-                                 _explore_specs, num_ctx=_num_ctx, prior=_cpt_prior, act_form=_probe_form),
-        llm, _cpt_cal)
+
+    def _fit_all():
+        return fit_seed_calibrating(
+            _fit_seed,
+            lambda: probe_seed_count(llm, _render_seed(CONV_LADDER[_rung_index0], _digest0, _recall0)[0],
+                                     _explore_specs, num_ctx=_num_ctx, prior=_cpt_prior, act_form=_probe_form),
+            llm, _cpt_cal)
+    (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
+    # A PICTURE THE BEING READ MUST NOT COST IT THE BEAT. Charged honestly (preflight_tokens counts
+    # images since #850), file images can tip a seed past the sparsest rung, and the fitter's last word
+    # is then to refuse explore. They are the one part of the seed the being can ask for again, so they
+    # go first, with the reason said in the seed; camera frames and everything else stay as fitted.
+    if isinstance(_seed_iv, dict) and _seed_iv.get("still_refused") and attached_images(_looks):
+        _looks = withhold_for_room(_looks)
+        _look_metas = [m for _, m in _looks]
+        (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
     if _seed_rung != conv_rung:
         conv_rung, state_block = _seed_rung, _states[_seed_rung]
     _conv_dir_plan = None
@@ -5893,9 +6289,8 @@ def main(argv=None) -> int:
     # and at the prior, so a beat the measured ratio admitted (or a cut it caused) is visible against the
     # server's own count of the same prompt, explore.generates[0].prompt_eval_count.
     try:
-        _seed_chars = btl_convo_chars(seed) + _seed_uncounted
-        _cpt_cal["seed_est_used"] = int(_seed_chars / _cpt_cal["used"])
-        _cpt_cal["seed_est_prior"] = int(_seed_chars / _cpt_prior)
+        _cpt_cal["seed_est_used"], _cpt_cal["seed_est_prior"] = seed_estimates(
+            seed, _seed_uncounted, _cpt_cal["used"], _cpt_prior)
         _cpt_cal["admitted_by_calibration"] = bool(
             _cpt_cal["source"] in ("measured", "measured_provisional", "probe") and isinstance(_num_ctx, int)
             and _cpt_cal["seed_est_prior"] > _num_ctx - _WSM >= _cpt_cal["seed_est_used"])
@@ -6188,7 +6583,7 @@ def main(argv=None) -> int:
                                                  if "camera" not in (_unavail or {}) else None))
             else:
                 answer = run_ollama_tool_turn(
-                    client, llm,
+                    AnswerNamesSelected(client, selected), llm,
                     [{"role": "system", "content": ANSWER_SYSTEM.format(name=name, machine=machine,
                                                                         member=args.member)},
                      # The acts go FIRST, ahead of what it is answering. Measured 2026-09-21, beat
@@ -6364,6 +6759,7 @@ def main(argv=None) -> int:
         return [{"effector": i.effector, "args": dict(i.args or {}), "ok": e.ok, "refused": e.refused,
                  "pending": e.pending, "error": e.error, "note": getattr(e, "note", "") or None,
                  "witness_id": e.witness_id,
+                 **({"looked": e.looked} if getattr(e, "looked", None) else {}),
                  "rule": getattr(e.verdict, "rule", None) if e.verdict else None,
                  "result": (e.result if isinstance(e.result, (str, int, float, dict, list, type(None))) else str(e.result))}
                 for i, e in res.trace]
@@ -6397,6 +6793,7 @@ def main(argv=None) -> int:
         "answer_context": LAST_ANSWER_CONTEXT,
         "tool_offer": {"mode": "by_use", "by_name": list(_by_name)} if _by_name else None,
         "decline_closing": decline_closing_for(instance_config(instance)),
+        **({"decline_head": _dh} if (_dh := decline_head_for(instance_config(instance))) else {}),
         "no_result_line": no_result_line_for(instance_config(instance)),
         "answered_run_wake": answered_run_wake_for(instance_config(instance)),
         "posture_framing": posture_framing_for(instance_config(instance)),
@@ -6428,6 +6825,8 @@ def main(argv=None) -> int:
         # images on the composed seed, the thing actually sent. The two differed for 395
         # beats and no field recorded it.
         "frames": _frame_metas,
+        # Files the being read last beat and was shown (or told why not), beside its camera frames.
+        "looks": _look_metas,
         "body": getattr(own_state, "last_body", None),
         "images_attached": sum(len(m.get("images") or []) for m in seed),
         # S1 instruments: JOIN (session -> beat, attributed) and ACCOUNT (own account, verbatim hash)

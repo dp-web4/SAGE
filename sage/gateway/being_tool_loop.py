@@ -636,11 +636,32 @@ EMPTY_THINKING_NAME_MIN_CHARS = 4000
 # drafted", it was read, then journaled as "Results confirmed ... (exit code 0)" and stored as
 # remember #7968 -- the script had exited 1 at the seat 4 min earlier. legion-being's drafts
 # (smallest 7,203 chars) clear the size bar unaided, so size alone decides.
+# A REPEATED LINE IS NOT A DRAFT EITHER (2026-11-30). Size was counted with repeats in it. cbp-being
+# 19:43Z: a `length` cut of 7,880 chars was a premise list, then "The last run ... printed:" and
+# ~95 alternating `"Predicted: 0.0000000000000000"` / `"Predicted: 1.0000000000000000"` lines no
+# run ever printed (the script has no such print). Named as "what you drafted", it was read, and
+# the next say answered the seat's "what is the last line that run prints?" with that invented
+# line. Each distinct line once, it is 392 chars. Of the instance's 73 kept files at or over the
+# bar that day, 15 fall under it once repeated lines are dropped. So the bar is measured on the
+# distinct lines (first occurrence each, in order): a real draft repeats few whole lines.
+def _distinct_line_chars(text: str) -> int:
+    seen, total = set(), 0
+    for line in text.splitlines():
+        key = line.strip()
+        if key and key not in seen:
+            seen.add(key)
+            total += len(line) + 1
+    return total
+
+
 def empty_thinking_worth_naming(raw: dict, thinking: str) -> bool:
     """Whether the stopped-thinking nudge should point the being at its kept thinking:
-    only when the returned text is long enough to hold a draft. `raw` is unused, kept for
-    the call signature (a `length` cut with little text returned is a restatement)."""
-    return len(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
+    only when the returned text, each distinct line counted once, is long enough to hold a
+    draft. `raw` is unused, kept for the call signature (a `length` cut with little text
+    returned is a restatement; one that loops on a line is a loop, not a draft)."""
+    if len(thinking) < EMPTY_THINKING_NAME_MIN_CHARS:
+        return False
+    return _distinct_line_chars(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
 
 
 def keep_empty_thinking(root: Optional[str], raw: dict, msg: dict) -> Optional[str]:
@@ -1141,10 +1162,44 @@ def uncounted_chars(tools, act_form: str = "native") -> int:
     return (len(json.dumps(tools)) if (tools is not None and act_form != "json") else 0) + _TEMPLATE_CHARS
 
 
+#: What one attached image costs in prompt tokens before the server has counted anything. The same
+#: measurement as heartbeat.FRAME_TOKENS (an image capped at FRAME_MAX_EDGE, qwen38-heretic:q3km-vl,
+#: 2026-09-14); a test pins the two equal. Here rather than imported, because heartbeat imports this module.
+IMAGE_TOKENS = 591
+
+
+def prompt_images(msgs) -> int:
+    """How many images a message list carries (what `preflight_tokens` charges IMAGE_TOKENS for)."""
+    return sum(len(m.get("images") or ()) for m in msgs if isinstance(m, dict))
+
+
+def text_tokens(prompt_eval_count, images) -> Optional[int]:
+    """The server's count of a prompt less its images: the tokens its TEXT cost, or None if nothing is left.
+
+    CALIBRATION IS OF TEXT, BECAUSE THE PREFLIGHT CHARGES IMAGES ON TOP (Nova, post-merge on SAGE #850).
+    A ratio learned as text chars / WHOLE count already holds the images in its denominator; dividing a
+    seed's chars by it and then adding IMAGE_TOKENS per image charges them twice. Nova's fixture: 20,000
+    chars, two images, a whole count of 7,000, estimated at 8,399 against a send line of 7,936, so the
+    seed was refused and its pictures withheld though it fit. Taken out here, a seed shaped like the
+    sample estimates back to the server's own count (chars / (chars / text) + images * IMAGE_TOKENS)."""
+    try:
+        t = int(prompt_eval_count) - int(images or 0) * IMAGE_TOKENS
+    except (TypeError, ValueError):
+        return None
+    return t if t > 0 else None
+
+
 def preflight_tokens(msgs, uncounted: int, llm) -> float:
     """The step-1 preflight's estimate of a prompt with no server count yet: whole prompt over this
-    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN."""
-    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm)
+    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN.
+
+    AN IMAGE IS PROMPT TOO. `_convo_chars` counts text and tool arguments, so a seed carrying images
+    estimated the same with or without them: Nova on SAGE #850 measured 7,900 tokens either way for a
+    seed with two, at num_ctx 8,192, where the images add ~1,182. Each attached image is charged
+    IMAGE_TOKENS here, so the whole-seed fitter sees them; the server's count anchors every later step.
+    The ratio it divides by is therefore a TEXT ratio: both calibrators take the images out of the
+    server's count first (text_tokens)."""
+    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm) + prompt_images(msgs) * IMAGE_TOKENS
 
 
 def preflight_refuses(est: float, num_ctx) -> bool:
@@ -1196,6 +1251,54 @@ def repeat_loop(text: str) -> Optional[dict]:
     if distinct / len(grams) >= REPEAT_DISTINCT_BELOW:
         return None
     return {"words": len(words), "tail_ngrams": len(grams), "distinct": distinct}
+
+
+# THE ARGUMENT NAMES, RESTATED WHERE THE TEMPLATE DROPS THE SCHEMAS (#275 option b, pub 2026-11-29). On a
+# `tools_on_last_user_only` template (ollama's llama3.1) a prompt that ends in a tool result carries no tool
+# schemas at all, so from the second call of a phase the model names arguments from memory. Measured on
+# pub-being 11-10..11-19 (argument-shape failures only): memory_edit 0/6 at step 0 vs 212/465 at steps 1+, say
+# 0/27 vs 56/139; 25 of the say failures came right after a peer_ask and sent peer_ask's `body` (10-21 first
+# call 1.9% vs later 28.7%). Re-sending the schemas costs ~4.3k tokens a step; one line of names costs a few
+# hundred. Required names first, then optional ones; the two-mode verb says which names go together.
+_ARG_HINTS = {
+    "memory_edit": "path, new, and EITHER old (exact text) OR start_line and end_line",
+}
+
+
+def arg_reminder(tools) -> str:
+    """One compact line per offered verb: `name(required; optional: …)`. Empty when there are no tools."""
+    parts = []
+    for t in tools or []:
+        f = (t or {}).get("function") or {}
+        name = f.get("name")
+        if not name:
+            continue
+        if name in _ARG_HINTS:
+            parts.append(f"{name}({_ARG_HINTS[name]})")
+            continue
+        params = f.get("parameters") or {}
+        req = list(params.get("required") or [])
+        opt = [k for k in (params.get("properties") or {}) if k not in req]
+        sig = ", ".join(req) + (("; optional: " if req else "optional: ") + ", ".join(opt) if opt else "")
+        parts.append(f"{name}({sig})")
+    if not parts:
+        return ""
+    return ("[Tool argument names, restated because the full tool descriptions are not shown after a tool "
+            "result: " + " · ".join(parts) + "]")
+
+
+def _wants_arg_reminder(client) -> bool:
+    """Per instance, opt-out: instance.json `post_tool_arg_reminder: false` turns it off."""
+    root = getattr(client, "memory_root", None)
+    if not root:
+        return True
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        cfg = _json.loads((_P(root) / "instance.json").read_text())
+        return cfg.get("post_tool_arg_reminder", True) is not False
+    except Exception:
+        return True
 
 
 def _tail_kind(llm, msgs) -> Optional[str]:
@@ -1548,6 +1651,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
     except Exception:
         reserve = _ANSWER_RESERVE
     tools = tools if tools is not None else ollama_tools()
+    _reminder = (arg_reminder(tools) if getattr(llm, "tools_on_last_user_only", False)
+                 and _wants_arg_reminder(client) else "")
     # THE SCHEMAS THIS TURN ACTUALLY SENDS (#490). Step 1's preflight used _UNCOUNTED_CHARS, a constant
     # set when the schemas were ~11,700 chars; by 2026-10-19 the 35 verbs measured 26,649 (full) and
     # 17,781 (brief), so the preflight under-counted step 1 by up to ~4.9k tokens -- the direction the
@@ -1717,6 +1822,10 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
             compacted.append({"step": len(thoughts), "elisions": len(_elided),
                               "chars": sum(e["chars"] for e in _elided),
                               "after": convo_composition(msgs)})
+        # After compaction, so the line is never elided and the window arithmetic below counts it.
+        if (act_form == "tools" and _reminder and _tail_kind(llm, msgs) == "after_turn"
+                and msgs and msgs[-1].get("role") == "tool"):
+            msgs[-1] = {**msgs[-1], "content": f"{msgs[-1].get('content', '')}\n\n{_reminder}"}
         try:
             _ctx = int(getattr(llm, "num_ctx", None) or 0)
         except (TypeError, ValueError):
@@ -1979,8 +2088,9 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
             entry["retry_cause"] = retry_cause   # what the FIRST attempt hit; the counts above are the retry's
         if raw.get("done_reason") == "length":
             _rep = repeat_loop(" ".join([str(resp.get("content") or "")] + [
-                json.dumps((c.get("function") or {}).get("arguments"), default=str)
-                for c in (resp.get("tool_calls") or [])]))
+                json.dumps(c["function"].get("arguments"), default=str)
+                for c in (resp.get("tool_calls") or [])
+                if isinstance(c, dict) and isinstance(c.get("function"), dict)]))
             if _rep:
                 entry["repeat_loop"] = _rep
         # WHAT WAS SENT, IN THE PREFLIGHT'S OWN UNITS (#582 part 2). Beside the server's count of the same
@@ -1993,6 +2103,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
                 and not retried and not response_from_json_act
                 and not generates and _tail in (None, _TAIL_USER)):
             entry["prompt_chars"] = _convo_chars(msgs) + uncounted
+            # the images in that same count, so calibration can take them out (text_tokens; Nova on #850)
+            entry["prompt_images"] = prompt_images(msgs)
         if _server_cut:
             entry["server_cut"] = _server_cut
             entry["window_full"] = "server_cut"

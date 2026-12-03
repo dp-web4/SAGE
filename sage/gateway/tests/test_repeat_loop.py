@@ -3,6 +3,8 @@
 pub-being 11-08..11-21: 19 cuts at num_predict, 17 of them one physical line ("6 distinct words in 335"), and
 `looped` (identical CALLS repeated) stayed null on every one. Judged only on a `length` stop, on the share of
 distinct 8-word sequences in the reply's tail."""
+import pytest
+
 from sage.gateway.being_tool_loop import repeat_loop, run_ollama_tool_turn
 from sage.gateway.tests.test_tool_loop_window_full import _Client, _LLM
 
@@ -46,3 +48,18 @@ def test_a_repeat_inside_a_tool_calls_argument_is_named_too():
                                                           "eval_count": 5}}
     r = run_ollama_tool_turn(_Client(), _LLM([cut, done]), [{"role": "user", "content": "go"}], max_steps=2)
     assert r.generates[0].get("repeat_loop")
+
+
+@pytest.mark.parametrize("malformed", [None, False, 12, "broken", [], {}])
+def test_recording_a_length_cut_leaves_malformed_rows_to_the_existing_parser(malformed):
+    calls = [malformed, {"function": {"name": "witness", "arguments": {"event": LOOP_LINE}}}]
+    cut = {"content": "", "tool_calls": calls,
+           "raw": {"done_reason": "length", "prompt_eval_count": 2000, "eval_count": 3000}}
+    done = {"content": "done", "tool_calls": [],
+            "raw": {"done_reason": "stop", "eval_count": 5}}
+    client, llm = _Client(), _LLM([cut, done])
+    r = run_ollama_tool_turn(client, llm, [{"role": "user", "content": "go"}], max_steps=2)
+    assert r.reply == "done" and len(llm.sent) == 2
+    assert client.calls == ["?", "witness"], "the existing parser still supplies the unknown intent"
+    assert r.generates[0].get("repeat_loop"), "the valid neighboring call still contributes telemetry"
+    assert all(entry["retried"] == 0 for entry in r.generates), "recording adds no retry"
