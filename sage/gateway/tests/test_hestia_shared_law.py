@@ -337,7 +337,7 @@ def test_a_valid_endpoint_reaches_both_render_and_cutover(tmp_path, monkeypatch,
 
     # Exercise the cutover's public parser and layout without touching accounts, services, or files.
     lays = []
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid")(21002, 21002))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid pw_dir")(21002, 21002, "/home/op"))
     monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
     monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
     assert ec.main([*args, "--operator", "fixture-operator", "--grant-moved", "--record-still-in-home"]) == 0
