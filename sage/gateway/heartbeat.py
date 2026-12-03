@@ -2733,6 +2733,26 @@ def _last_beat_calls(instance: Path) -> list:
     return out
 
 
+def _unit_scope(unit: str, runner) -> list:
+    """["--user"] when the beat's own user manager has `unit`, [] when only the system manager does.
+
+    hestia was a user unit everywhere until Sprout moved it to a system unit that runs as dp (hestia
+    #1784: a sandboxed user unit sees every other account as uid 65534 on its unix socket). A being on
+    its own account (SAGE #834) has no hestia in its user manager at all. Asking only `--user` then
+    reports a healthy daemon as inactive. A user unit that is masked or not found does not count."""
+    def loaded(scope):
+        try:
+            p = runner(["systemctl", *scope, "show", unit, "-p", "LoadState", "--value"])
+            return (p.stdout or "").strip() == "loaded"
+        except Exception:
+            return False
+    if loaded(["--user"]):
+        return ["--user"]
+    if loaded([]):
+        return []
+    return ["--user"]   # neither says loaded: keep the old reading, whose failure text says why
+
+
 def export_service_log(instance: Path, unit: str = "hestia.service", lines: int = 25,
                        run=None) -> Optional[str]:
     """Write the last `lines` of a unit's journal into the being's own notes, and return the
@@ -2747,7 +2767,8 @@ def export_service_log(instance: Path, unit: str = "hestia.service", lines: int 
     out = instance / "notes" / f"{unit.split('.')[0]}-recent.log"
     runner = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=20))
     try:
-        p = runner(["journalctl", "--user", "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"])
+        scope = _unit_scope(unit, runner)
+        p = runner(["journalctl", *scope, "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"])
         body = (p.stdout or "").strip()
         # SILENCE IS NOT IDLENESS, AND THIS FILE MUST SAY SO. Measured 2026-09-19: the file
         # read "-- No entries --" and cbp-being reported, faithfully, that "the journal is
@@ -2763,7 +2784,7 @@ def export_service_log(instance: Path, unit: str = "hestia.service", lines: int 
         if p.returncode != 0:
             body = f"(could not read the journal for {unit}: rc={p.returncode} {(p.stderr or '').strip()[:200]})"
         elif not body or body == "-- No entries --":
-            active = runner(["systemctl", "--user", "is-active", unit])
+            active = runner(["systemctl", *scope, "is-active", unit])
             state = (active.stdout or "").strip() or "unknown"
             body = (f"No log lines — and for this daemon that is what HEALTHY looks like.\n"
                     f"It logs only warnings and errors, so an empty log means nothing went wrong "
@@ -2795,14 +2816,19 @@ def export_unit_file(instance: Path, unit: str = "hestia.service", run=None) -> 
     runner = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=20))
     out = instance / "notes" / f"{unit.split('.')[0]}-unit.txt"
     try:
-        p = runner(["systemctl", "--user", "show", unit, "-p", "FragmentPath", "--no-pager"])
+        scope = _unit_scope(unit, runner)
+        p = runner(["systemctl", *scope, "show", unit, "-p", "FragmentPath", "--no-pager"])
         frag = (p.stdout or "").strip().split("=", 1)[-1].strip()
         body = Path(frag).read_text(errors="replace") if frag and Path(frag).is_file() else ""
+        where = ("# This is a USER unit: it lives under the running user's home, not /etc/systemd/system.\n"
+                 if scope else
+                 "# This is a SYSTEM unit: it lives under /etc/systemd/system; its User= line says which "
+                 "account it runs as.\n")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             f"# {unit} as systemd resolves it, exported at {datetime.now(timezone.utc):%Y-%m-%d %H:%M}Z.\n"
             f"# FragmentPath: {frag or '(systemd reported none)'}\n"
-            f"# This is a USER unit: it lives under the running user's home, not /etc/systemd/system.\n\n"
+            + where + "\n"
             + (body or "(no unit file at that path)\n"))
         return out.name
     except Exception as e:
@@ -6126,7 +6152,7 @@ def main(argv=None) -> int:
                       f"reach into /var/log or /etc, which hold nothing you can open.")
     if _unit and not _unit.startswith("("):
         _services += (f" Its systemd unit, as systemd itself resolves it, is in your notes as "
-                      f"`notes/{_unit}` — it is a USER unit and does not live in /etc/systemd/system.")
+                      f"`notes/{_unit}`; that note names its systemd manager and resolved location.")
 
     # Composed WITHOUT marking conversation turns seen; they are marked after the beat, and
     # only if it could act (mark_conversations_after_beat). The fitter renders several rungs,

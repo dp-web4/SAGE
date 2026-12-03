@@ -294,7 +294,8 @@ def readiness(lay: dict) -> List[dict]:
          os.R_OK | os.X_OK, fix="deploy_membot.sh copies the checkout's virtual environment with the code")
     if lay["hestia_socket"]:
         path("hestia's socket (it is known there by its uid)", lay["hestia_socket"], os.R_OK | os.W_OK,
-             fix="hestia serve --unix, and the uid in hestia's caller map (setup_entity_user.sh --hestia-home)")
+             fix="hestia serve --unix, and the uid in hestia's caller map (setup_entity_user.sh --hestia-home); "
+                 "hestia as a system unit, not a sandboxed --user one, which sees other uids as 65534 (hestia #1784)")
     else:
         rows.append({"what": "hestia's socket (it is known there by its uid)", "where": "(none given)", "ok": False,
                      "why": "no --hestia-socket: over TCP hestia cannot tell which uid is calling",
