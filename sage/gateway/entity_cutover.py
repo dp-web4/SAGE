@@ -167,6 +167,12 @@ def main(argv=None) -> int:
     ap.add_argument("--speak-socket", default="")
     ap.add_argument("--code", default="")
     ap.add_argument("--membot-dir", default="")
+    ap.add_argument("--model-url", default="",
+                    help="the model server the being's units call, when it is not the default port (as "
+                         "entity_units takes it); the readiness row asks this one")
+    ap.add_argument("--seat-uid", action="append", type=int, default=[],
+                    help="a seat's uid besides the operator's, allowed at the wake door and the seat runner "
+                         "(repeatable): on a machine whose seats run under their own accounts")
     ap.add_argument("--operator", default=os.environ.get("SUDO_USER", ""), help="the account that runs the being today")
     ap.add_argument("--stop", action="append", default=[],
                     help="one of the operator's units for the being (repeatable). Name the beat's timer, not the beat "
@@ -199,8 +205,17 @@ def main(argv=None) -> int:
     except KeyError:
         print(f"no account named {a.operator}", file=sys.stderr)
         return 2
+    if any(n <= 0 for n in a.seat_uid):
+        print("refused: a --seat-uid is a seat's own uid, above 0 (root is not a seat)", file=sys.stderr)
+        return 2
+    if a.model_url and (a.model_url.split() != [a.model_url] or any(c in a.model_url for c in eu.UNIT_SPECIAL)
+                        or not a.model_url.startswith(("http://", "https://"))):
+        print(f"refused: --model-url {a.model_url!r} must be an http(s) URL with no space and none of "
+              f"{eu.UNIT_SPECIAL}", file=sys.stderr)
+        return 2
+    url = {"model_url": a.model_url} if a.model_url else {}       # none given: the layout's default, as before
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
-                    seat_uids=[seat_uid], speak_socket=a.speak_socket, **facts)
+                    seat_uids=[seat_uid, *a.seat_uid], speak_socket=a.speak_socket, **url, **facts)
     op = pwd.getpwnam(a.operator)
     todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),

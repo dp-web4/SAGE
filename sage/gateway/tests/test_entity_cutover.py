@@ -221,3 +221,18 @@ def test_a_beat_that_started_after_the_first_check_stops_the_cutover_before_anyt
     assert ec.run_steps(todo, run, say=lambda s: None) == "confirm no beat started in the meantime"
     assert not any(c.startswith(("mv ", "chown ", "ln ")) for c in ran)
     assert ran[-1] == "systemctl --user -M op@ start " + " ".join(STOP)
+
+
+def test_a_second_machines_model_server_and_seats_reach_the_units(tmp_path, monkeypatch, capsys):
+    """Without them the cutover installed units that call the default port and admit only the operator's uid."""
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body")
+    assert rc in (0, 1) and lay["model_url"] == "http://127.0.0.1:11434" and lay["seat_uids"] == [2002]
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", "--model-url", "http://127.0.0.1:11435",
+                              "--seat-uid", "2003", "--seat-uid", "2004")
+    assert rc in (0, 1) and lay["model_url"] == "http://127.0.0.1:11435" and lay["seat_uids"] == [2002, 2003, 2004]
+    assert any("OLLAMA_HOST=http://127.0.0.1:11435\n" in text for text in eu.render(lay).values())
+    for bad, why in ((["--model-url", "127.0.0.1:11435"], "http(s) URL"),
+                     (["--model-url", "http://h/$x"], "http(s) URL"),
+                     (["--seat-uid", "0"], "root is not a seat")):
+        rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", *bad)
+        assert rc == 2 and why in err and not out and lay is None, bad
