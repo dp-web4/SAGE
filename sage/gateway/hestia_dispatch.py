@@ -52,7 +52,8 @@ from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
 _RUN_MARKER = "[request_run]"
 # The first line of a seat run/decline receipt (seat_run_requests.py): the verb and the path.
-_SEAT_RUN_LINE = re.compile(r"\[request_run\] I (ran|did not run) (\S+)")
+# "The seat did not run" is the third-person decline head (heartbeat.decline_head_for, per instance).
+_SEAT_RUN_LINE = re.compile(r"\[request_run\] (?:I|The seat) (ran|did not run) (\S+)")
 # The window for the seat-quiet fact (_seat_quiet): how many recent seat-conversation turns it reads.
 _PENDING_SCAN = 80
 #: How far back an ANSWER to these bytes is looked for (the request scan). Wider than _PENDING_SCAN, which

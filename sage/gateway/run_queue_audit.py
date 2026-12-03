@@ -21,7 +21,7 @@ from sage.scripts import seat_run_requests as srr
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TURNS = 20000
 MAX_WINDOW = 2000
-_RESULT = re.compile(r"\[request_run\] I (?:ran|did not run) (\S+)")
+_RESULT = re.compile(r"\[request_run\] (?:I|The seat) (?:ran|did not run) (\S+)")
 
 
 def validate_turns(turns):
