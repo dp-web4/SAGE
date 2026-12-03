@@ -457,10 +457,23 @@ def _carry_head_and_tail(text: str) -> str:
     and says, in words, where and how much it cut. A bare "..." reads as a quote's start."""
     if len(text) <= RUN_ANSWER_HEAD + RUN_ANSWER_CARRIED:
         return text
-    first = text.split("\n", 1)[0][:RUN_ANSWER_HEAD]
+    line = text.split("\n", 1)[0]
+    first = line[:RUN_ANSWER_HEAD]
+    # A run answer's verdict ("exit code 1." / "timed out after ...") ENDS its first line, after
+    # the run's conditions (arguments, GPU hidden, account). Measured 2026-12-03: those
+    # conditions alone often run past this head, so the carried copy kept the conditions and
+    # dropped the verdict, and a tail holding a success print above a traceback read as a pass.
+    # Over a live seat history, about 3 in 10 carried run answers lost the verdict this way.
+    # Keep the verdict sentence when the cut would hide it.
+    verdict = _RUN_VERDICT.search(line)
+    if verdict and verdict.end() > RUN_ANSWER_HEAD:
+        first = f"{first} [...] {verdict.group(0)}"
     tail = text[-RUN_ANSWER_CARRIED:]
     cut = len(text) - len(first) - len(tail)
     return f"{first}\n[... {cut} characters of the seat's answer cut here ...]\n{tail}"
+
+
+_RUN_VERDICT = re.compile(r"(?:exit code -?\d+|timed out after \d+s[^.]*)\.")
 
 
 def _stale_transport(e: Exception) -> bool:

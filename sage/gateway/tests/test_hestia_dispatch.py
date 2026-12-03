@@ -2269,6 +2269,47 @@ def test_an_unchanged_receipt_keeps_the_verdict_a_cut_would_drop():
     assert got.index("I did not run") < got.index("my run at seq 12"), got
     assert len(got) < 2000, len(got)
 
+def test_an_unchanged_receipt_keeps_an_exit_code_that_ends_a_long_first_line():
+    """Measured 2026-12-03: the run's conditions (GPU hidden, defaults) ran past the 240-char
+    head, so the carried copy lost "exit code 1." while its tail showed a success print above
+    the traceback. The verdict sentence must survive the cut, after the head it ends."""
+    from pathlib import Path
+    from sage.gateway import conversations as conv
+    d, root = _disp()
+    home = Path(root)
+    conv.create(home, "seat", title="seat", participants=["seat", "sprout-being"],
+                writable_by=["seat", "sprout-being"])
+    meta = conv.get_meta(home, "seat"); meta["notify"] = {"seat": "claude-code"}
+    conv._write_meta(home, "seat", meta)
+    (home / "notes").mkdir(exist_ok=True)
+    (home / "notes" / "viz.py").write_text("print('a')\n")
+
+    d(BeingIntent("request_run", {"path": "notes/viz.py", "why": "first"}), _ALLOW)
+    asked = conv.recent(home, "seat", limit=1)[-1]["seq"]
+    conv.append(home, "seat", speaker="seat", via="seat",
+                text="[request_run] I ran notes/viz.py (sha 0123456789ab) with no arguments "
+                     "(the script's defaults), with the GPU hidden from it (CUDA_VISIBLE_DEVICES "
+                     "was empty), as every seat run is by default, so code that asks for cuda "
+                     "stops there on every rerun. exit code 1.\n\nstdout:\n"
+                     + "step ok\n" * 300
+                     + "saved viz.png\n\nstderr:\nTraceback (most recent call last):\n"
+                     + "ValueError: boom\n\n"
+                     + f"Answers your request seq {asked}.")
+    got = d(BeingIntent("request_run", {"path": "notes/viz.py", "why": "again"}),
+            _ALLOW).result["unchanged"]
+    assert "exit code 1." in got, got
+    assert got.index("exit code 1.") < got.index("characters of the seat's answer cut here"), got
+    assert got.index("I ran notes/viz.py") < got.index("exit code 1."), got
+
+
+def test_a_short_first_line_is_carried_unchanged():
+    from sage.gateway.hestia_dispatch import _carry_head_and_tail
+    text = "[request_run] I ran a.py. exit code 0.\n" + "x" * 3000
+    got = _carry_head_and_tail(text)
+    assert got.split("\n", 1)[0] == "[request_run] I ran a.py. exit code 0.", got
+    assert "[...]" not in got.split("\n", 1)[0], got
+
+
 def test_a_say_that_asks_for_a_run_is_routed_as_request_run():
     """Measured 2026-09-21 00:00-03:52Z: 24 `say`, 0 `request_run`, after the seat named
     request_run in four turns. The say got the file run, so it was the cheaper door. Route
