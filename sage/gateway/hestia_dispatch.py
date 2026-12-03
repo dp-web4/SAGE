@@ -6317,21 +6317,33 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
 
     YOUR OWN FILE IS A PATH, NOT A NAME. A staged `utils.py` and a library's `.../lib/utils.py`
     share a basename. A frame is the run's own only when its path is where the run put the file:
-    `/work/<name>` in the bwrap sandbox, `<stage>/<name>` under Seatbelt, or the bare name."""
+    `/work/<name>` in the bwrap sandbox, `<stage>/<name>` under Seatbelt, or the bare name.
+
+    THE CALLING LINE IS NAMED TOO. cbp-being, 2026-11-30 18:43Z: `forward` was called from both
+    `train_model` and `plot_decision_boundary`. Training finished, the plot call at line 387 sent
+    an (11250, 16) grid, and the headline named only line 413 "in forward". The being edited
+    train_model's reshape, which was already right, and stored "X_tensor has shape (11250, 16)"
+    as memory #10335. The line that sent the bad input was in stderr, one own frame up. So when
+    the traceback holds an earlier frame in the run's own file, the headline names it as well.
+    That frame is printed in stderr, so the rule above still holds. Each `Traceback` header
+    starts afresh, so a chained exception's frames are never named as callers."""
     if rc == 0 or "Traceback (most recent call last)" not in (stderr or ""):
         return ""
     lines = stderr.splitlines()
     last_frame = -1
     own = None
+    caller = None
     names = {os.path.basename(f) for f in (files or ())}
     roots = {"/work"} | ({stage, os.path.realpath(stage)} if stage else set())
     for i, ln in enumerate(lines):
+        if ln.startswith("Traceback (most recent call last)"):
+            own = caller = None   # a chained traceback's frames are not this one's callers
         m = _TB_FRAME.match(ln)
         if m:
             last_frame = i
             path, base = m.group(1), os.path.basename(m.group(1))
             if base in names and (path == base or os.path.dirname(path) in roots):
-                own = (base, m.group(2), m.group(3).strip())
+                caller, own = own, (base, m.group(2), m.group(3).strip())
     if last_frame < 0:
         return ""
     # The exception line is the first line after the last frame that is not the frame's
@@ -6352,6 +6364,9 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     where = (f" It was raised at line {own[1]} of {own[0]}, in {own[2]}: the last frame of the "
              f"traceback that is in your own file." if own else
              " No frame of the traceback is in a file this run staged.")
+    if own and caller:
+        where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
+                  f"in {caller[2]}: that line made the call.")
     stop = "" if exc.endswith((".", ":", "…")) else "."
     return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{where} "
             f"Text printed above the traceback in stderr is not what ended the run.")

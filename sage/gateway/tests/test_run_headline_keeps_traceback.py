@@ -144,3 +144,37 @@ def test_a_library_file_with_a_staged_files_name_is_not_your_own():
     # no frame where the run put the file: it says so rather than naming the library's line
     none = _run_headline(1, _lib_tb("/elsewhere/utils.py"), ["utils.py"])
     assert "No frame of the traceback is in a file this run staged" in none and "line 99" not in none
+
+
+# cbp-being 2026-11-30 18:43Z, trimmed: forward() called from the plot after training finished.
+_LIB_MOD = "/" + "/".join(["opt", "py", "site-packages", "torch", "nn", "modules", "module.py"])
+_PLOT_TB = ("Traceback (most recent call last):\n"
+            '  File "/work/xv.py", line 472, in <module>\n    model.train_model(X_train, y_train)\n'
+            '  File "/work/xv.py", line 445, in train_model\n    plot_decision_boundary(model, X, y)\n'
+            '  File "/work/xv.py", line 387, in plot_decision_boundary\n'
+            "    Z = model(torch.tensor(grid).reshape(-1, 16).unsqueeze(1))\n"
+            f'  File "{_LIB_MOD}", line 1750, in _call_impl\n    return forward_call(*args, **kwargs)\n'
+            '  File "/work/xv.py", line 413, in forward\n    h1 = F.relu(self.W1(x) + self.b1)\n'
+            "RuntimeError: mat1 and mat2 shapes cannot be multiplied (11250x16 and 2x16)\n")
+
+
+def test_the_own_line_that_made_the_call_is_named():
+    h = _run_headline(1, _PLOT_TB, ["xv.py"])
+    assert "line 413 of xv.py, in forward" in h, h
+    assert "line 387 of xv.py, in plot_decision_boundary: that line made the call" in h, h
+    assert "line 1750" not in h and "line 445" not in h, h
+    assert len(h) < HEADLINE_KEEP_MAX
+
+
+def test_a_single_own_frame_names_no_caller():
+    h = _run_headline(1, _lib_tb("/work/utils.py"), ["utils.py"])
+    assert "line 5 of utils.py, in main" in h and "made the call" not in h, h
+
+
+def test_a_chained_tracebacks_frames_are_not_callers():
+    err = ('Traceback (most recent call last):\n  File "/work/a.py", line 2, in <module>\n'
+           "    int('x')\nValueError: invalid literal\n\nDuring handling of the above exception, "
+           'another exception occurred:\n\nTraceback (most recent call last):\n'
+           '  File "/work/a.py", line 4, in <module>\n    raise KeyError("k")\nKeyError: \'k\'')
+    h = _run_headline(1, err, ["a.py"])
+    assert "line 4 of a.py" in h and "made the call" not in h and "line 2" not in h, h
