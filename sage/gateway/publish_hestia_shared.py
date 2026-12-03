@@ -42,10 +42,14 @@ ROOT = "/var/lib/sage/hestia/shared"
 CORE = "hestia_gate_core.py"
 
 
+def effective_home(home: str = "") -> str:
+    """The selected home, expanded and absolute, without resolving its mutable shared link."""
+    return os.path.abspath(os.path.expanduser(home or os.environ.get("HESTIA_HOME") or "~/.hestia"))
+
+
 def installed_dir(home: str = "") -> str:
     """The active installed build: `$HESTIA_HOME/shared` (default ~/.hestia), resolved through its link."""
-    home = os.path.expanduser(home or os.environ.get("HESTIA_HOME") or "~/.hestia")
-    return os.path.realpath(os.path.join(home, "shared"))
+    return os.path.realpath(os.path.join(effective_home(home), "shared"))
 
 
 def digests(path: str) -> Dict[str, str]:
@@ -153,6 +157,11 @@ def publish(installed: str, root: str, apply: bool, say=print) -> int:
     link = os.path.join(root, "current")
     say(f"installed  {installed} (build {bid}, {len(want)} files)")
     say(f"publish to {dest}, then {link} -> builds/{bid}")
+    # isdir/digests follow links. Refuse an existing redirected or non-directory
+    # destination before reuse, chmod, or staging can touch anything behind it.
+    if os.path.lexists(dest) and not stat.S_ISDIR(os.lstat(dest).st_mode):
+        say(f"refused: the build at {dest} is not a real directory")
+        return 1
     same, why = compare(installed, link)
     safe, unsafe = protection(link, os.geteuid()) if same else (False, "")
     if same and not safe:
@@ -217,14 +226,21 @@ def publish(installed: str, root: str, apply: bool, say=print) -> int:
     return 1
 
 
-def unit_text(script: str, python: str, root: str) -> str:
+def unit_text(script: str, python: str, root: str, home: str = "") -> str:
+    home = effective_home(home)
+    # Match entity_units' path convention: shell quoting does not stop systemd's
+    # specifier/environment expansion, so refuse paths the unit would reinterpret.
+    special = "%$\"'\\"
+    for option, path in (("script", script), ("interpreter", python), ("--root", root), ("--hestia-home", home)):
+        if not os.path.isabs(path) or path.split() != [path] or any(c in path for c in special):
+            raise ValueError(f"{option} {path!r} must be an absolute path with no space and none of {special}")
     return f"""# ~/.config/systemd/user/sage-hestia-shared.path   (then: systemctl --user enable --now sage-hestia-shared.path)
 [Unit]
 Description=Re-publish hestia's law for beings with their own accounts when the installed build changes
 
 [Path]
-PathChanged=%h/.hestia/shared
-PathChanged=%h/.hestia/shared.builds
+PathChanged={home}/shared
+PathChanged={home}/shared.builds
 Unit=sage-hestia-shared.service
 
 [Install]
@@ -236,7 +252,7 @@ Description=Publish hestia's installed shared law to {root}
 
 [Service]
 Type=oneshot
-ExecStart={python} {script} --root {root} --apply
+ExecStart={python} {script} --root {root} --hestia-home {home} --apply
 """
 
 
@@ -249,7 +265,12 @@ def main(argv=None) -> int:
     ap.add_argument("--print-unit", action="store_true")
     a = ap.parse_args(argv)
     if a.print_unit:
-        print(unit_text(os.path.abspath(__file__), sys.executable, a.root))
+        try:
+            rendered = unit_text(os.path.abspath(__file__), sys.executable, a.root, a.hestia_home)
+        except ValueError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
+        print(rendered)
         return 0
     inst = installed_dir(a.hestia_home)
     if a.check:

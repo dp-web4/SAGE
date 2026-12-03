@@ -6,9 +6,12 @@ failed closed on `gate.unreachable: No module named 'hestia_gate_core'` and read
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from collections import namedtuple
+
+import pytest
 
 from sage.gateway import entity_units as eu
 from sage.gateway import publish_hestia_shared as law
@@ -191,3 +194,91 @@ def test_readiness_refuses_matching_bytes_behind_a_closed_or_writable_build(tmp_
     os.chmod(os.path.realpath(root / "current"), 0o777)
     rows = {r["what"]: r for r in eu.readiness(lay)}
     assert not rows[eu.LAW_SAME_ROW]["ok"] and "writable by group or other" in rows[eu.LAW_SAME_ROW]["why"]
+
+
+@pytest.mark.parametrize("selection", ["explicit", "environment", "default", "relative", "tilde"])
+def test_generated_units_keep_the_selected_home_when_the_service_environment_changes(tmp_path, monkeypatch,
+                                                                                     capsys, selection):
+    operator = tmp_path / "operator"
+    monkeypatch.setenv("HOME", str(operator))
+    monkeypatch.setenv("HESTIA_HOME", str(tmp_path / "other-home"))
+    monkeypatch.chdir(tmp_path)
+    if selection == "explicit":
+        home, args = tmp_path / "explicit-home", ["--hestia-home", str(tmp_path / "explicit-home")]
+    elif selection == "environment":
+        home, args = tmp_path / "environment-home", []
+        monkeypatch.setenv("HESTIA_HOME", str(home))
+    elif selection == "default":
+        home, args = operator / ".hestia", []
+        monkeypatch.delenv("HESTIA_HOME")
+    elif selection == "relative":
+        home, args = tmp_path / "relative-home", ["--hestia-home", "relative-home"]
+    else:
+        home, args = operator / "tilde-home", ["--hestia-home", "~/tilde-home"]
+    build = home / "shared.builds" / "abc"
+    build.mkdir(parents=True)
+    (build / law.CORE).write_text("LAW = 1\n")
+    os.symlink(build, home / "shared")
+    root = tmp_path / "pub" / "shared"
+    root.parent.mkdir(mode=0o755)
+
+    assert law.main([*args, "--root", str(root), "--print-unit"]) == 0
+    rendered = capsys.readouterr().out
+    watches = [line for line in rendered.splitlines() if line.startswith("PathChanged=")]
+    assert watches == [f"PathChanged={home}/shared", f"PathChanged={home}/shared.builds"]
+    assert str(build) not in rendered                       # watch the mutable link, not today's active digest
+    command = next(line.removeprefix("ExecStart=") for line in rendered.splitlines()
+                   if line.startswith("ExecStart="))
+    argv = shlex.split(command)
+    assert argv[argv.index("--hestia-home") + 1] == str(home)
+    # Execute only the generated publisher command, in a disposable filesystem; no unit is installed or started.
+    env = {**os.environ, "HESTIA_HOME": str(tmp_path / "conflicting-runtime-home")}
+    result = subprocess.run(argv, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert law.compare(str(build), str(root / "current"))[0]
+
+
+@pytest.mark.parametrize("name", ["home with spaces", "home-%n"])
+def test_generated_units_refuse_paths_that_systemd_would_reinterpret(tmp_path, capsys, name):
+    assert law.main(["--hestia-home", str(tmp_path / name), "--print-unit"]) == 2
+    output = capsys.readouterr()
+    assert output.out == "" and "refused" in output.err and "--hestia-home" in output.err
+
+
+@pytest.mark.parametrize("kind", ["matching-symlink", "dangling-symlink", "regular-file"])
+def test_publish_refuses_a_non_directory_digest_before_changing_any_target(tmp_path, kind):
+    home = _installed(tmp_path)
+    inst = law.installed_dir(str(home))
+    root = tmp_path / "pub" / "shared"
+    builds = root / "builds"
+    builds.mkdir(parents=True)
+    dest = builds / law.build_id(law.digests(inst))
+    external = tmp_path / "external"
+    external.mkdir(mode=0o700)
+    contents = {}
+    for name in law.digests(inst):
+        contents[name] = (home / "shared" / name).read_bytes()
+        (external / name).write_bytes(contents[name])
+        os.chmod(external / name, 0o600)
+    os.chmod(external, 0o700)
+    if kind == "matching-symlink":
+        os.symlink(external, dest)
+    elif kind == "dangling-symlink":
+        os.symlink(tmp_path / "absent", dest)
+    else:
+        dest.write_text("leave this file alone\n")
+    said = []
+
+    assert law.publish(inst, str(root), apply=True, say=said.append) == 1
+    assert os.stat(external).st_mode & 0o777 == 0o700
+    for name, content in contents.items():
+        assert os.stat(external / name).st_mode & 0o777 == 0o600
+        assert (external / name).read_bytes() == content
+    assert "refused" in said[-1] and "directory" in said[-1]
+    assert not os.path.lexists(root / "current")
+    assert sorted(os.listdir(builds)) == [dest.name]         # no staged replacement or renamed original
+    if kind == "regular-file":
+        assert dest.read_text() == "leave this file alone\n"
+    else:
+        assert dest.is_symlink()
+        assert os.readlink(dest) == str(external if kind == "matching-symlink" else tmp_path / "absent")
