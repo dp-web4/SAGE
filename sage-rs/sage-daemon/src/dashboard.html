@@ -564,16 +564,32 @@ async function loadChatHistory() {
         (d.hint ? ' (' + d.hint + ')' : ''), 'sage');
       return;
     }
+    // READ-ONLY FALLBACK (dp, 2026-12-03: "it shows your conversation with it from july, with an
+    // option for me to send (should be read-only)"). This is the record of prompts sent to the
+    // WEIGHTS, often months old and carried over from an earlier instance. It is shown so the pane
+    // is not blank, labelled as what it is, and never offered as a place to type: sendChat() needs
+    // a conversation, so a live box here only swallowed what was typed.
     if (d.messages && d.messages.length > 0) {
+      const n = document.createElement('div');
+      n.className = 'chat-msg';
+      n.style.opacity = '0.6';
+      n.textContent = 'Raw-model history (read-only): the last ' + d.messages.length +
+                      ' prompts sent to the model, not a conversation with the being.';
+      chatLog.appendChild(n);
       for (const m of d.messages) {
         appendChat(m.sender || 'unknown', m.text || '', m.css_class || 'sage', m.timestamp);
       }
-    } else {
-      appendChat(machineName, 'Dashboard connected. Type a message to begin.', 'sage');
     }
   } catch(e) {
-    appendChat('SAGE', 'Dashboard connected. Type a message to begin.', 'sage');
+    // nothing to show; the conversation note already says why the box is closed
   }
+}
+
+// No conversation is selected: the input stays closed, and says why.
+function closeChatInput(why) {
+  chatInput.disabled = true;
+  chatSend.disabled = true;
+  chatInput.placeholder = why;
 }
 
 // --- Conversations -------------------------------------------------------
@@ -696,6 +712,7 @@ async function loadConversations(poll = false) {
         convNote.appendChild(tip);
       }
       convRefused = true;
+      closeChatInput('Read-only: conversations are not readable from this device.');
       return;
     }
     convRefused = false;
@@ -722,9 +739,13 @@ async function loadConversations(poll = false) {
     else {
       // Empty really is empty here (the daemon answered). Say whose move that is: nothing in the
       // fleet creates a being's conversations automatically -- the seat does, once.
+      const none = document.createElement('option');
+      none.textContent = '(no conversations yet)'; none.disabled = true; none.selected = true;
+      convSelect.appendChild(none);
       convNote.textContent = 'No conversations exist for ' + (d.being || 'this being') + ' on this machine. ' +
         'The seat creates them (sage.gateway.conversations.create: a "dp" one, and one named for the seat). ' +
-        'Until then the box below talks to the raw model, not the being.';
+        'Until then there is nowhere to send to; anything below is the raw model\'s old history, read-only.';
+      closeChatInput('Read-only: no conversation with ' + (d.being || 'the being') + ' exists yet.');
     }
   } catch (e) {
     convNote.textContent = 'Could not load conversations: ' + e.message;
