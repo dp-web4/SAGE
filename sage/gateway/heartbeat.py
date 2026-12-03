@@ -1896,9 +1896,12 @@ def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
 SEED_PROBE_TIMEOUT_S = 90
 # The one HTTP refusal that answers the question: ollama's own reply when truncate=false and the prompt is
 # over num_ctx (measured on cbp's ollama 0.20.7: 400 {"error":"the input length exceeds the context length"}).
+# Ollama 0.40.19 words it differently (cbp, 2026-11-30, upgraded from 0.20.7): 400 {"error":"the prompt is
+# longer than the context length currently available to the model; shorten the prompt, ..."}. Both are kept:
+# the fleet runs both generations of server.
 # Any other status (401, 404, 429, 5xx, or a 400 for some other reason) says nothing about the seed's size.
 SEED_PROBE_CONTEXT_REFUSAL = ("exceeds the context length", "context length exceeded",
-                              "input length exceeds")
+                              "input length exceeds", "longer than the context length")
 
 
 def _ollama_post(url: str, payload: dict, timeout: float) -> dict:
