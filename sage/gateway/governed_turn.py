@@ -25,7 +25,9 @@ import os
 import sys
 import time
 import uuid
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 
 def _plain(obj):
@@ -106,17 +108,30 @@ def model_host(explicit: str = "") -> str:
     A being's units name its server in OLLAMA_HOST (entity_units writes it from --model-url). Until 2026-12-03
     nothing here read it: OllamaIRP was built with no host and chatted with localhost:11434 whatever the unit
     said, so on a machine whose model is on another port the beat called a different server (Thor's first beat
-    under its own account). OLLAMA_HOST is also how Ollama itself is configured and may be a bare `host:port`
-    or `host`; those get a scheme and the default port. Unset or empty, the default is unchanged."""
-    raw = (explicit or os.environ.get("OLLAMA_HOST") or "").strip().rstrip("/")
+    under its own account). Match Ollama's port defaults: an explicit HTTP/HTTPS URL uses 80/443, while a
+    bare host uses HTTP on 11434. Preserve an explicit port and any reverse-proxy path prefix. Unset or empty,
+    the default is unchanged."""
+    raw = (explicit or os.environ.get("OLLAMA_HOST") or "").strip()
     if not raw:
         return DEFAULT_MODEL_HOST
-    if "://" not in raw:
-        raw = "http://" + raw
-    head, _, tail = raw.partition("://")
-    if ":" not in tail.rsplit("]", 1)[-1]:                       # no port (an IPv6 literal's colons are in [])
-        raw = f"{head}://{tail}:11434"
-    return raw
+    scheme, separator, host_path = raw.partition("://")
+    if not separator:
+        scheme, host_path = "http", raw
+    default_port = {"http": 80, "https": 443}.get(scheme.lower(), 11434) if separator else 11434
+    authority, slash, path = host_path.partition("/")
+    # Ollama also accepts a bare IPv6 literal. Bracket it before URL parsing so its
+    # address colons cannot be mistaken for a port separator.
+    if not authority.startswith("["):
+        try:
+            if ip_address(authority).version == 6:
+                authority = f"[{authority}]"
+        except ValueError:
+            pass
+    parsed = urlsplit(f"{scheme}://{authority}{slash}{path}")
+    netloc = parsed.netloc
+    if parsed.port is None:
+        netloc = f"{netloc.removesuffix(':')}:{default_port}"
+    return urlunsplit(parsed._replace(netloc=netloc, path=parsed.path.rstrip("/")))
 
 
 def is_reasoning_model(model: str, host: str = "") -> bool:
