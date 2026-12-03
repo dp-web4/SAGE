@@ -1507,6 +1507,41 @@ def test_with_both_copies_the_box_imports_the_user_site_one_as_the_host_does(tmp
     assert host.endswith(rel) and "site-packages" in host and "/dist-packages/" not in host, (host, origin)
 
 
+def test_a_command_line_sent_as_run_gets_back_the_call_it_meant():
+    """cbp-being 2026-11-03..11-29: 9 pathless runs (8 {"command": "python3 x.py ..."}, one with
+    its arguments double-encoded under ""), 0 recovered in the same beat on the bare refusal."""
+    import json
+    from sage.gateway.being_gate_client import run_names
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+
+    def refusal(args):
+        with pytest.raises(ValueError, match="needs a 'path'") as e:
+            run_names(args, ctx)
+        return str(e.value)
+
+    r = refusal({"command": "python scratch/power-iter-drops.py --data scratch/eigenvalues_7.0.txt"})
+    assert json.dumps({"path": "scratch/power-iter-drops.py", "data": ["scratch/eigenvalues_7.0.txt"]}) in r, r
+    r = refusal({"command": "python3 scratch/verify-torch-in-sandbox.py"})
+    assert json.dumps({"path": "scratch/verify-torch-in-sandbox.py"}) in r and "data" not in r.split("that is:")[1], r
+    r = refusal({"command": "python3 e.py --lr 0.1"})
+    assert "passes no command-line arguments" in r and "'--lr 0.1'" in r, r
+    r = refusal({"": json.dumps({"path": "scratch/power-iter-drops.py"})})
+    assert json.dumps({"path": "scratch/power-iter-drops.py"}) in r and "one text under the name ''" in r, r
+    r = refusal({"command": "ls scratch"})
+    assert "not a command line" in r, r
+    # 2026-11-29T14 + 11-30T05:57Z: the same command line under `code` (3 of 14 pathless runs)
+    r = refusal({"code": "python3 scratch/a0_pair_test.py"})
+    assert json.dumps({"path": "scratch/a0_pair_test.py"}) in r and "You sent 'code'" in r, r
+    # the plain refusal is unchanged when nothing was sent
+    assert refusal({"path": ""}) == "run needs a 'path': a .py file in your home to execute"
+    # the hint never makes a pathless call run
+    with pytest.raises(ValueError):
+        run_names({"command": "python3 e.py"}, ctx)
+    # an absolute path inside its home comes back home-relative (11-11 04:36Z sent the full path)
+    r = refusal({"command": "python /home/x/inst/m.py --data /home/x/inst/scratch/d.txt"})
+    assert json.dumps({"path": "m.py", "data": ["scratch/d.txt"]}) in r, r
+
+
 def test_code_or_a_value_sent_as_data_is_told_what_was_counted_and_the_route():
     """cbp-being 2026-11-29 08:19Z: data="eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"
     was refused as "at most 8 'data' files (you gave 9)" and appealed as a miscount. All 20
