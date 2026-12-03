@@ -282,3 +282,75 @@ def test_publish_refuses_a_non_directory_digest_before_changing_any_target(tmp_p
     else:
         assert dest.is_symlink()
         assert os.readlink(dest) == str(external if kind == "matching-symlink" else tmp_path / "absent")
+
+
+def test_a_being_on_the_socket_is_told_where_hestias_endpoint_is(tmp_path):
+    """Thor, 2026-12-03: socket ready, law importable, and every act `gate.degraded`: hestia's own gate takes the
+    daemon's URL from HESTIA_ENDPOINT or from a file under a hestia home the being's account does not have."""
+    from sage.gateway import hestia_witness
+    assert eu.HESTIA_ENDPOINT == hestia_witness._ENDPOINT                 # one URL, written in two places
+    line, sock, shared = "HESTIA_ENDPOINT=", str(tmp_path / "hestia.sock"), str(tmp_path / "pub" / "current")
+    assert line not in "".join(eu.render(_lay(tmp_path, hestia_socket=sock)).values())     # not named: bytes as before
+    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, hestia_socket=sock))}
+    assert eu.ENDPOINT_ROW not in rows                                    # no law named: the law row already blocks
+    rows = {r["what"]: r for r in eu.readiness(_lay(tmp_path, hestia_socket=sock, hestia_shared=shared))}
+    assert not rows[eu.ENDPOINT_ROW]["ok"] and "gate.degraded" in rows[eu.ENDPOINT_ROW]["why"]
+    lay = _lay(tmp_path, hestia_socket=sock, hestia_shared=shared, hestia_endpoint=eu.HESTIA_ENDPOINT)
+    units = eu.render(lay)
+    named = {n for n, t in units.items() if f"HESTIA_SOCKET={sock}\n" in t}
+    assert named and all(f"{line}{eu.HESTIA_ENDPOINT}\n" in units[n] for n in named)
+    assert not [n for n, t in units.items() if line in t and n not in named]
+    assert {r["what"]: r for r in eu.readiness(lay)}[eu.ENDPOINT_ROW]["ok"]
+
+
+@pytest.mark.parametrize("bad", [
+    "127.0.0.1:7711/mcp", "http://h/m cp", "http://h/%h",
+    "http://", "http:///mcp", "http://:7711/mcp", "http://localhost:bad/mcp",
+    "http://localhost:65536/mcp", "http://localhost:-1/mcp", "http://[::1/mcp", "http://[not-ipv6]/mcp",
+])
+def test_an_invalid_or_unit_special_endpoint_is_refused(bad, capsys):
+    rc = eu.main(["render", "--instance", "/i", "--member", "w", "--model", "m", "--no-body", "--hestia-endpoint", bad])
+    assert rc == 2 and "--hestia-endpoint" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("endpoint, socket_named", [
+    ("http://127.0.0.1:7711/mcp", True),
+    ("http://daemon.example:8811/custom/mcp?mode=review&v=1", True),
+    ("http://[::1]:7711/custom/mcp?mode=review", True),
+    ("https://daemon.example/custom/mcp?mode=review", False),
+])
+def test_a_valid_endpoint_reaches_both_render_and_cutover(tmp_path, monkeypatch, capsys, endpoint, socket_named):
+    import pwd
+    from sage.gateway import entity_cutover as ec
+    old = tmp_path / "old-instance"
+    old.mkdir()
+    acct = PW("fixture-being", 21001, "", str(tmp_path / "being"))
+    monkeypatch.setattr(eu.ea, "instance_lct", lambda path: "lct:fixture")
+    monkeypatch.setattr(eu.ea, "find_account", lambda lct: acct)
+    args = ["--instance", str(old), "--member", "fixture-being", "--model", "fake:4b", "--no-body",
+            "--hestia-shared", str(tmp_path / "published" / "current"), "--hestia-endpoint", endpoint]
+    if socket_named:
+        args += ["--hestia-socket", str(tmp_path / "hestia.sock")]
+    assert eu.main(["render", *args]) == 0
+    output = capsys.readouterr()
+    assert not output.err and f"HESTIA_ENDPOINT={endpoint}\n" in output.out
+
+    # Exercise the cutover's public parser and layout without touching accounts, services, or files.
+    lays = []
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid")(21002, 21002))
+    monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
+    monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
+    assert ec.main([*args, "--operator", "fixture-operator", "--grant-moved", "--record-still-in-home"]) == 0
+    assert not capsys.readouterr().err
+    assert len(lays) == 1 and lays[0]["hestia_endpoint"] == endpoint
+    assert f"HESTIA_ENDPOINT={endpoint}\n" in eu.render(lays[0])[lays[0]["env_file"]]
+
+
+@pytest.mark.parametrize("entrypoint", ["render", "cutover"])
+def test_a_named_socket_requires_an_http_endpoint(entrypoint, capsys):
+    from sage.gateway import entity_cutover as ec
+    args = ["--instance", "/i", "--member", "w", "--model", "m", "--no-body",
+            "--hestia-socket", "/hestia.sock", "--hestia-endpoint", "https://daemon.example/mcp"]
+    rc = eu.main(["render", *args]) if entrypoint == "render" else ec.main([*args, "--operator", "op"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "--hestia-socket" in err and "http://" in err
