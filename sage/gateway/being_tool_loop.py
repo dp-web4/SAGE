@@ -1227,6 +1227,54 @@ SERVER_CUT_RATIO = 0.75
 _TAIL_USER = "user"
 
 
+# THE ARGUMENT NAMES, RESTATED WHERE THE TEMPLATE DROPS THE SCHEMAS (#275 option b, pub 2026-11-29). On a
+# `tools_on_last_user_only` template (ollama's llama3.1) a prompt that ends in a tool result carries no tool
+# schemas at all, so from the second call of a phase the model names arguments from memory. Measured on
+# pub-being 11-10..11-19 (argument-shape failures only): memory_edit 0/6 at step 0 vs 212/465 at steps 1+, say
+# 0/27 vs 56/139; 25 of the say failures came right after a peer_ask and sent peer_ask's `body` (10-21 first
+# call 1.9% vs later 28.7%). Re-sending the schemas costs ~4.3k tokens a step; one line of names costs a few
+# hundred. Required names first, then optional ones; the two-mode verb says which names go together.
+_ARG_HINTS = {
+    "memory_edit": "path, new, and EITHER old (exact text) OR start_line and end_line",
+}
+
+
+def arg_reminder(tools) -> str:
+    """One compact line per offered verb: `name(required; optional: …)`. Empty when there are no tools."""
+    parts = []
+    for t in tools or []:
+        f = (t or {}).get("function") or {}
+        name = f.get("name")
+        if not name:
+            continue
+        if name in _ARG_HINTS:
+            parts.append(f"{name}({_ARG_HINTS[name]})")
+            continue
+        params = f.get("parameters") or {}
+        req = list(params.get("required") or [])
+        opt = [k for k in (params.get("properties") or {}) if k not in req]
+        sig = ", ".join(req) + (("; optional: " if req else "optional: ") + ", ".join(opt) if opt else "")
+        parts.append(f"{name}({sig})")
+    if not parts:
+        return ""
+    return ("[Tool argument names, restated because the full tool descriptions are not shown after a tool "
+            "result: " + " · ".join(parts) + "]")
+
+
+def _wants_arg_reminder(client) -> bool:
+    """Per instance, opt-out: instance.json `post_tool_arg_reminder: false` turns it off."""
+    root = getattr(client, "memory_root", None)
+    if not root:
+        return True
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        cfg = _json.loads((_P(root) / "instance.json").read_text())
+        return cfg.get("post_tool_arg_reminder", True) is not False
+    except Exception:
+        return True
+
+
 def _tail_kind(llm, msgs) -> Optional[str]:
     """None for a template whose prompt has the same parts whatever comes last (one anchor, as
     before); else whether the last message is a user turn (tools sent) or not (tools dropped)."""
@@ -1577,6 +1625,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
     except Exception:
         reserve = _ANSWER_RESERVE
     tools = tools if tools is not None else ollama_tools()
+    _reminder = (arg_reminder(tools) if getattr(llm, "tools_on_last_user_only", False)
+                 and _wants_arg_reminder(client) else "")
     # THE SCHEMAS THIS TURN ACTUALLY SENDS (#490). Step 1's preflight used _UNCOUNTED_CHARS, a constant
     # set when the schemas were ~11,700 chars; by 2026-10-19 the 35 verbs measured 26,649 (full) and
     # 17,781 (brief), so the preflight under-counted step 1 by up to ~4.9k tokens -- the direction the
@@ -1746,6 +1796,10 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
             compacted.append({"step": len(thoughts), "elisions": len(_elided),
                               "chars": sum(e["chars"] for e in _elided),
                               "after": convo_composition(msgs)})
+        # After compaction, so the line is never elided and the window arithmetic below counts it.
+        if (act_form == "tools" and _reminder and _tail_kind(llm, msgs) == "after_turn"
+                and msgs and msgs[-1].get("role") == "tool"):
+            msgs[-1] = {**msgs[-1], "content": f"{msgs[-1].get('content', '')}\n\n{_reminder}"}
         try:
             _ctx = int(getattr(llm, "num_ctx", None) or 0)
         except (TypeError, ValueError):

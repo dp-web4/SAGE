@@ -4652,6 +4652,12 @@ class HestiaF1aDispatcher:
         from sage.gateway import conversations as conv
         to = str(intent.args.get("to", "")).strip()
         text = str(intent.args.get("text", "")).strip()
+        # `body` IS peer_ask's NAME FOR THE SAME THING (pub-being 11-10..11-19: `say` sent {to, body} 32 times,
+        # 25 of them right after a peer_ask). The two sibling verbs share `to` and name the words differently;
+        # refusing the other verb's spelling teaches nothing (the memory_edit `old_text` precedent). Read only
+        # when `text` is absent, so an explicit `text` always wins.
+        if not text and "text" not in intent.args:
+            text = str(intent.args.get("body", "")).strip()
         if not to or not text:
             from sage.gateway.reference_f1a import missing_args
             return ResultEnvelope(ok=False, error=missing_args(
