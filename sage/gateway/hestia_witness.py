@@ -12,7 +12,10 @@ case it lands in the local log instead of the chain.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import os
+import socket
 import urllib.error
 import urllib.request
 from typing import Callable, Optional
@@ -20,6 +23,42 @@ from typing import Callable, Optional
 _ENDPOINT = "http://127.0.0.1:7711/mcp"
 _PROTOCOL = "2024-11-05"
 _TIMEOUT = 4.0
+
+# HESTIA KNOWS A SOCKET CALLER BY ITS UID (SAGE #834, hestia's unix listener). Over TCP loopback hestia cannot
+# tell which local account is calling: whoever holds a member's token is that member. On its unix socket the
+# kernel names the caller's uid, and hestia refuses a connect whose claimed member is not that uid's. A being
+# with an account of its own is pointed at the socket by HESTIA_SOCKET, and then every call to hestia's
+# endpoint goes through it.
+# NO FALLBACK TO TCP. If the socket is named and cannot be reached, the call fails and says so. Falling back
+# would quietly turn a proven identity into a claimed one, on exactly the machines that asked for proof.
+# Only hestia's endpoint is rerouted: the memory server and anything else given its own endpoint keep it.
+_SOCKET_VAR = "HESTIA_SOCKET"
+
+
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+
+class _UnixHandler(urllib.request.HTTPHandler):
+    def __init__(self, path: str):
+        super().__init__()
+        self._path = path
+
+    def http_open(self, req):
+        return self.do_open(lambda host, timeout=None, **kw: _UnixConnection(self._path, timeout), req)
+
+
+def hestia_socket() -> str:
+    """The unix socket hestia's endpoint is reached through, or "" when none is named."""
+    return (os.environ.get(_SOCKET_VAR) or "").strip()
 
 
 def _parse(text: str) -> dict:
@@ -65,6 +104,17 @@ class _Mcp:
         self.sid: Optional[str] = None
         self._n = 0
         self.timeout = _TIMEOUT      # per client: membot needs longer than hestia (hestia_dispatch)
+        # Read once, when the client is made: one client is one transport for its whole session.
+        self.socket_path = hestia_socket() if endpoint == _ENDPOINT else ""
+        # An empty ProxyHandler: build_opener adds the default one otherwise, and with http_proxy set the request
+        # went to the socket in proxy form, its path the whole URL instead of /mcp (legion on #877).
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _UnixHandler(self.socket_path)) \
+            if self.socket_path else None
+
+    @property
+    def where(self) -> str:
+        """Where this client's calls go, for an error a reader can act on."""
+        return f"{self.socket_path} (unix socket)" if self.socket_path else self.endpoint
 
     def _id(self) -> int:
         self._n += 1
@@ -78,7 +128,7 @@ class _Mcp:
         req = urllib.request.Request(self.endpoint, data=json.dumps(body).encode(),
                                      headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with (self._opener.open if self._opener else urllib.request.urlopen)(req, timeout=self.timeout) as r:
                 if not self.sid:
                     sid = r.headers.get("mcp-session-id")
                     if sid:
@@ -101,7 +151,7 @@ class _Mcp:
             except Exception:
                 pass
             raise RuntimeError(
-                f"MCP {where} -> HTTP {e.code} at {self.endpoint} (as {self.plugin_id})"
+                f"MCP {where} -> HTTP {e.code} at {self.where} (as {self.plugin_id})"
                 + (f": {detail}" if detail else "")
             ) from e
         except urllib.error.URLError as e:
@@ -109,7 +159,7 @@ class _Mcp:
             tool = (body.get("params") or {}).get("name")
             where = f"{method}{f' {tool}' if tool else ''}"
             raise RuntimeError(
-                f"MCP {where} -> unreachable at {self.endpoint} (as {self.plugin_id}): {e.reason}"
+                f"MCP {where} -> unreachable at {self.where} (as {self.plugin_id}): {e.reason}"
             ) from e
 
     def init(self) -> None:

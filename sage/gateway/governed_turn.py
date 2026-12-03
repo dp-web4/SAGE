@@ -170,6 +170,12 @@ def acts_under_posture(model: str) -> bool:
     return not any(k in model.lower() for k in ("distill", "gemma4:e2b"))
 
 
+def _image_refusal(model: str):
+    """heartbeat.image_refusal_for, imported when a read asks (heartbeat imports this module)."""
+    from sage.gateway.heartbeat import image_refusal_for
+    return image_refusal_for(model)
+
+
 def instance_config(instance: Path) -> dict:
     """The seat's per-instance config (`instance.json`: machine, model, slug ...). Also the
     home of `peer_aliases` — the being's names for peers -> hub roster names / member ids
@@ -275,7 +281,8 @@ def build_client(member: str, instance: Path, model: str, workspace: str,
         member, memory_root=str(instance), publish_fn=publish_fn,
         host_session_id=host_session_id, being_lct=being_lct_for(member, workspace),
         peer_aliases=instance_config(instance).get("peer_aliases") or None,
-        worktree=worktree, game_stepper=game_stepper, camera_source=camera_source)
+        worktree=worktree, game_stepper=game_stepper, camera_source=camera_source,
+        image_refusal=lambda: _image_refusal(model))
     client = BeingGateClient(member_id=member,
                              identity_path=str(instance / "identity.json"),
                              workspace=workspace, dispatcher=dispatcher,

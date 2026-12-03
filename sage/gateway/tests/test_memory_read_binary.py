@@ -12,7 +12,8 @@ def test_an_image_is_described_not_dumped():
     (root / "scratch" / "frame.jpg").write_bytes(JPEG)
     env = d(BeingIntent("memory_read", {"path": "scratch/frame.jpg"}), _ALLOW)
     assert env.ok and env.witness_id
-    assert "a JPEG image" in env.result and f"{len(JPEG)} bytes" in env.result and "camera" in env.result
+    # In the home, an image read is the request to see it: it rides the next beat as a file (test_look_at_own_image).
+    assert "a JPEG image" in env.result and f"{len(JPEG)} bytes" in env.result and "NEXT beat" in env.result
     assert "JFIF" not in env.result and "�" not in env.result and len(env.result) < 600
 
 

@@ -52,11 +52,38 @@ mkdir -p "$DEST/heartbeats"
 # mirror itself, heartbeats/ survives, run reports "no change".
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect heartbeat.partial.jsonl.gz" \
+  --filter="protect *.own-index.jsonl.gz" --exclude '*.own-index.jsonl' \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude 'heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
   "$INSTANCE/" "$DEST/" || die "rsync"
 mkdir -p "$DEST/heartbeats"   # excluded above, so --delete leaves it alone
+
+# A graft's own-index (grafts/<name>.vN.own-index.jsonl) is written once a night and never changed after,
+# and each is larger than the last: Sprout's crossed 9 MiB at v82 (2026-11-29) and every mirror run failed
+# at the size guard from then on, so nothing of the being's record was mirrored. They go gzipped, like
+# the partial below: text of this kind shrinks several-fold. One .gz per source, so the counts still agree.
+if [ -d "$INSTANCE/grafts" ]; then
+  mkdir -p "$DEST/grafts"
+  for src in "$INSTANCE"/grafts/*.own-index.jsonl; do
+    [ -f "$src" ] || continue
+    gz="$DEST/grafts/$(basename "$src").gz"
+    # Written once, so an existing .gz that is not older than its source is already right.
+    if [ -f "$gz" ] && [ ! "$src" -nt "$gz" ]; then continue; fi
+    tmp="$gz.tmp"
+    if gzip -9 -n -c "$src" > "$tmp" && gzip -t "$tmp" 2>/dev/null; then
+      mv -f "$tmp" "$gz" || { rm -f "$tmp"; die "own-index publish: $gz"; }
+    else
+      rm -f "$tmp"; die "own-index gzip failed: $src"
+    fi
+  done
+fi
+# A source that is gone takes its mirror copy with it. (A plain copy left by an earlier run is removed by
+# the rsync above, which deletes what it excludes.)
+for gz in "$DEST"/grafts/*.own-index.jsonl.gz; do
+  [ -f "$gz" ] || continue
+  [ -f "$INSTANCE/grafts/$(basename "$gz" .gz)" ] || rm -f "$gz"
+done
 
 # heartbeat.partial.jsonl (heartbeat.py: one row per generate, kept so a beat killed by the unit
 # timeout still leaves its trace) is APPEND-ONLY and nothing rotates it. Legion's crossed the 9MB
