@@ -1885,6 +1885,13 @@ def run_mem_cap_bytes() -> int:
         return 8 << 30
 
 
+def _run_entries_preview(entries, limit: int = 10, width: int = 30) -> str:
+    """The entries a refusal counted, as the being can check them: "a | = | [10.0 | …". A count
+    alone ("you gave 9") was read as a miscount by the being that sent one string (11-29)."""
+    shown = [e if len(e) <= width else e[:width - 1] + "…" for e in map(str, entries[:limit])]
+    return " | ".join(shown) + (" | …" if len(entries) > limit else "")
+
+
 def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
     """The script and data paths of a `run` intent, as the being named them, parsed and checked
     once. run_command, run_source_paths and the dispatcher's staging all start from this list,
@@ -1909,10 +1916,15 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
         # form for `probes`; this did not, and three of its calls died on my inconsistency.
         import json as _json
         import re as _re
+        # strict=False: an object whose values hold raw newlines (a script pasted as a value,
+        # 11 of the 20 count refusals below) is still JSON to the being, and reading it as one
+        # routes it to the mapping branch, which can say what it is.
         try:
-            parsed = _json.loads(data)
+            parsed = _json.loads(data, strict=False)
         except ValueError:
             parsed = None
+        if isinstance(parsed, str):
+            data = parsed            # '"scratch/m.md"': one quoted path
         if isinstance(parsed, (list, dict)):
             data = parsed
         else:
@@ -1923,7 +1935,31 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             # whitespace, then validate each path normally; a path that genuinely contains a
             # space is still refused, by the per-path check below, where the message is about
             # that path rather than about the blob.
-            data = [x for x in _re.split(r"[,\s]+", data.strip()) if x]
+            #
+            # CODE OR A VALUE ARRIVES AS 'data' AND IS COUNTED AS FILES. cbp-being, 2026-10-19..
+            # 11-29: all 20 "run takes at most 8 'data' files (you gave N)" refusals in its
+            # history were content, none a real list of 9+ files: pasted scripts, a command,
+            # and at 11-29 08:19Z data="eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"
+            # (a value for its script), split into 9 "paths". It appealed the count as a gate
+            # bug ("I gave 1 data file") -- right about its intent, and the refusal never said
+            # what was counted or that run hands no values to a script. Say both, here, before
+            # the count can be the whole message. Brackets are not content: "[a.py, b.py]" is
+            # a list of paths written loosely.
+            s = data.strip()
+            if s[:1] == "[" and s[-1:] == "]":
+                s = s[1:-1].strip()     # unquoted "[a.py, b.py]" was staged as "[a.py" + "b.py]"
+            entries =[x for x in _re.split(r"[,\s]+", s) if x]
+            hit = _re.search(r"[\n=(){};]", s)
+            if hit and len(entries) > 1:
+                raise ValueError(
+                    f"run 'data' names FILES already in your home, and this string reads as code "
+                    f"or a value (it contains {hit.group(0)!r}), so it split into {len(entries)} "
+                    f"'paths': {_run_entries_preview(entries)}. run copies files into the sandbox "
+                    f"and hands nothing else to the script: no code, values or settings. To change "
+                    f"a value, edit the script with memory_edit and run it with no data; to give "
+                    f"the script a file, write it with memory_write first and send "
+                    f"data=[\"scratch/<name>\"].")
+            data = entries
     if isinstance(data, dict):
         # A MAPPING ARRIVES AND IS READ AS PROSE. cbp-being, 2026-10-23..11-16: 189 run calls
         # sent `data` as a JSON object, and none ran. The prose split above cut the object at
@@ -1942,9 +1978,19 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             data = [v.strip() for v in vals]
         else:
             paths = [v.strip() for v in vals if isinstance(v, str) and v.strip()]
-            route = (f" If the values are the files you want, send data={json.dumps(paths)}; "
-                     f"each appears in the sandbox under its own base name"
-                     if paths else "")
+            # A value holding whitespace or code is file CONTENT ({"setup.py": "import ..."},
+            # 9 of the 20 count refusals): offering it back as data=[...] would hand the being
+            # its own script as a "path". Name the route that makes it a file instead.
+            pasted = [p for p in paths if any(ch.isspace() for ch in p) or re.search(r"[=(){};]", p)]
+            if pasted:
+                route = (" The values are file contents, not paths: write each one as a file in "
+                         "your home with memory_write first, then send data=[\"scratch/<name>\", "
+                         "...] naming those files")
+            elif paths:
+                route = (f" If the values are the files you want, send data={json.dumps(paths)}; "
+                         f"each appears in the sandbox under its own base name")
+            else:
+                route = ""
             raise ValueError(
                 f"run 'data' is a LIST of files to copy into the sandbox, and you sent a mapping "
                 f"(keys {json.dumps([str(k) for k in data][:4])}). A file appears in the sandbox "
@@ -1956,7 +2002,8 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
     names = [path] + [str(d).strip() for d in data]
     if len(names) - 1 > RUN_MAX_DATA:
         raise ValueError(f"run takes at most {RUN_MAX_DATA} 'data' files beside the script "
-                         f"(you gave {len(names) - 1}); the sandbox has nothing else in it")
+                         f"(you gave {len(names) - 1}: {_run_entries_preview(names[1:])}); "
+                         f"the sandbox has nothing else in it")
     reach = _search_reach((ctx or {}).get("worktree") or memory_root, (ctx or {}).get("workspace"))
     for i, n in enumerate(names):
         if i == 0 and any(ch.isspace() for ch in n):
