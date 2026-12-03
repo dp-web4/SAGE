@@ -12,6 +12,9 @@ its own units start under its own user manager.
 
 Without --apply it prints the steps and the checks, and changes nothing.
 
+A machine that is not the first one says what differs with the arguments entity_units.py takes, and they reach
+the units unchanged: --no-body in place of --body-dir, --python, --beat-arg=, --cap, --pending-events.
+
 IT REFUSES BEFORE CHANGING ANYTHING unless every one of these holds:
   - the account exists, and every readiness line passes except the instance directory, which this creates;
   - no beat is running (the operator's beat unit is inactive);
@@ -107,8 +110,11 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
         why.append(f"{old} is not a real directory (already moved, or the wrong path)")
     if os.path.lexists(dest):
         why.append(f"{dest} already exists: it will not be written over")
+    # With no body and no pending set named, install makes the one beside the wake door too. A set named by
+    # --pending-events is the operator's to make, so its row is held like any other.
+    made = CREATED_BY_CUTOVER + ((eu.PENDING_ROW,) if lay["pending_dir"] else ())
     for r in rows:
-        if not r["ok"] and (r["what"] not in CREATED_BY_CUTOVER or "no --seat-uid" in r["why"]):
+        if not r["ok"] and (r["what"] not in made or "no --seat-uid" in r["why"]):
             why.append(f"not reachable by the account: {r['what']} at {r['where']}" + (f" (needs: {r['fix']})" if r["fix"] else ""))
     if not grant_moved:
         why.append(f"hestia's grant for the being's home must name {dest} first; say so with --grant-moved")
@@ -156,7 +162,7 @@ def main(argv=None) -> int:
     ap.add_argument("--instance", required=True, help="the being's instance directory today (the old path)")
     ap.add_argument("--member", required=True)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--body-dir", required=True)
+    ap.add_argument("--body-dir", default="", help="the machine body's directory (or --no-body)")
     ap.add_argument("--hestia-socket", default="")
     ap.add_argument("--speak-socket", default="")
     ap.add_argument("--code", default="")
@@ -170,7 +176,14 @@ def main(argv=None) -> int:
     ap.add_argument("--record-still-in-home", action="store_true")
     ap.add_argument("--undo", action="store_true")
     ap.add_argument("--apply", action="store_true")
+    eu.add_machine_arguments(ap)
     a = ap.parse_args(argv)
+    facts, refused = eu.machine_facts(a)
+    if not refused and not a.body_dir and not a.no_body:
+        refused = eu.NO_BODY_DIR.replace(" (or SAGE_BODY_DIR)", "")     # the cutover reads no environment for it
+    if refused:
+        print(refused, file=sys.stderr)
+        return 2
     old = os.path.abspath(a.instance)
     lct = ea.instance_lct(old)
     acct = ea.find_account(lct)
@@ -187,7 +200,7 @@ def main(argv=None) -> int:
         print(f"no account named {a.operator}", file=sys.stderr)
         return 2
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
-                    seat_uids=[seat_uid], speak_socket=a.speak_socket)
+                    seat_uids=[seat_uid], speak_socket=a.speak_socket, **facts)
     op = pwd.getpwnam(a.operator)
     todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
@@ -199,6 +212,10 @@ def main(argv=None) -> int:
         print(f" {i}. {st['what']}")
         for argv_ in st[key]:
             print(f"      {' '.join(argv_)}")
+    if lay["no_body"] and not a.undo:
+        # No body directory holds the pending set here, so the one place both sides use is said with the plan.
+        print(f"\nAfterwards, for everything {a.operator} runs that wakes the being (a seat, a feeder):\n"
+              f"      SAGE_WAKE_DOOR={lay['wake_door']}\n      SAGE_PENDING_EVENTS={lay['pending_events']}")
     if why:
         print("\nNot started. Nothing changed:")
         for w in why:
