@@ -93,6 +93,55 @@ def _others_can_write(path: str) -> bool:
     return bool(st.st_mode & 0o022) or st.st_uid != os.geteuid()
 
 
+def protection(published: str, owner: int = -1) -> Tuple[bool, str]:
+    """(ok, why) for the ACTIVE published path: every directory from the root down to the build is one owner's,
+    not writable by group or other, and open to read and traverse by everyone; every file is that owner's, not
+    writable by group or other, and readable by everyone. `published` is the `current` link.
+
+    Matching hashes are not enough. A build made under umask 077 is mode 0700: the bytes are right and the being
+    cannot traverse it (thor-codex, on the first revision of this file, which returned 0 and compared equal). And
+    a directory another account can write lets that account swap the law for one with other bytes."""
+    link = published.rstrip("/")
+    root = os.path.dirname(link)
+    if not os.path.islink(link):
+        return False, f"{link} is not a link to a build"
+    build = os.path.realpath(link)
+    builds = os.path.dirname(build)
+    if os.path.dirname(builds) != os.path.realpath(root) or os.path.basename(builds) != "builds":
+        return False, f"{link} points outside {root}/builds"
+    want_uid = os.stat(root).st_uid if owner < 0 else owner
+    for d in (root, builds, build):
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"{d} is not a directory"
+        if st.st_uid != want_uid:
+            return False, f"{d} is owned by uid {st.st_uid}, not {want_uid}"
+        if st.st_mode & 0o022:
+            return False, f"{d} is writable by group or other (mode {st.st_mode & 0o777:o})"
+        if st.st_mode & 0o055 != 0o055:
+            return False, f"{d} cannot be read and traversed by other accounts (mode {st.st_mode & 0o777:o})"
+    for name in sorted(os.listdir(build)):
+        st = os.lstat(os.path.join(build, name))
+        if not stat.S_ISREG(st.st_mode):
+            return False, f"{os.path.join(build, name)} is not a regular file"
+        if st.st_uid != want_uid:
+            return False, f"{os.path.join(build, name)} is owned by uid {st.st_uid}, not {want_uid}"
+        if st.st_mode & 0o022:
+            return False, f"{os.path.join(build, name)} is writable by group or other (mode {st.st_mode & 0o777:o})"
+        if st.st_mode & 0o044 != 0o044:
+            return False, f"{os.path.join(build, name)} cannot be read by other accounts (mode {st.st_mode & 0o777:o})"
+    return True, ""
+
+
+def _set_modes(build: str) -> None:
+    """Whatever the publisher's umask was: the build 0755, its files 0644."""
+    os.chmod(build, 0o755)
+    for name in os.listdir(build):
+        full = os.path.join(build, name)
+        if stat.S_ISREG(os.lstat(full).st_mode):
+            os.chmod(full, 0o644)
+
+
 def publish(installed: str, root: str, apply: bool, say=print) -> int:
     want = digests(installed) if os.path.isdir(installed) else {}
     if CORE not in want:
@@ -105,10 +154,15 @@ def publish(installed: str, root: str, apply: bool, say=print) -> int:
     say(f"installed  {installed} (build {bid}, {len(want)} files)")
     say(f"publish to {dest}, then {link} -> builds/{bid}")
     same, why = compare(installed, link)
-    say(("nothing to do: " if same else "now: ") + why)
-    if same or not apply:
-        if not apply and not same:
-            say("Dry run: nothing changed. Add --apply.")
+    safe, unsafe = protection(link, os.geteuid()) if same else (False, "")
+    if same and not safe:
+        say(f"now: the published bytes are the installed law, but {unsafe}")
+    else:
+        say(("nothing to do: " if same else "now: ") + why)
+    if same and safe:
+        return 0
+    if not apply:
+        say("Dry run: nothing changed. Add --apply.")
         return 0
     parent = os.path.dirname(root.rstrip("/")) or "/"
     for d in (root, builds):
@@ -130,6 +184,7 @@ def publish(installed: str, root: str, apply: bool, say=print) -> int:
     if not (os.path.isdir(dest) and digests(dest) == want):
         stage = f"{dest}.staging.{os.getpid()}"
         os.mkdir(stage, 0o755)
+        os.chmod(stage, 0o755)                # mkdir's mode is cut by the umask; under 077 this was 0700
         for name in want:
             with open(os.path.join(installed, name), "rb") as f:
                 data = f.read()
@@ -137,18 +192,29 @@ def publish(installed: str, root: str, apply: bool, say=print) -> int:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             os.chmod(os.path.join(stage, name), 0o644)
+        _set_modes(stage)
         if digests(stage) != want:
             say(f"refused: the staged copy at {stage} does not match the installed law; left for inspection")
             return 1
         if os.path.exists(dest):
             os.rename(dest, f"{dest}.mismatch.{os.getpid()}")      # a build whose bytes left its name is never reused
         os.rename(stage, dest)
+    else:
+        if os.lstat(dest).st_uid != os.geteuid():
+            say(f"refused: the build at {dest} has the right bytes but is not yours (uid {os.lstat(dest).st_uid}); "
+                "a build somebody else owns is not reused")
+            return 1
+        _set_modes(dest)                      # a reused build: same bytes, modes put back to what is meant
     tmp = f"{link}.new.{os.getpid()}"
     os.symlink(os.path.join("builds", bid), tmp)
     os.replace(tmp, link)                                           # one atomic flip, as hestia's own install does
     same, why = compare(installed, link)
-    say(("done: " if same else "FAILED: ") + why)
-    return 0 if same else 1
+    safe, unsafe = protection(link, os.geteuid())
+    if same and safe:
+        say("done: " + why + "; owner, modes and reach by other accounts checked")
+        return 0
+    say("FAILED: " + (why if not same else unsafe))
+    return 1
 
 
 def unit_text(script: str, python: str, root: str) -> str:
@@ -188,8 +254,9 @@ def main(argv=None) -> int:
     inst = installed_dir(a.hestia_home)
     if a.check:
         same, why = compare(inst, os.path.join(a.root, "current"))
-        print(why)
-        return 0 if same else 1
+        safe, unsafe = protection(os.path.join(a.root, "current")) if same else (False, "")
+        print(why if (not same or safe) else f"the published bytes are the installed law, but {unsafe}")
+        return 0 if same and safe else 1
     return publish(inst, a.root, a.apply)
 
 

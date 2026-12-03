@@ -303,6 +303,9 @@ def readiness(lay: dict) -> List[dict]:
             installed = law.installed_dir()
             if os.path.isdir(installed):
                 same, why = law.compare(installed, lay["hestia_shared"])
+                if same:
+                    # the same bytes behind a path somebody else could repoint or rewrite are not the same law
+                    same, why = law.protection(lay["hestia_shared"])
                 rows.append({"what": LAW_SAME_ROW, "where": lay["hestia_shared"], "ok": same,
                              "why": "" if same else why,
                              "fix": "" if same else "publish_hestia_shared.py --apply, and its path unit so it follows hestia's deploys"})

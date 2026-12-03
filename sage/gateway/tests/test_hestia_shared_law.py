@@ -121,3 +121,73 @@ def test_the_units_name_the_law_and_readiness_asks_for_it(tmp_path, monkeypatch)
     (home / "shared" / law.CORE).write_text("LAW = 3\n")                                    # the installed law moves on
     rows = {r["what"]: r for r in eu.readiness(lay)}
     assert rows[eu.LAW_ROW]["ok"] and not rows[eu.LAW_SAME_ROW]["ok"] and "1 different" in rows[eu.LAW_SAME_ROW]["why"]
+
+
+
+def test_under_a_restrictive_umask_the_build_is_still_open_to_read_and_closed_to_write(tmp_path):
+    """thor-codex on the first revision: under umask 077 publish returned 0 and compare was true, with the build
+    directory at 0700, which the being cannot traverse."""
+    home, root = _installed(tmp_path), tmp_path / "pub" / "shared"
+    (tmp_path / "pub").mkdir(mode=0o755)
+    old = os.umask(0o077)
+    try:
+        assert law.publish(law.installed_dir(str(home)), str(root), apply=True, say=lambda s: None) == 0
+    finally:
+        os.umask(old)
+    build = os.path.realpath(root / "current")
+    for d in (root, root / "builds", build):
+        assert os.stat(d).st_mode & 0o777 == 0o755, d
+    assert all(os.stat(os.path.join(build, n)).st_mode & 0o777 == 0o644 for n in os.listdir(build))
+    assert law.protection(str(root / "current"), os.geteuid()) == (True, "")
+
+
+def test_right_bytes_with_wrong_modes_are_not_done_and_apply_repairs_them(tmp_path):
+    home, root, said = _installed(tmp_path), tmp_path / "pub" / "shared", []
+    (tmp_path / "pub").mkdir(mode=0o755)
+    inst = law.installed_dir(str(home))
+    law.publish(inst, str(root), apply=True, say=lambda s: None)
+    build = os.path.realpath(root / "current")
+    for breakage, word in ((lambda: os.chmod(build, 0o700), "cannot be read and traversed"),
+                           (lambda: os.chmod(build, 0o777), "writable by group or other"),
+                           (lambda: os.chmod(os.path.join(build, law.CORE), 0o600), "cannot be read by other accounts"),
+                           (lambda: os.chmod(os.path.join(build, law.CORE), 0o666), "writable by group or other"),
+                           (lambda: os.chmod(root / "builds", 0o775), "writable by group or other")):
+        breakage()
+        assert law.compare(inst, str(root / "current"))[0]                   # the bytes still match
+        ok, why = law.protection(str(root / "current"), os.geteuid())
+        assert not ok and word in why, why
+        assert law.main(["--hestia-home", str(home), "--root", str(root), "--check"]) == 1
+        said.clear()
+        assert law.publish(inst, str(root), apply=False, say=said.append) == 0   # the dry run says so, changes nothing
+        assert word in said[-2] and "Dry run" in said[-1]
+        assert not law.protection(str(root / "current"), os.geteuid())[0]
+        assert law.publish(inst, str(root), apply=True, say=said.append) == 0    # apply puts it back
+        assert law.protection(str(root / "current"), os.geteuid()) == (True, "") and "checked" in said[-1]
+        assert law.main(["--hestia-home", str(home), "--root", str(root), "--check"]) == 0
+
+
+def test_a_link_that_leaves_the_builds_directory_is_not_the_law(tmp_path):
+    home, root = _installed(tmp_path), tmp_path / "pub" / "shared"
+    (tmp_path / "pub").mkdir(mode=0o755)
+    inst = law.installed_dir(str(home))
+    law.publish(inst, str(root), apply=True, say=lambda s: None)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o755)
+    for n in os.listdir(root / "current"):
+        (elsewhere / n).write_bytes((root / "current" / n).read_bytes())
+    os.remove(root / "current")
+    os.symlink(elsewhere, root / "current")
+    assert law.compare(inst, str(root / "current"))[0]
+    ok, why = law.protection(str(root / "current"), os.geteuid())
+    assert not ok and "points outside" in why
+
+
+def test_readiness_refuses_matching_bytes_behind_a_closed_or_writable_build(tmp_path, monkeypatch):
+    home, root = _installed(tmp_path), tmp_path / "pub" / "shared"
+    (tmp_path / "pub").mkdir(mode=0o755)
+    monkeypatch.setenv("HESTIA_HOME", str(home))
+    law.publish(law.installed_dir(str(home)), str(root), apply=True, say=lambda s: None)
+    lay = _lay(tmp_path, hestia_socket=str(tmp_path / "hestia.sock"), hestia_shared=str(root / "current"))
+    os.chmod(os.path.realpath(root / "current"), 0o777)
+    rows = {r["what"]: r for r in eu.readiness(lay)}
+    assert not rows[eu.LAW_SAME_ROW]["ok"] and "writable by group or other" in rows[eu.LAW_SAME_ROW]["why"]
