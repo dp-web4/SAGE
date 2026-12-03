@@ -97,17 +97,39 @@ def review_task(view: dict, diff: str) -> str:
         f"## Diff (quoted)\n\n```diff\n{diff}\n```\n")
 
 
-def is_reasoning_model(model: str) -> bool:
+DEFAULT_MODEL_HOST = "http://localhost:11434"
+
+
+def model_host(explicit: str = "") -> str:
+    """The model server a governed turn talks to: the one given, else OLLAMA_HOST, else Ollama's default.
+
+    A being's units name its server in OLLAMA_HOST (entity_units writes it from --model-url). Until 2026-12-03
+    nothing here read it: OllamaIRP was built with no host and chatted with localhost:11434 whatever the unit
+    said, so on a machine whose model is on another port the beat called a different server (Thor's first beat
+    under its own account). OLLAMA_HOST is also how Ollama itself is configured and may be a bare `host:port`
+    or `host`; those get a scheme and the default port. Unset or empty, the default is unchanged."""
+    raw = (explicit or os.environ.get("OLLAMA_HOST") or "").strip().rstrip("/")
+    if not raw:
+        return DEFAULT_MODEL_HOST
+    if "://" not in raw:
+        raw = "http://" + raw
+    head, _, tail = raw.partition("://")
+    if ":" not in tail.rsplit("]", 1)[-1]:                       # no port (an IPv6 literal's colons are in [])
+        raw = f"{head}://{tail}:11434"
+    return raw
+
+
+def is_reasoning_model(model: str, host: str = "") -> bool:
     """Whether this model's turn runs with `think` on, by policy (ollama_irp.resolve_think): a
     config's declared think_default, else the server's capability list, else thinking_supported.
     dp 2026-10-30: think whenever that's an option. The name is historical: it began as "models
     that only emit structured tool calls with think on" (empero Qwen3.8 distills, R1-style;
     Sprout 2026-09-05, think off narrated a summary with steps=0). The switch is the request's
     `think` field; a `/no_think` prompt suffix never was one and is no longer sent.
-    The probe uses ollama_irp's default host, the same server governed_turn's OllamaIRP chats with."""
+    The probe asks `model_host(host)`, the same server governed_turn's OllamaIRP chats with."""
     try:
         from sage.irp.plugins.ollama_irp import resolve_think
-        return resolve_think(model)
+        return resolve_think(model, model_host(host))
     except Exception:
         return any(k in model.lower() for k in ("distill", "qwen3.8", "heretic", "r1"))
 
@@ -293,7 +315,8 @@ def build_client(member: str, instance: Path, model: str, workspace: str,
     # with `think` on — off, they narrate a bracketed placeholder instead of acting
     # (measured on Sprout 2026-08-28 and again on the first governed turn, 2026-09-03:
     # steps=0, trace=[], a lovely "record" and no act). Mirror the raising runner.
-    _reasoning = is_reasoning_model(model)
+    host = model_host()                      # one read, given to the probe and to the client
+    _reasoning = is_reasoning_model(model, host)
     # num_ctx: a governed turn's prompt (posture, own state, digest, 8 tool schemas) is
     # over Ollama's 4096 default; the first Sprout heartbeat 400'd at 4324 tokens. The
     # 8192 floor is a floor: a model whose config declares a larger window per size
@@ -303,7 +326,7 @@ def build_client(member: str, instance: Path, model: str, workspace: str,
     num_ctx = tuned_num_ctx(instance, num_ctx)
     llm = OllamaIRP({"model_name": model, "temperature": temperature, "think": _reasoning,
                      "max_response_tokens": max_tokens, "timeout_seconds": 600,
-                     "num_ctx": num_ctx})
+                     "num_ctx": num_ctx, "ollama_host": host})
     return client, llm
 
 
