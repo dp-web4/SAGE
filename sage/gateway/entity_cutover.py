@@ -3,7 +3,8 @@
 
 Everything before this is preparation. This is the one step that changes who the being is to the operating
 system: its files move into its account's home and become the account's, the operator's units for it stop, and
-its own units start under its own user manager.
+its own units start under its own user manager. Last, the operator's copies of those units are guarded so they
+cannot start a second being, and the operator's wakers are pointed at the being's wake door (operator_files).
 
     sudo python3 sage/gateway/entity_cutover.py --instance <dir> --member <id> --model <m> --body-dir <dir> \\
          --hestia-socket <path> --operator <account> --stop sage-heartbeat.timer --stop sage-daemon.service ...
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -61,8 +63,54 @@ def no_beat(operator: str, beat_unit: str) -> List[str]:
     return ["sh", "-c", " ".join(_user(operator, "is-active", beat_unit)) + " | grep -qxE 'inactive|failed'"]
 
 
+def operator_files(lay: dict, old: str, operator_home: str, guard_units: List[str]) -> dict:
+    """{path: text} the cutover writes into the operator's home, so nothing of the operator's runs a second being.
+
+    THE GUARD. The cutover stops the operator's units for the being and disables its timers, but their files stay:
+    a reboot starts the enabled daemon and memory server again as the operator, and any waker of the operator's
+    that was not told about the door starts the operator's beat unit, which runs a beat AS THE OPERATOR beside the
+    being's own (sprout, 2026-12-03, found before the first cutover). Each of those service units gets a drop-in
+    whose ExecCondition skips it while the old path is the cutover's link. Undo makes the path a directory again,
+    so the guard holds only while the cutover does.
+
+    THE DOOR. The operator's wakers (the presence feeder, a seat) find the being's door in SAGE_WAKE_DOOR. The step
+    sets it in the operator's manager for what starts next, and in environment.d for after a reboot."""
+    name = lay["name"]
+    pending = lay["pending_events"] or os.path.join(lay["body_dir"], "pending_events.json")
+    unit_dir = os.path.join(operator_home, ".config", "systemd", "user")
+    out = {}
+    for u in guard_units:
+        out[os.path.join(unit_dir, f"{u}.d", f"90-moved-to-{name}.conf")] = (
+            f"# Written by entity_cutover.py (SAGE #834): the being runs as {name}. While {old}\n"
+            f"# is the cutover's link this copy does not start; --undo removes this file.\n"
+            f"[Service]\nExecCondition=/bin/sh -c 'test ! -L {old}'\n")
+    out[os.path.join(operator_home, ".config", "environment.d", f"60-sage-wake-door-{name}.conf")] = (
+        f"SAGE_WAKE_DOOR={lay['wake_door']}\nSAGE_PENDING_EVENTS={pending}\n")
+    return out
+
+
+def wire_operator(lay: dict, old: str, operator: str, operator_ids: str, operator_home: str,
+                  guard_units: List[str]) -> dict:
+    """The last step: guard the operator's old units and point its wakers at the door (operator_files)."""
+    files = operator_files(lay, old, operator_home, guard_units)
+    pending = lay["pending_events"] or os.path.join(lay["body_dir"], "pending_events.json")
+    door_env = [f"SAGE_WAKE_DOOR={lay['wake_door']}", f"SAGE_PENDING_EVENTS={pending}"]
+    owner, group = operator_ids.split(":", 1)
+    do = []
+    for path, text in files.items():
+        do += [["install", "-d", "-o", owner, "-g", group, os.path.dirname(path)],
+               ["sh", "-c", f"printf %s {shlex.quote(text)} > {shlex.quote(path)}"],
+               ["chown", operator_ids, path]]
+    do += [_user(operator, "set-environment", *door_env), _user(operator, "daemon-reload")]
+    return {"what": f"keep {operator}'s copies of the being's units from starting, and point {operator}'s wakers "
+                    f"at {lay['name']}'s door",
+            "do": do,
+            "undo": [["rm", "-f", *files], _user(operator, "unset-environment", "SAGE_WAKE_DOOR", "SAGE_PENDING_EVENTS"),
+                     _user(operator, "daemon-reload")]}
+
+
 def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: str = "sage-heartbeat.service",
-          operator_ids: str = "") -> List[dict]:
+          operator_ids: str = "", operator_home: str = "") -> List[dict]:
     """The cutover as an ordered list. Each step has what it does, the command, and the command that undoes it."""
     name, uid, dest = lay["name"], str(lay["uid"]), lay["instance"]
     back_to = operator_ids or f"{operator}:"       # "name:" is chown's spelling of that account's own primary group
@@ -89,6 +137,9 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
          "do": [["systemctl", "daemon-reload"], _user(name, "daemon-reload"), _user(name, "enable", "--now", *OWN_UNITS)],
          "undo": [_user(name, "disable", "--now", *OWN_UNITS)]},
     ]
+    guard = list(dict.fromkeys([beat_unit, *(u for u in stop_units if u.endswith(".service"))]))
+    out.append(wire_operator(lay, old, operator, operator_ids or f"{operator}:{operator}",
+                             operator_home or os.path.join("/home", operator), guard))
     return out
 
 
@@ -108,6 +159,9 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
         return why
     if os.path.islink(old) or not os.path.isdir(old):
         why.append(f"{old} is not a real directory (already moved, or the wrong path)")
+    if old.split() != [old] or any(c in old for c in eu.UNIT_SPECIAL):
+        why.append(f"{old} has a space or one of {eu.UNIT_SPECIAL}: it is written into the guard on the operator's "
+                   f"units, which would read it differently")
     if os.path.lexists(dest):
         why.append(f"{dest} already exists: it will not be written over")
     # With no body and no pending set named, install makes the one beside the wake door too. A set named by
@@ -217,7 +271,7 @@ def main(argv=None) -> int:
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
                     seat_uids=[seat_uid, *a.seat_uid], speak_socket=a.speak_socket, **url, **facts)
     op = pwd.getpwnam(a.operator)
-    todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}")
+    todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}", op.pw_dir)
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
                    a.grant_moved, a.record_still_in_home, undo=a.undo)
     order = list(reversed(todo)) if a.undo else todo
@@ -250,7 +304,9 @@ def main(argv=None) -> int:
               f"trying again. The unit files written under {lay['unit_dir']} were left in place; nothing starts them.")
         return 1
     print("\nThe being is back under the operator's units." if a.undo else
-          f"\n{a.member} is running as {lay['name']}. Check: systemctl --user -M {lay['name']}@ list-units ; ps -u {lay['name']}")
+          f"\n{a.member} is running as {lay['name']}. Check: systemctl --user -M {lay['name']}@ list-units ; ps -u {lay['name']}"
+          f"\nA waker of {a.operator}'s that was already running (the presence feeder) knocks only after a restart; "
+          f"one that does not still starts {a.operator}'s beat unit, which the guard now skips.")
     return 0
 
 

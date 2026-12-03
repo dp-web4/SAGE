@@ -362,8 +362,17 @@ side removes everything it finds there, not only knocks, so a stray file cannot 
 ever fails, the door is shut and looks the same as a quiet one from outside:
 `systemctl --user -M <name>@ status sage-heartbeat-wake.path` shows it.
 
-After a cutover, set `SAGE_WAKE_DOOR` for the presence feeder's unit and in the seat's environment. Do not set
-it for the being's own units. Unset, waking is exactly as it was.
+The cutover's last step does the operator's side. It sets `SAGE_WAKE_DOOR` and `SAGE_PENDING_EVENTS` in the
+operator's user manager (for what it starts next) and in `~/.config/environment.d/60-sage-wake-door-<name>.conf`
+(for after a reboot). A waker that was already running, such as the presence feeder, knocks only after a restart,
+and a seat session started before the cutover needs the two variables in its own environment. They are never set
+for the being's own units. Unset, waking is exactly as it was. Undo removes both.
+
+The same step guards the operator's old copies: each service named with `--stop`, and the beat unit, gets a
+drop-in, `90-moved-to-<name>.conf`, whose `ExecCondition` skips the unit while the old instance path is the
+cutover's link. Without it, a reboot starts the operator's enabled daemon and memory server again, and a waker
+that was not told about the door starts the operator's beat unit: a second being, as the operator, beside the
+one in its own account. Undo makes the path a directory again, so the guard holds only while the cutover does.
 
 ## The body's voice
 

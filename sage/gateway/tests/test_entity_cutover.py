@@ -102,10 +102,64 @@ def test_all_steps_done_reports_no_failure_and_undo_runs_them_backwards(tmp_path
     todo = ec.steps(lay, "/old/instance", "op", STOP)
     ran = []
     assert ec.run_steps(todo, lambda a: ran.append(" ".join(a)), say=lambda s: None) is None
-    assert ran[-1] == "systemctl --user -M widget-01@ enable --now " + " ".join(ec.OWN_UNITS)
+    assert "systemctl --user -M widget-01@ enable --now " + " ".join(ec.OWN_UNITS) in ran
+    assert ran[-1] == "systemctl --user -M op@ daemon-reload"                  # the operator's side is wired last
     back = []
     assert ec.run_steps(list(reversed(todo)), lambda a: back.append(" ".join(a)), key="undo", say=lambda s: None) is None
-    assert back[0].startswith("systemctl --user -M widget-01@ disable --now") and back[-1].startswith("systemctl --user -M op@ start")
+    assert back[0].startswith("rm -f /home/op/") and back[-1].startswith("systemctl --user -M op@ start")
+    assert back.index("systemctl --user -M op@ unset-environment SAGE_WAKE_DOOR SAGE_PENDING_EVENTS") < next(
+        i for i, c in enumerate(back) if c.startswith("systemctl --user -M widget-01@ disable --now"))
+
+
+def test_the_operators_copies_are_guarded_and_its_wakers_pointed_at_the_door(tmp_path):
+    """sprout 2026-12-03, before the first cutover: the cutover stopped the operator's units but left them able to
+    start. A reboot brings back the enabled daemon as the operator, and a waker not told about the door starts the
+    operator's beat unit: a second being, as the operator, beside the one in its own account."""
+    lay = _lay(tmp_path)
+    home = str(tmp_path / "op")
+    wire = ec.steps(lay, "/old/instance", "op", STOP, operator_ids="2002:2002", operator_home=home)[-1]
+    files = ec.operator_files(lay, "/old/instance", home, ["sage-heartbeat.service", "sage-daemon.service",
+                                                           "membot-host.service"])
+    guards = [p for p in files if p.endswith("/90-moved-to-widget-01.conf")]
+    assert sorted(os.path.basename(os.path.dirname(p)) for p in guards) == [     # services only; the beat unit too
+        "membot-host.service.d", "sage-daemon.service.d", "sage-heartbeat.service.d"]
+    assert all(files[p].endswith("[Service]\nExecCondition=/bin/sh -c 'test ! -L /old/instance'\n") for p in guards)
+    door = f"SAGE_WAKE_DOOR={lay['wake_door']}"
+    pending = f"SAGE_PENDING_EVENTS={tmp_path / 'body' / 'pending_events.json'}"   # the same set the units name
+    assert files[f"{home}/.config/environment.d/60-sage-wake-door-widget-01.conf"] == f"{door}\n{pending}\n"
+    assert any(f"SAGE_PENDING_EVENTS={tmp_path / 'body' / 'pending_events.json'}" in t for t in eu.render(lay).values())
+    flat = [" ".join(c) for c in wire["do"]]
+    assert f"systemctl --user -M op@ set-environment {door} {pending}" in flat
+    assert sum(c.startswith("chown 2002:2002 ") for c in flat) == len(files) == 4
+    assert wire["undo"][0] == ["rm", "-f", *files]
+    # The writes are real commands: run them (not install/chown, which need root) and read back the bytes.
+    for argv in wire["do"]:
+        if argv[0] == "install":
+            os.makedirs(argv[-1], exist_ok=True)
+        elif argv[0] == "sh":
+            subprocess.run(argv, check=True)
+    assert all(open(p).read() == t for p, t in files.items())
+
+
+def test_the_guard_skips_the_operators_unit_only_while_the_cutover_holds(tmp_path):
+    lay = _lay(tmp_path)
+    old = tmp_path / "instance"
+    old.mkdir()
+    text = next(iter(ec.operator_files(lay, str(old), str(tmp_path), ["sage-heartbeat.service"]).values()))
+    cmd = text.split("ExecCondition=", 1)[1].strip()
+    run = lambda: subprocess.run(["/bin/sh", "-c", cmd.split("-c ", 1)[1].strip("'")]).returncode
+    assert run() == 0                                                        # a directory: before, or after undo
+    old.rmdir()
+    os.symlink(lay["instance"], old)
+    assert run() == 1                                                        # the cutover's link: skipped
+
+
+def test_an_old_path_the_guard_would_misread_is_refused(tmp_path):
+    lay = _lay(tmp_path)
+    for name in ("in stance", "in'stance", "in%stance", "in$stance"):
+        old = tmp_path / name
+        old.mkdir()
+        assert any("written into the guard" in w for w in ec.refusals(lay, str(old), [], "inactive", True, True)), name
 
 
 def test_without_an_account_or_an_operator_the_command_stops_first(tmp_path, capsys, monkeypatch):
@@ -119,7 +173,9 @@ def test_without_an_account_or_an_operator_the_command_stops_first(tmp_path, cap
 # units it would install and every line it prints are what they were: both digests were taken from that code.
 _FIXED = PW("widget-01", 3000, "", "/home/widget-01")
 _UNITS_BEFORE = "738f2809723873b618de2284c709bb76d7853b787b226cfe103f1ae9b8266fa1"
-_PLAN_BEFORE = "fab95369974c23985f7631b149686f5bb0275d56d9d9974261310e97e76d2f1d"
+# The plan's digest changed once on purpose, when the operator-side step was added (guard + wake door); the
+# units' digest did not.
+_PLAN_BEFORE = "654f92e5559549c2b15776b259f8ed6aa639fc1d9fcbcb4c33595ffd2cb6b38a"
 _OLD = ["--hestia-socket", "/run/hestia/h.sock", "--operator", "op", "--stop", "sage-heartbeat.timer",
         "--stop", "sage-daemon.service", "--grant-moved", "--record-still-in-home"]
 
@@ -133,7 +189,7 @@ def _main(monkeypatch, capsys, tmp_path, *argv):
     old.mkdir(exist_ok=True)
     monkeypatch.setattr(ec.ea, "instance_lct", lambda instance: "lct:widget")
     monkeypatch.setattr(ec.ea, "find_account", lambda lct: _FIXED)
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid")(2002, 2002))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid pw_dir")(2002, 2002, "/home/op"))
     monkeypatch.setattr(socket, "gethostname", lambda: "host")
     monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
     monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
@@ -151,7 +207,8 @@ def test_with_no_new_argument_the_units_and_the_plan_are_byte_for_byte_what_they
     text = "".join(f"### {p}\n{t}" for p, t in eu.render(lay).items())
     assert len(text) == 6019 and hashlib.sha256(text.encode()).hexdigest() == _UNITS_BEFORE
     assert hashlib.sha256(out.encode()).hexdigest() == _PLAN_BEFORE, out
-    assert "SAGE_PENDING_EVENTS" not in out and not lay["pending_dir"]        # a body's directory holds its set
+    assert "Afterwards, for everything" not in out and not lay["pending_dir"]  # a body's directory holds its set,
+    assert "SAGE_PENDING_EVENTS=/var/lib/sage/body/pending_events.json" in out  # which the operator's wakers are given
 
 
 def test_a_machine_with_no_body_can_plan_a_cutover_and_its_facts_reach_the_units(tmp_path, monkeypatch, capsys):
