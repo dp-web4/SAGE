@@ -354,3 +354,69 @@ def test_a_named_socket_requires_an_http_endpoint(entrypoint, capsys):
     rc = eu.main(["render", *args]) if entrypoint == "render" else ec.main([*args, "--operator", "op"])
     err = capsys.readouterr().err
     assert rc == 2 and "--hestia-socket" in err and "http://" in err
+
+
+def _stub_hestia(sock_path, mcp_path="/mcp"):
+    """A unix-socket listener that answers MCP initialize on one path and 404 elsewhere."""
+    import json
+    import socketserver
+    import threading
+    from http.server import BaseHTTPRequestHandler
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            ok = self.path == mcp_path
+            out = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05"}}).encode() if ok else b"no"
+            self.send_response(200 if ok else 404)
+            self.send_header("Content-Length", str(len(out)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(out)
+
+        def address_string(self):
+            return "unix"
+
+        def log_message(self, *a):
+            pass
+
+    class S(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    srv = S(sock_path, H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_a_named_endpoint_is_tried_and_the_beings_own_reach_is_said_to_be_unknown(tmp_path):
+    """codex on #914: a nonempty URL passed the row, and readiness calls passing rows reachable. A wrong path, no
+    listener and the being's identity at the daemon are three different things a name does not show."""
+    sock, shared = str(tmp_path / "h.sock"), str(tmp_path / "pub" / "current")
+    def rows(endpoint):
+        lay = _lay(tmp_path, hestia_socket=sock, hestia_shared=shared, hestia_endpoint=endpoint)
+        return {r["what"]: r for r in eu.readiness(lay)}, eu.describe(eu.readiness(lay))
+
+    r, _ = rows("http://127.0.0.1:7711/mcp")                              # named, and nothing listens
+    assert r[eu.ENDPOINT_ROW]["ok"] and not r[eu.ENDPOINT_ANSWERS_ROW]["ok"]
+    assert "no answer" in r[eu.ENDPOINT_ANSWERS_ROW]["why"]
+    srv = _stub_hestia(sock)
+    try:
+        r, said = rows("http://127.0.0.1:7711/wrong")                     # a valid URL with the wrong path
+        assert r[eu.ENDPOINT_ROW]["ok"] and not r[eu.ENDPOINT_ANSWERS_ROW]["ok"]
+        assert "HTTP 404" in r[eu.ENDPOINT_ANSWERS_ROW]["why"]
+        r, said = rows("http://127.0.0.1:1/mcp")                          # right path; the port is not used on a socket
+        assert r[eu.ENDPOINT_ANSWERS_ROW]["ok"], r[eu.ENDPOINT_ANSWERS_ROW]
+        assert r[eu.GATE_AS_BEING_ROW].get("unknown") and "UNKNOWN  " + eu.GATE_AS_BEING_ROW in said
+        assert "ok       " + eu.GATE_AS_BEING_ROW not in said and "All " not in said.splitlines()[-1]
+        assert "1 unknown" in said.splitlines()[-1]                       # other rows block here; it is still counted
+        only = [x for x in eu.readiness(_lay(tmp_path, hestia_socket=sock, hestia_shared=shared,
+                                             hestia_endpoint="http://127.0.0.1:1/mcp")) if x["ok"]]
+        assert "UNKNOWN, not shown" in eu.describe(only).splitlines()[-1]  # nothing blocked: still not "All reachable"
+    finally:
+        srv.shutdown()
+    assert eu.hestia_answers("http://127.0.0.1:1/mcp", str(tmp_path / "absent.sock"))[0] is False   # no TCP fallback
+
+
+def test_readiness_without_an_endpoint_says_what_it_said_before(tmp_path):
+    said = eu.describe(eu.readiness(_lay(tmp_path)))
+    assert "UNKNOWN" not in said and (said.splitlines()[-1].endswith("blocked.") or "All " in said.splitlines()[-1])

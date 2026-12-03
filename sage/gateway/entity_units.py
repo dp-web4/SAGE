@@ -326,12 +326,26 @@ def readiness(lay: dict) -> List[dict]:
                              "fix": "run the check as the operator whose hestia home it is (or set HESTIA_HOME)"})
         # That law's gate finds the daemon by HESTIA_ENDPOINT or by a file in a hestia home; this account has no
         # such home. Asked where the law is: that is where hestia's own gate runs under this uid.
+        # THREE QUESTIONS, NOT ONE (codex on #914): that a URL is named does not show anything answers at it,
+        # and that something answers this check does not show the daemon will know the BEING there. The first
+        # is a fact about the units; the second is tried, as whoever runs the check; the third cannot be shown
+        # before the being acts under its own uid, and says UNKNOWN instead of ok.
         rows.append({"what": ENDPOINT_ROW, "where": lay["hestia_endpoint"] or "(none given)",
                      "ok": bool(lay["hestia_endpoint"]),
                      "why": "" if lay["hestia_endpoint"] else
                             "no --hestia-endpoint: hestia's gate would have no daemon to ask under this account, "
                             "and every act would be gate.degraded",
                      "fix": "" if lay["hestia_endpoint"] else f"pass --hestia-endpoint (hestia's default is {HESTIA_ENDPOINT})"})
+        if lay["hestia_endpoint"]:
+            ok, why = hestia_answers(lay["hestia_endpoint"], lay["hestia_socket"])
+            via = f" through {lay['hestia_socket']}" if lay["hestia_socket"] else ""
+            rows.append({"what": ENDPOINT_ANSWERS_ROW, "where": lay["hestia_endpoint"] + via, "ok": ok, "why": why,
+                         "fix": "" if ok else "the URL's path must be the one hestia serves MCP on, and hestia must "
+                                              "be listening there (hestia serve --unix for a socket)"})
+            rows.append({"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", "ok": True, "unknown": True,
+                         "why": "not shown by this check: whether hestia knows this uid as the member and answers "
+                                "its gate with that member's policy is only seen when the being acts under its "
+                                "own account (look for a hestia witness naming it after one beat)", "fix": ""})
     elif lay["hestia_socket"]:
         rows.append({"what": LAW_ROW, "where": "(none given)", "ok": False,
                      "why": "no --hestia-shared: the installed law is inside the operator's hestia home, which this "
@@ -382,19 +396,66 @@ def readiness(lay: dict) -> List[dict]:
 def describe(rows: List[dict]) -> str:
     out = []
     for r in rows:
+        if r.get("unknown"):
+            # Not a pass and not a block: a question this check cannot answer, said where a reader looks.
+            out.append(f"UNKNOWN  {r['what']}: {r['where']}")
+            out.append(f"         {r['why']}")
+            continue
         out.append(f"{'ok     ' if r['ok'] else 'BLOCKED'}  {r['what']}: {r['where']}")
         if not r["ok"]:
             out.append(f"         refused at {r['why']}")
             if r["fix"]:
                 out.append(f"         needs: {r['fix']}")
     n = sum(not r["ok"] for r in rows)
-    out.append(f"\n{n} of {len(rows)} blocked." if n else f"\nAll {len(rows)} reachable by the account.")
+    unknown = sum(bool(r.get("unknown")) for r in rows)
+    if n:
+        out.append(f"\n{n} of {len(rows)} blocked." + (f" {unknown} unknown." if unknown else ""))
+    elif unknown:
+        out.append(f"\n{len(rows) - unknown} of {len(rows)} reachable by the account; {unknown} UNKNOWN, not shown "
+                   f"by this check.")
+    else:
+        out.append(f"\nAll {len(rows)} reachable by the account.")
     return "\n".join(out)
+
+
+def hestia_answers(endpoint: str, socket_path: str = "", timeout: float = 3.0) -> Tuple[bool, str]:
+    """(True, "") when an MCP `initialize` sent to `endpoint` is answered as MCP; else (False, why).
+
+    Through `socket_path` when one is named, with no fallback to TCP, as the being's calls go. `initialize` opens
+    a session and claims no member: nothing is asked in the being's name and nothing is recorded as its act. The
+    peer the daemon sees is whoever runs this check, so a pass says the listener and the path are right and says
+    nothing about how the daemon will know the being."""
+    import json
+    import urllib.error
+    import urllib.request
+    body = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                       "clientInfo": {"name": "sage-entity-units-check", "version": "1"}}}
+    req = urllib.request.Request(endpoint, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          "Accept": "application/json, text/event-stream"})
+    from sage.gateway import hestia_witness as hw
+    try:
+        if socket_path:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), hw._UnixHandler(socket_path))
+            text = opener.open(req, timeout=timeout).read().decode("utf-8", errors="replace")
+        else:
+            text = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code} from hestia at this path (the listener is there; the path is not MCP's)"
+    except Exception as e:  # no listener, refused, timed out: all are "not shown to answer"
+        return False, f"no answer: {type(e).__name__}: {e}"
+    reply = hw._parse(text)
+    if isinstance(reply.get("result"), dict) and reply["result"].get("protocolVersion"):
+        return True, ""
+    return False, f"answered, but not as MCP initialize: {text[:120]!r}"
 
 
 LAW_ROW = "hestia's law (the shared engine its gate client imports)"
 LAW_SAME_ROW = "hestia's law is the installed one (not a stale copy)"
-ENDPOINT_ROW = "hestia's endpoint (where that law's gate asks the daemon)"
+ENDPOINT_ROW = "hestia's endpoint is named for that law's gate (configured; the next row tries it)"
+ENDPOINT_ANSWERS_ROW = "hestia answers MCP at that endpoint (asked by this check, not as the being)"
+GATE_AS_BEING_ROW = "hestia answers the being's gate with its own member's policy"
 WAKE_DOOR_ROW = "its wake door (a waker of another account leaves a file there)"
 #: What systemd's ExecStart reads specially besides space: specifiers, variables, quotes and escapes.
 UNIT_SPECIAL = "%$\"'\\"
