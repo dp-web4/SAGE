@@ -180,7 +180,13 @@ def pending(inst: Path, cid: str, seat: str | None = None) -> list[dict]:
     seat = seat or _seat_id()    # the being's dispatcher passes the seat it identified (#755)
     out = []
     for i, t in enumerate(turns):
-        if t.get("from") == seat or MARKER not in (t.get("text") or ""):
+        text = t.get("text") or ""
+        first_line = text.splitlines()[0] if text else ""
+        # A substring check matched MARKER quoted inside an unrelated turn (pub-being's own
+        # recap of its request history, seq 2523, 2026-12-03) and left it pending forever:
+        # nothing in that turn is a real path, so it can never close. A real request's own
+        # first line is the marker (request_path() already assumes this); require that here.
+        if t.get("from") == seat or not first_line.startswith(MARKER):
             continue
         seq, path = int(t.get("seq") or 0), request_path(t)
         closed = False
