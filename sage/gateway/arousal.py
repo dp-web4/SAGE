@@ -311,7 +311,32 @@ def delivery_text(woke: dict) -> str:
     return "recorded; awaiting the next beat"
 
 
+# WHETHER A BEAT IS RUNNING, ASKED FROM OUTSIDE THE BEING'S ACCOUNT. A waker given SAGE_WAKE_DOOR cannot ask the
+# being's manager (see WAKE_DOOR), and asking its own answers "inactive" every time: the beat is not there. On
+# Sprout after the sage-01 cutover (2026-12-03) that made the presence feeder voice a noticing through /chat/raw
+# during every beat, so the two generations shared the GPU and beats ran past their timeout (4 of the first 43,
+# none in the 57 before). The being's daemon knows: each beat reports its phases to it, and `beats.current` is the
+# beat whose last report is still within its bound. Unreachable daemon: False, as the operator's manager said.
+DAEMON_STATUS = f"http://127.0.0.1:{os.environ.get('SAGE_PORT', '8760')}/status"
+
+
+def _daemon_status(timeout: float = 2.0) -> Optional[dict]:
+    """The being's daemon's /status, or None. Never asked under SAGE_NO_SYSTEMD (set for every test), so no
+    suite reads this machine's live daemon; a test replaces this function instead."""
+    if _systemd_disabled():
+        return None
+    import urllib.request
+    try:
+        with urllib.request.urlopen(DAEMON_STATUS, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
 def beat_running() -> bool:
+    if WAKE_DOOR:
+        st = _daemon_status()
+        return bool(isinstance(st, dict) and isinstance(st.get("beats"), dict) and st["beats"].get("current"))
     if _backend() == "launchd":
         label = heartbeat_label()
         return bool(label) and _launchd_state(label) == "running"

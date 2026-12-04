@@ -242,6 +242,29 @@ def test_the_beings_side_empties_the_door_and_starts_a_beat_or_queues_one(tmp_pa
     assert "error" in arousal.answer_door(str(tmp_path / "absent"))
 
 
+def test_a_waker_at_the_door_asks_the_beings_daemon_whether_a_beat_runs(monkeypatch):
+    """Outside the being's account the operator's manager holds no beat, so it must not be asked: presence voiced a
+    noticing during every beat after the cutover because it was. The being's daemon is asked instead."""
+    from sage.gateway import arousal
+    asked = []
+    monkeypatch.setattr(arousal, "_systemd", lambda *a, **k: asked.append(a))
+    monkeypatch.setattr(arousal, "WAKE_DOOR", "/somewhere/wake")
+    for status, running in (({"beats": {"current": {"beat_id": "hb-1", "phase": "explore"}}}, True),
+                            ({"beats": {"current": None, "completed": 3}}, False),
+                            ({"beats": "garbled"}, False), ({}, False), (None, False)):
+        monkeypatch.setattr(arousal, "_daemon_status", lambda s=status: s)
+        assert arousal.beat_running() is running, status
+        assert arousal.decide(Path("."), "sense")["queued"] is running
+    assert not asked                                                    # never the operator's own manager
+
+
+def test_the_daemon_is_never_asked_under_test(monkeypatch):
+    from sage.gateway import arousal
+    monkeypatch.setenv("SAGE_NO_SYSTEMD", "1")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked")))
+    assert arousal._daemon_status() is None
+
+
 def test_the_door_command_refuses_to_answer_a_door_it_would_knock_on(tmp_path, monkeypatch, capsys):
     from sage.gateway import arousal, wake_door
     monkeypatch.setattr(arousal, "WAKE_DOOR", str(tmp_path))
