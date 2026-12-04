@@ -201,10 +201,13 @@ def test_without_an_account_or_an_operator_the_command_stops_first(tmp_path, cap
 # The cutover takes the machine arguments entity_units.py takes (#899) and hands them on. With none given, the
 # units it would install and every line it prints are what they were: both digests were taken from that code.
 _FIXED = PW("widget-01", 3000, "", "/home/widget-01")
-_UNITS_BEFORE = "a2ca8f05e8c4a5ad9b766ad4336d032de5d21ad12a338819a297d62817dd18c7"
+# The units' digest changed on purpose twice (2026-12-03): SAGE_MACHINE now comes from the member id
+# (`widget-being` -> `widget`) instead of the hostname (`host`), so the being's name matches its mesh name (#930,
+# 6019 -> 6021 characters); and for #924, the daemon unit's SAGE_NUM_CTX_FILE (two lines, pinned in
+# test_entity_units).
+_UNITS_BEFORE = "9086f0b6677be8f8c8594b2de0889e0f0101b3992c800d0af4b19494bdc2a330"
 # The plan's digest changed on purpose twice: when the operator-side step was added (guard + wake door), and for
-# #924, when the grant-moving step and hestia's answer ("hestia would move: ...") were added. The units' digest
-# changed once, for #924: the daemon unit's SAGE_NUM_CTX_FILE (two lines, pinned in test_entity_units).
+# #924, when the grant-moving step and hestia's answer ("hestia would move: ...") were added.
 _PLAN_BEFORE = "aa6b05f0704e49e4471569b7ce1147d01fac205f2f5a3a4b3085a20551504269"
 _OLD = ["--hestia-socket", "/run/hestia/h.sock", "--operator", "op", "--stop", "sage-heartbeat.timer",
         "--stop", "sage-daemon.service", "--record-still-in-home"]
@@ -243,7 +246,7 @@ def test_with_no_new_argument_the_units_and_the_plan_are_byte_for_byte_what_they
                               "--speak-socket", "/var/lib/sage/body/speak.sock")
     assert rc == 0 and not err and "Dry run: nothing changed" in out
     text = "".join(f"### {p}\n{t}" for p, t in eu.render(lay).items())
-    assert len(text) == 6180 and hashlib.sha256(text.encode()).hexdigest() == _UNITS_BEFORE
+    assert len(text) == 6182 and hashlib.sha256(text.encode()).hexdigest() == _UNITS_BEFORE
     assert hashlib.sha256(out.encode()).hexdigest() == _PLAN_BEFORE, out
     assert "Afterwards, for everything" not in out and not lay["pending_dir"]  # a body's directory holds its set,
     assert "SAGE_PENDING_EVENTS=/var/lib/sage/body/pending_events.json" in out  # which the operator's wakers are given
