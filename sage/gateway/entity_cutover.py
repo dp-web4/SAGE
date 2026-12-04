@@ -161,6 +161,14 @@ def _probe_dir(home: str) -> str:
     return ""
 
 
+def _count(v) -> Optional[int]:
+    """A count from hestia's JSON: a whole number, not a bool, not negative. Absent or null reads as 0; anything
+    else (2.5, true, -1, "two") is None, so the caller refuses instead of reading a wrong count (legion on #936)."""
+    if v is None:
+        return 0
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
 def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
                run: Callable = subprocess.run, home: str = "", account: str = "") -> dict:
     """Ask hestia, as the operator, what a re-root of the being's grants would move: {"matched": n, "moved": [...]}
@@ -176,7 +184,7 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
     The "already under dest" ask (at_dest) is answered once, here at readiness, not again at undo time. A grant
     under dest made during the cutover itself (an operator approving a scope ask mid-run) would still be swept
     back to old by an undo. Beats are stopped for the cutover, so that window is small (legion on #928).
-    An answer whose "matched" is not a whole number is not a plan: it is an error, like any other (legion on #928)."""
+    An answer whose "matched" is not a whole, non-negative number is not a plan: it is an error, like any other (legion on #928)."""
     if not os.path.isfile(scope_cmd[1]):
         return {"error": f"{scope_cmd[1]} is not there"}
     try:
@@ -190,10 +198,10 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
         return {"error": ((r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}, no answer")}
     if ans.get("http") != 200:
         return {"error": f"hestia answered HTTP {ans.get('http')}: {ans.get('error') or ans}"}
-    try:
-        plan = {"matched": int(ans.get("matched") or 0), "moved": ans.get("moved") or []}
-    except (TypeError, ValueError):
+    matched = _count(ans.get("matched"))
+    if matched is None:
         return {"error": f"hestia's plan named no count it could be read by: matched={ans.get('matched')!r}"}
+    plan = {"matched": matched, "moved": ans.get("moved") or []}
     # The undo re-roots everything of the member's under dest back to old. A grant already there (granted
     # ahead of the move, as --grant-moved once asked operators to do) would be swept to old with it, even on
     # a refused forward step, so it is asked about here, before anything moves (NOVA on #928). Not knowing
@@ -204,10 +212,9 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
         back = json.loads((r.stdout or "").strip().splitlines()[-1])
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         back = {}
-    try:
-        there = int(back.get("matched") or 0) if isinstance(back, dict) else None
-    except (TypeError, ValueError):
-        there, back = None, {"error": f"its count was not a number: matched={back.get('matched')!r}"}
+    there = _count(back.get("matched")) if isinstance(back, dict) else None
+    if there is None and isinstance(back, dict) and back.get("http") == 200:
+        back = {"error": f"its count was not a whole number: matched={back.get('matched')!r}"}
     if there is None or back.get("http") != 200:
         return {"error": f"hestia could not say whether {member} already holds grants under {dest} "
                          f"({(back.get('error') if isinstance(back, dict) else '') or 'no plan in its answer'})"}

@@ -533,3 +533,19 @@ def test_a_count_that_is_not_a_number_is_a_refusal_not_a_crash(tmp_path):
             return _Ran(forward if argv[argv.index("--from") + 1] == "/old/instance" else back)
         plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=run)
         assert "matched" not in plan and why in plan["error"], (forward, back, plan)
+
+
+def test_a_count_that_parses_but_is_wrong_is_a_refusal_too(tmp_path):
+    tool = tmp_path / "operator_scope.py"
+    tool.write_text("")
+    cmd = [sys.executable, str(tool), "--home", "/h"]
+    good = '{"http": 200, "dry_run": true, "matched": 1, "moved": []}'
+    for bad in ("2.5", "true", "-1"):
+        for forward, back, why in (
+                (f'{{"http": 200, "dry_run": true, "matched": {bad}, "moved": []}}', '{"http": 200, "matched": 0}', bad),
+                (good, f'{{"http": 200, "matched": {bad}, "moved": []}}', "already holds grants")):
+            def run(argv, **kw):
+                return _Ran(forward if argv[argv.index("--from") + 1] == "/old/instance" else back)
+            plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=run)
+            assert "error" in plan and why.lower() in plan["error"].lower(), (forward, back, plan)
+    assert [ec._count(v) for v in (None, 0, 3)] == [0, 0, 3]
