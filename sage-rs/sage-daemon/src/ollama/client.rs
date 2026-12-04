@@ -131,6 +131,7 @@ impl OllamaClient {
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|raw| num_ctx_from(Some(&raw)))
+            .filter(|n| *n <= NUM_CTX_FILE_CEILING)
             .or(self.num_ctx)
     }
 
@@ -330,6 +331,14 @@ impl OllamaClient {
 
 
 /// SAGE_NUM_CTX as a context window: a positive integer, else None (Ollama's default). Never panics.
+/// The largest window the daemon takes from the beat's file; over it, the file is ignored like a garbled one.
+///
+/// WHY (legion on SAGE #928): the file sits in the being's home and its uid can write it outside `tune`'s
+/// bounds, and the daemon sends the value to the shared model on every request. Not a guard against the being:
+/// against a typo or a slip in tune asking Ollama for a window no model on these machines has (128K is the
+/// largest any of them runs), which would reload the model at a size that cannot fit.
+pub const NUM_CTX_FILE_CEILING: u32 = 131_072;
+
 pub fn num_ctx_from(raw: Option<&str>) -> Option<u32> {
     raw.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| *n > 0)
 }
@@ -351,6 +360,10 @@ mod num_ctx_tests {
         assert_eq!(c.num_ctx(), Some(20480), "a retune is followed without a restart");
         std::fs::write(&f, "garbage").unwrap();
         assert_eq!(c.num_ctx(), Some(16384), "a garbled file falls back, never fails");
+        std::fs::write(&f, "999999999").unwrap();
+        assert_eq!(c.num_ctx(), Some(16384), "a window over the ceiling falls back like a garbled one");
+        std::fs::write(&f, NUM_CTX_FILE_CEILING.to_string()).unwrap();
+        assert_eq!(c.num_ctx(), Some(NUM_CTX_FILE_CEILING), "the ceiling itself is taken");
         let bare = OllamaClient::default_local("m").with_num_ctx(None).with_num_ctx_file(Some(dir.join("absent")));
         assert_eq!(bare.num_ctx(), None, "nothing set: Ollama's default");
         let _ = std::fs::remove_dir_all(&dir);

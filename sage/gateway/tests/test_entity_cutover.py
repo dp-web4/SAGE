@@ -228,7 +228,7 @@ def _main(monkeypatch, capsys, tmp_path, *argv, grant=None):
     monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
     monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
     asked = []
-    monkeypatch.setattr(ec, "grant_plan", lambda cmd, member, old, dest: asked.append((cmd, member, old, dest))
+    monkeypatch.setattr(ec, "grant_plan", lambda cmd, member, old, dest, **kw: asked.append((cmd, member, old, dest))
                         or (GOOD if grant is None else grant))
     monkeypatch.chdir(tmp_path)
     rc = ec.main(["--instance", "instance", "--member", "widget-being", "--model", "some-model:4b", *_OLD, *argv])
@@ -401,3 +401,38 @@ def test_no_grant_to_follow_refuses_and_the_old_flag_no_longer_stands_in(tmp_pat
 def test_undo_does_not_ask_hestia_first(tmp_path, monkeypatch, capsys):
     _main(monkeypatch, capsys, tmp_path, "--body-dir", "/b", "--undo")
     assert _main.asked == []
+
+
+def test_a_hestia_that_cannot_see_into_the_home_is_a_refusal_before_anything_moves(tmp_path):
+    """legion on #928: the real step has no --allow-missing-target, and hestia checks the target from its own
+    process. A daemon outside the account's group cannot traverse the 0750 home, and the cutover would roll back."""
+    tool = tmp_path / "operator_scope.py"
+    tool.write_text("")
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    cmd = [sys.executable, str(tool), "--home", "/h"]
+    seen = []
+
+    def run(blind):
+        def ran(argv, **kw):
+            seen.append(argv)
+            if "--allow-missing-target" in argv:
+                return _Ran('{"http": 200, "dry_run": true, "matched": 1, "moved": [], "target_exists": false}')
+            if blind:
+                return _Ran('{"http": 400, "error": "not a directory on this host", "target_exists": false}', 1)
+            return _Ran('{"http": 200, "dry_run": true, "matched": 1, "moved": [], "target_exists": true}')
+        return ran
+    plan = ec.grant_plan(cmd, "m", "/old/instance", str(home / "instance"), run=run(True), home=str(home),
+                         account="widget-01")
+    probe = seen[-1]
+    assert "--apply" not in probe and "--allow-missing-target" not in probe
+    assert probe[probe.index("--to") + 1] == str(home / ".config")
+    assert "cannot see inside" in plan["blind"] and "widget-01" in plan["blind"]
+    lay = {**_lay(tmp_path), "instance": str(home / "instance")}
+    assert any("cannot see inside" in w for w in ec.refusals(lay, "/old/instance", [], "inactive", plan, True))
+    assert "blind" not in ec.grant_plan(cmd, "m", "/old/instance", str(home / "instance"), run=run(False),
+                                        home=str(home))
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    plan = ec.grant_plan(cmd, "m", "/o", str(bare / "instance"), run=run(True), home=str(bare))
+    assert plan["probe"] == "" and "blind" not in plan                    # nothing to ask with: said, not refused

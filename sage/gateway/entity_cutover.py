@@ -140,25 +140,59 @@ def grant_step(scope_cmd: List[str], member: str, old: str, dest: str) -> dict:
             "undo": [reroot_argv(scope_cmd, member, dest, old, apply=True)]}
 
 
+def _probe_dir(home: str) -> str:
+    """A directory strictly inside the account's home that exists now, for asking whether hestia can see in."""
+    try:
+        subs = sorted(e.name for e in os.scandir(home) if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return ""
+    for name in [".config", ".local", *subs]:
+        if name in subs:
+            return os.path.join(home, name)
+    return ""
+
+
 def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
-               run: Callable = subprocess.run) -> dict:
+               run: Callable = subprocess.run, home: str = "", account: str = "") -> dict:
     """Ask hestia, as the operator, what a re-root of the being's grants would move: {"matched": n, "moved": [...]}
     or {"error": why}. A dry run: nothing changes. The new place does not exist yet, so the daemon is told that
-    is intended (it refuses a re-root onto a missing directory otherwise)."""
+    is intended (it refuses a re-root onto a missing directory otherwise).
+
+    Given the account's `home`, a second dry run asks whether hestia's own process can see inside it: the real
+    step has no --allow-missing-target, and hestia checks the target is a directory from ITS process. A daemon
+    started before the operator joined the account's group cannot traverse a 0750 home, would answer "not a
+    directory" there, and the whole cutover would roll back at that step (legion on #928). Then "blind" says so.
+    "probe" names the directory asked about, or is "" when the home held none to ask with."""
     if not os.path.isfile(scope_cmd[1]):
         return {"error": f"{scope_cmd[1]} is not there"}
     try:
         r = run(reroot_argv(scope_cmd, member, old, dest, apply=False, json_out=True, allow_missing=True),
                 capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
-        return {"error": f"could not run {' '.join(scope_cmd[-1:])}: {e}"}
+        return {"error": f"could not run {scope_cmd[1]}: {e}"}
     try:
         ans = json.loads((r.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"error": ((r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}, no answer")}
     if ans.get("http") != 200:
         return {"error": f"hestia answered HTTP {ans.get('http')}: {ans.get('error') or ans}"}
-    return {"matched": int(ans.get("matched") or 0), "moved": ans.get("moved") or []}
+    plan = {"matched": int(ans.get("matched") or 0), "moved": ans.get("moved") or []}
+    if not (home and plan["matched"]):
+        return plan
+    plan["probe"] = probe = _probe_dir(home)
+    if probe:
+        try:
+            r = run(reroot_argv(scope_cmd, member, old, probe, apply=False, json_out=True),
+                    capture_output=True, text=True, timeout=60)
+            seen = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            seen = {}
+        if isinstance(seen, dict) and seen.get("target_exists") is False:
+            plan["blind"] = (f"hestia's daemon cannot see inside {home} (it answered that {probe} is not a directory), "
+                             f"so it would refuse the real re-root onto {dest} and the cutover would roll back. Its "
+                             f"process most likely started before the operator joined {account or 'the account'}'s "
+                             f"group: restart hestia (it is down a few minutes while it replays), then run this again")
+    return plan
 
 
 def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: str = "sage-heartbeat.service",
@@ -231,6 +265,8 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict
         why.append(f"hestia holds no standing grant of {lay['member']}'s at or under {old}, so none would follow it "
                    f"to {dest} and the gate would refuse it its own home. Grant it {old} (recursive) first, e.g. "
                    f"on its pending scope request with hestia's tools/operator_scope.py decide, then run this again")
+    if grant.get("blind"):
+        why.append(grant["blind"])
     if not record_ack:
         why.append("the being's record (receipts, rulings, what it was told) is still in its directory, and after this "
                    "its own uid can rewrite it; say you know with --record-still-in-home, or wait for S2a")
@@ -342,9 +378,11 @@ def main(argv=None) -> int:
               "as a step (#924).")
     grant = {"matched": 0}
     if not a.undo:
-        grant = grant_plan(scope_cmd, a.member, old, lay["instance"])
+        grant = grant_plan(scope_cmd, a.member, old, lay["instance"], home=lay["home"], account=lay["name"])
         for m in grant.get("moved") or []:
             print(f"  hestia would move: {m.get('from')} -> {m.get('to')}")
+        if grant.get("probe") == "":
+            print(f"  not checked whether hestia can see inside {lay['home']}: no directory in it to ask about yet")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
                    grant, a.record_still_in_home, undo=a.undo)
     order = list(reversed(todo)) if a.undo else todo
