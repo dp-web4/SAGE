@@ -171,7 +171,12 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
     step has no --allow-missing-target, and hestia checks the target is a directory from ITS process. A daemon
     started before the operator joined the account's group cannot traverse a 0750 home, would answer "not a
     directory" there, and the whole cutover would roll back at that step (legion on #928). Then "blind" says so.
-    "probe" names the directory asked about, or is "" when the home held none to ask with."""
+    "probe" names the directory asked about, or is "" when the home held none to ask with.
+
+    The "already under dest" ask (at_dest) is answered once, here at readiness, not again at undo time. A grant
+    under dest made during the cutover itself (an operator approving a scope ask mid-run) would still be swept
+    back to old by an undo. Beats are stopped for the cutover, so that window is small (legion on #928).
+    An answer whose "matched" is not a whole number is not a plan: it is an error, like any other (legion on #928)."""
     if not os.path.isfile(scope_cmd[1]):
         return {"error": f"{scope_cmd[1]} is not there"}
     try:
@@ -185,7 +190,10 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
         return {"error": ((r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}, no answer")}
     if ans.get("http") != 200:
         return {"error": f"hestia answered HTTP {ans.get('http')}: {ans.get('error') or ans}"}
-    plan = {"matched": int(ans.get("matched") or 0), "moved": ans.get("moved") or []}
+    try:
+        plan = {"matched": int(ans.get("matched") or 0), "moved": ans.get("moved") or []}
+    except (TypeError, ValueError):
+        return {"error": f"hestia's plan named no count it could be read by: matched={ans.get('matched')!r}"}
     # The undo re-roots everything of the member's under dest back to old. A grant already there (granted
     # ahead of the move, as --grant-moved once asked operators to do) would be swept to old with it, even on
     # a refused forward step, so it is asked about here, before anything moves (NOVA on #928). Not knowing
@@ -196,11 +204,15 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
         back = json.loads((r.stdout or "").strip().splitlines()[-1])
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         back = {}
-    if not isinstance(back, dict) or back.get("http") != 200:
+    try:
+        there = int(back.get("matched") or 0) if isinstance(back, dict) else None
+    except (TypeError, ValueError):
+        there, back = None, {"error": f"its count was not a number: matched={back.get('matched')!r}"}
+    if there is None or back.get("http") != 200:
         return {"error": f"hestia could not say whether {member} already holds grants under {dest} "
                          f"({(back.get('error') if isinstance(back, dict) else '') or 'no plan in its answer'})"}
-    if int(back.get("matched") or 0):
-        plan["at_dest"] = back.get("moved") or [{}] * int(back["matched"])
+    if there:
+        plan["at_dest"] = back.get("moved") or [{}] * there
     if not (home and plan["matched"]):
         return plan
     plan["probe"] = probe = _probe_dir(home)

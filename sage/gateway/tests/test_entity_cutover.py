@@ -520,3 +520,16 @@ def test_not_knowing_what_is_at_the_new_place_is_a_refusal(tmp_path):
         return _Ran('{"http": 401, "error": "no operator session"}')
     plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=run)
     assert "already holds grants under /new/instance" in plan["error"] and "no operator session" in plan["error"]
+
+
+def test_a_count_that_is_not_a_number_is_a_refusal_not_a_crash(tmp_path):
+    tool = tmp_path / "operator_scope.py"
+    tool.write_text("")
+    cmd = [sys.executable, str(tool), "--home", "/h"]
+    for forward, back, why in (
+            ('{"http": 200, "dry_run": true, "matched": "two", "moved": []}', '{"http": 200, "matched": 0}', "'two'"),
+            ('{"http": 200, "dry_run": true, "matched": 1, "moved": []}', '{"http": 200, "matched": [1]}', "already holds grants")):
+        def run(argv, **kw):
+            return _Ran(forward if argv[argv.index("--from") + 1] == "/old/instance" else back)
+        plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=run)
+        assert "matched" not in plan and why in plan["error"], (forward, back, plan)
