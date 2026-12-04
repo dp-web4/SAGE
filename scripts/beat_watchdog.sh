@@ -30,6 +30,14 @@ TIMER="${SAGE_BEAT_TIMER:-sage-heartbeat.timer}"
 IDLE_S="${SAGE_IDLE_S:-1800}"           # the beat interval the timer is set to
 GRACE="${SAGE_WATCHDOG_GRACE:-2}"       # fire after this many idle intervals of silence
 DRY="${SAGE_WATCHDOG_DRY:-0}"
+# WHOSE MANAGER HOLDS THE BEAT. Since 2026-12-04 legion-being runs as its own account (SAGE #834), so
+# its beat unit and timer are in legion's user manager, and `systemctl --user` here reaches only the
+# operator's, where the old copy of the unit is guarded and never starts. Name the account and every
+# ask goes to its manager, through `sudo -n` (the operator's sudo; refused, it says so). Unset: as before.
+BEAT_ACCOUNT="${SAGE_BEAT_ACCOUNT:-}"
+beatctl() {
+    if [ -n "$BEAT_ACCOUNT" ]; then sudo -n systemctl --user -M "${BEAT_ACCOUNT}@" "$@"; else systemctl --user "$@"; fi
+}
 
 say() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
@@ -48,8 +56,8 @@ fi
 now="$(date +%s)"
 quiet=$(( now - newest ))
 limit=$(( IDLE_S * GRACE ))
-running="$(systemctl --user is-active "$UNIT" 2>/dev/null)"
-next="$(systemctl --user list-timers "$TIMER" --no-pager 2>/dev/null | sed -n 2p | cut -c1-28)"
+running="$(beatctl is-active "$UNIT" 2>/dev/null)"
+next="$(beatctl list-timers "$TIMER" --no-pager 2>/dev/null | sed -n 2p | cut -c1-28)"
 
 # MUTE beats: woken on time, and the model never answered. 2026-11-02 → 11-09 the lid closed mid-inference,
 # the ollama runner resumed wedged, and 163 beats in a row recorded "[OllamaIRP: Error: timed out]" in every
@@ -139,8 +147,8 @@ fi
 # Silent too long. Say everything an operator needs before doing anything about it.
 say "WATCHDOG: the being has done nothing for ${quiet}s (limit ${limit}s = ${GRACE} x ${IDLE_S}s)."
 say "WATCHDOG: beat unit is '${running:-unknown}'; timer's next wake reads: ${next:-NONE}"
-mono="$(systemctl --user show "$TIMER" -p NextElapseUSecMonotonic --value 2>/dev/null)"
-real="$(systemctl --user show "$TIMER" -p NextElapseUSecRealtime --value 2>/dev/null)"
+mono="$(beatctl show "$TIMER" -p NextElapseUSecMonotonic --value 2>/dev/null)"
+real="$(beatctl show "$TIMER" -p NextElapseUSecRealtime --value 2>/dev/null)"
 say "WATCHDOG: NextElapse monotonic='${mono}' realtime='${real}'"
 if [ "$mono" = "infinity" ] || { [ -z "$real" ] && [ -z "$mono" ]; }; then
     say "WATCHDOG: the timer has STOPPED SCHEDULING — this is the 2026-09-09 failure exactly."
@@ -151,10 +159,10 @@ if [ "$DRY" = "1" ]; then
     exit 3
 fi
 say "WATCHDOG: starting a beat now"
-systemctl --user start --no-block "$UNIT" || say "WATCHDOG: could not start $UNIT"
+beatctl start --no-block "$UNIT" || say "WATCHDOG: could not start $UNIT"
 # Re-arm the primary timer too: if it had stopped scheduling, a beat alone does not fix it
 # for next time (the beat's own arm_next_wake will, but only once it reaches its end).
-systemctl --user restart "$TIMER" 2>/dev/null && say "WATCHDOG: primary timer restarted"
-say "WATCHDOG: next wake now reads: $(systemctl --user list-timers "$TIMER" --no-pager 2>/dev/null | sed -n 2p | cut -c1-28)"
+beatctl restart "$TIMER" 2>/dev/null && say "WATCHDOG: primary timer restarted"
+say "WATCHDOG: next wake now reads: $(beatctl list-timers "$TIMER" --no-pager 2>/dev/null | sed -n 2p | cut -c1-28)"
 # Non-zero on purpose: having to intervene is a fault, and a fault that exits 0 is a diary.
 exit 3
