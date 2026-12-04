@@ -102,6 +102,26 @@ rm -f "$C/big.jsonl"
 if run && [ ! -e "$OUT/big" ]; then pass "removed source -> mirror directory removed"
 else fail "removal" "$(tail -3 "$T/out")"; fi
 
+# 6b. corruption cases the conversation readers already survive (SAGE #652): malformed text and
+# non-object JSON rows between valid turns. Each is kept verbatim under `unparsed`, the valid turns
+# on both sides are kept, and the run succeeds (NOVA HOLD on #935).
+{
+  echo '{"ts": "2026-11-01T00:00:00Z", "seq": 1, "from": "seat", "text": "before"}'
+  echo '{"ts": "2026-11-01T00:01:00Z", "seq": 2, "text": "cut off'
+  echo '[1, 2]'
+  echo '42'
+  echo '"just a string"'
+  echo 'null'
+  echo '{"ts": "2026-11-01T00:02:00Z", "seq": 3, "from": "seat", "text": "after"}'
+} > "$C/odd.jsonl"
+if run && [ "$(gzip -dc "$OUT/odd/unparsed.jsonl.gz" | wc -l)" = "5" ] \
+   && [ "$(gzip -dc "$OUT/odd/2026-11.jsonl.gz" | wc -l)" = "2" ] \
+   && gzip -dc "$OUT/odd/unparsed.jsonl.gz" | grep -qx '\[1, 2\]' \
+   && gzip -dc "$OUT/odd/unparsed.jsonl.gz" | grep -qx 'null'; then
+  pass "malformed and non-object rows kept as unparsed; neighbours kept; run succeeds"
+else fail "corruption cases" "$(tail -4 "$T/out")"; fi
+rm -f "$C/odd.jsonl"
+
 # 7. membot.log over the guard (cbp's second blocker, 17.8 MB) goes gzipped and decompresses exactly
 for i in $(seq 1 160000); do echo "[23:29:33] Hamming search: sign_zero blended 70%/30%, $i patterns"; done > "$INST/membot.log"
 MG="$PC/beings/test-being/membot.log.gz"

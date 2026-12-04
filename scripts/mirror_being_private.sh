@@ -226,9 +226,17 @@ for src in sources:
     for line in open(src, encoding="utf-8", errors="replace"):
         if not line.strip(): continue
         rows += 1
+        # A row that is not a JSON object (malformed text, or a list, number, string or null) is a
+        # known conversation-store corruption case (SAGE #652; test_conversations.py keeps such
+        # rows and its readers survive them). It is kept verbatim in the `unparsed` bucket and
+        # never aborts the mirror (NOVA HOLD on #935: `.get` on a list raised AttributeError).
         try:
-            d = json.loads(line); m = str(d.get("ts") or "")[:7] or "undated"
+            d = json.loads(line)
         except ValueError:
+            d = None
+        if isinstance(d, dict):
+            m = str(d.get("ts") or "")[:7] or "undated"
+        else:
             d = None; m = "unparsed"
         if d is not None and len(line) > ROW_CAP:
             c = [0]; d = _elide(d, c)
