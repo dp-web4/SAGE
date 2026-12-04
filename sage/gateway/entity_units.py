@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import socket
 import stat
 import sys
@@ -571,6 +572,9 @@ def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
                     help=f"the URL of hestia's endpoint, written to the units as HESTIA_ENDPOINT for hestia's own "
                          f"gate (with --hestia-socket use http://; only its path is used); "
                          f"hestia's default is {HESTIA_ENDPOINT}")
+    ap.add_argument("--machine", default="", metavar="NAME",
+                    help="the machine's fleet name, written to the units as SAGE_MACHINE; the daemon names the being "
+                         "<machine>-being from it (default: machine_config.detect_machine(), never the raw hostname)")
     ap.add_argument("--no-body", action="store_true",
                     help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
     ap.add_argument("--pending-events", default="", metavar="PATH",
@@ -629,9 +633,44 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
                         f"a valid port when given, no space and none of {UNIT_SPECIAL}")
         if a.hestia_socket and endpoint.scheme != "http":
             return {}, "refused: --hestia-endpoint must use http:// with --hestia-socket (the Unix transport does not use TLS)"
+    machine, why = machine_name(getattr(a, "machine", ""), getattr(a, "member", ""))
+    if why:
+        return {}, why
     return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
             "pending_events": a.pending_events, "beat_timeout": a.beat_timeout,
-            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint}, ""
+            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint, "machine": machine}, ""
+
+
+MACHINE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def machine_name(given: str, member: str) -> Tuple[str, str]:
+    """(the fleet name the units write as SAGE_MACHINE, "") or ("", why it is refused).
+
+    The Rust daemon names the being f"{SAGE_MACHINE}-being", and that name is what the mesh roster, the
+    conversations' participants and the dashboard all carry. It used to default to socket.gethostname(): Thor's
+    static hostname is `localhost.localdomain`, so its being came up as `localhost.localdomain-being`, a name
+    nothing else in the fleet knows (dp, 2026-12-03: "the being name should match what it is in the hub mesh").
+    The member id is the being's mesh name, so a member of the form `<machine>-being` names the machine and is the
+    default; a --machine given must agree with it. Any other member falls back to SAGE's own detection (device
+    tree, then hostname patterns), and only then to the hostname, as before."""
+    from_member = member[:-len("-being")] if member.endswith("-being") else ""
+    if given:
+        if from_member and given != from_member:
+            return "", (f"refused: --machine {given!r} and member {member!r} disagree: the daemon would call the "
+                        f"being {given}-being, not {member}")
+        machine = given
+    elif from_member:
+        machine = from_member
+    else:
+        from sage.gateway import machine_config   # stdlib-only; imported here so render/check stay importable alone
+        machine = machine_config.detect_machine()
+        if machine in ("unknown", "custom"):
+            machine = socket.gethostname()
+    if not MACHINE_RE.match(machine):
+        return "", (f"refused: machine name {machine!r} is not a fleet name (lowercase letters, digits and dashes); "
+                    f"give it with --machine")
+    return machine, ""
 
 
 def main(argv=None) -> int:
