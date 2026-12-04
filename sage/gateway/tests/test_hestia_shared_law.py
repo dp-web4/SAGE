@@ -340,7 +340,9 @@ def test_a_valid_endpoint_reaches_both_render_and_cutover(tmp_path, monkeypatch,
     monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid pw_dir")(21002, 21002, "/home/op"))
     monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
     monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
-    assert ec.main([*args, "--operator", "fixture-operator", "--grant-moved", "--record-still-in-home"]) == 0
+    # #924: hestia is asked which grants follow the being; here, one would.
+    monkeypatch.setattr(ec, "grant_plan", lambda cmd, member, old, dest, **kw: {"matched": 1, "moved": []})
+    assert ec.main([*args, "--operator", "fixture-operator", "--record-still-in-home"]) == 0
     assert not capsys.readouterr().err
     assert len(lays) == 1 and lays[0]["hestia_endpoint"] == endpoint
     assert f"HESTIA_ENDPOINT={endpoint}\n" in eu.render(lays[0])[lays[0]["env_file"]]

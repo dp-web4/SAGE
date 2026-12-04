@@ -223,8 +223,10 @@ def test_the_runner_unit_serves_only_the_seats_named_and_listens_in_the_beings_h
 
 # A second machine's facts are parameters (no body, interpreter, beat arguments, caps). With none given, every
 # rendered byte is what it was before they existed: the digest below was taken from that code.
+# Re-pinned once, on purpose, for #924: the daemon unit gained exactly two lines (a comment and
+# SAGE_NUM_CTX_FILE), 161 bytes; test_the_daemon_follows_the_window_the_beat_resolved pins them.
 _FIXED = PW("widget-01", 3000, "", "/home/widget-01")
-_BEFORE = "738f2809723873b618de2284c709bb76d7853b787b226cfe103f1ae9b8266fa1"
+_BEFORE = "a2ca8f05e8c4a5ad9b766ad4336d032de5d21ad12a338819a297d62817dd18c7"
 
 
 def _fixed(**kw):
@@ -246,7 +248,7 @@ def test_with_no_new_argument_the_render_is_byte_for_byte_what_it_was():
     import hashlib
     files = eu.render(_fixed(speak_socket="/var/lib/sage/body/speak.sock"))
     text = "".join(f"### {p}\n{t}" for p, t in files.items())
-    assert len(text) == 6019 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
+    assert len(text) == 6180 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
     beat = _unit(files["/home/widget-01/.config/systemd/user/sage-heartbeat.service"])["Service"]
     assert beat["ExecStart"].startswith("/usr/bin/python3 -m sage.gateway.heartbeat ") and beat["ExecStart"].endswith(" --max-steps 8")
 
@@ -322,6 +324,17 @@ def test_a_beat_timeout_given_is_the_units_bound_and_the_one_the_beat_is_told(tm
     for bad in ("0", "25min", "-5", "1500 "):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", f"--beat-timeout={bad}")
         assert rc == 2 and "--beat-timeout" in err and not out, bad
+
+
+def test_the_daemon_follows_the_window_the_beat_resolved(tmp_path):
+    # #924: with no window set the daemon asked Ollama's default while the beat asked the being's, and the
+    # shared model reloaded at every switch. The daemon reads the file the beat writes, in the being's home.
+    lay = _lay(tmp_path)
+    text = eu.render(lay)[os.path.join(lay["unit_dir"], "sage-daemon.service")]
+    envs = [ln.split("=", 1)[1] for ln in text.splitlines() if ln.startswith("Environment=")]
+    from sage.gateway.heartbeat import NUM_CTX_FILE
+    assert f"SAGE_NUM_CTX_FILE={lay['instance']}/{NUM_CTX_FILE}" in envs
+    assert not any(e.startswith("SAGE_NUM_CTX=") for e in envs)     # a static window drifts on the first retune
 
 
 def test_a_cap_given_changes_that_unit_and_the_slice_and_a_wrong_one_is_refused(tmp_path, monkeypatch, capsys):
