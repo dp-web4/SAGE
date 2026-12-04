@@ -102,5 +102,16 @@ rm -f "$C/big.jsonl"
 if run && [ ! -e "$OUT/big" ]; then pass "removed source -> mirror directory removed"
 else fail "removal" "$(tail -3 "$T/out")"; fi
 
+# 7. membot.log over the guard (cbp's second blocker, 17.8 MB) goes gzipped and decompresses exactly
+for i in $(seq 1 160000); do echo "[23:29:33] Hamming search: sign_zero blended 70%/30%, $i patterns"; done > "$INST/membot.log"
+MG="$PC/beings/test-being/membot.log.gz"
+if [ "$(stat -c %s "$INST/membot.log")" -gt 9437184 ] && run && [ -f "$MG" ] \
+   && [ ! -e "$PC/beings/test-being/membot.log" ] && gzip -dc "$MG" | cmp -s - "$INST/membot.log"; then
+  pass "membot.log over 9 MB published gzipped, byte-exact"
+else fail "membot.log" "size=$(stat -c %s "$INST/membot.log"); $(tail -3 "$T/out")"; fi
+rm -f "$INST/membot.log"
+if run && [ ! -e "$MG" ]; then pass "membot.log gone -> its .gz goes too"
+else fail "membot.log removal" "$(tail -3 "$T/out")"; fi
+
 echo "  $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

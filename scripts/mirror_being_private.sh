@@ -53,6 +53,7 @@ mkdir -p "$DEST/heartbeats"
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect heartbeat.partial.jsonl.gz" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
+  --filter="protect /membot.log.gz" --exclude '/membot.log' \
   --filter="protect *.own-index.jsonl.gz" --exclude '*.own-index.jsonl' \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude 'heartbeat.partial.jsonl' \
@@ -115,6 +116,28 @@ if [ -f "$INSTANCE/heartbeat.partial.jsonl" ]; then
   fi
 else
   rm -f "$PARTIAL_GZ"
+fi
+
+# membot.log: the being's memory server's own stdout (warnings, progress bars, search traces), written
+# by the host's membot launcher into the home and never rotated. cbp-being's reached 17.8 MB (2.1 MB
+# gzipped) and was the second file holding the mirror at the guard once the conversations were split
+# (SAGE#934). Kept, not excluded like heartbeat.log, because it is the only trace of what the memory
+# server did; published gzipped by the same temp, verify, rename steps as the partial above.
+MEMBOT_GZ="$DEST/membot.log.gz"
+if [ -f "$INSTANCE/membot.log" ]; then
+  membot_tmp="$DEST/.membot.log.gz.tmp"
+  if gzip -9 -n -c "$INSTANCE/membot.log" > "$membot_tmp" && gzip -t "$membot_tmp" 2>/dev/null; then
+    if cmp -s "$membot_tmp" "$MEMBOT_GZ"; then
+      rm -f "$membot_tmp"
+    else
+      mv -f "$membot_tmp" "$MEMBOT_GZ" || { rm -f "$membot_tmp"; die "membot.log publish"; }
+    fi
+  else
+    rm -f "$membot_tmp"
+    die "membot.log gzip failed; the previous membot.log.gz is unchanged"
+  fi
+else
+  rm -f "$MEMBOT_GZ"
 fi
 
 # heartbeats.jsonl -> heartbeats/YYYY-MM-DD.jsonl.gz ; only days whose content changed are rewritten
