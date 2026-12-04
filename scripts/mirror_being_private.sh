@@ -52,6 +52,7 @@ mkdir -p "$DEST/heartbeats"
 # mirror itself, heartbeats/ survives, run reports "no change".
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect heartbeat.partial.jsonl.gz" \
+  --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
   --filter="protect *.own-index.jsonl.gz" --exclude '*.own-index.jsonl' \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude 'heartbeat.partial.jsonl' \
@@ -168,9 +169,70 @@ assert total == n, (total, n)
 print(f"heartbeats: {n} beats in {len(months)} day file(s)" + (f"; {elided_rows} oversized beat(s) elided" if elided_rows else ""))
 PY
 
+# conversations/<name>.jsonl -> conversations/<name>/YYYY-MM.jsonl.gz (SAGE#934, item 8). A conversation
+# is append-only and nothing rotates it. cbp-being's with its seat reached 13.7 MB, and from 2026-11-25
+# every mirror run failed at the size guard below (42 raising runs), so the being's record existed only
+# on cbp. Same treatment as heartbeats: split by month on each row's `ts`, gzipped with mtime=0 so an
+# unchanged month is byte-identical (no diff), only changed months rewritten, an oversized row elided
+# rather than dropped. The being's own file is untouched: this changes only what the mirror holds. The
+# rsync above excludes the plain file and protects these per-conversation directories.
+python3 - "$INSTANCE/conversations" "$DEST/conversations" <<'PY' || die "conversation split"
+import sys, os, json, gzip, io, glob, hashlib, shutil
+src_dir, out_dir = sys.argv[1], sys.argv[2]
+ROW_CAP, STR_CAP = 1_000_000, 20_000
+def _elide(v, counter):
+    if isinstance(v, str) and len(v) > STR_CAP:
+        counter[0] += 1
+        return {"elided_by_mirror": True, "chars": len(v),
+                "sha256": hashlib.sha256(v.encode("utf-8", "replace")).hexdigest(), "head": v[:200]}
+    if isinstance(v, list): return [_elide(x, counter) for x in v]
+    if isinstance(v, dict): return {k: _elide(x, counter) for k, x in v.items()}
+    return v
+sources = sorted(glob.glob(os.path.join(src_dir, "*.jsonl"))) if os.path.isdir(src_dir) else []
+names = {os.path.basename(p)[:-len(".jsonl")] for p in sources}
+# A conversation whose source is gone takes its mirror directory with it, so the counts still agree.
+if os.path.isdir(out_dir):
+    for d in os.listdir(out_dir):
+        p = os.path.join(out_dir, d)
+        if os.path.isdir(p) and d not in names:
+            shutil.rmtree(p)
+rows = files = elided_rows = 0
+for src in sources:
+    name = os.path.basename(src)[:-len(".jsonl")]
+    months = {}
+    for line in open(src, encoding="utf-8", errors="replace"):
+        if not line.strip(): continue
+        rows += 1
+        try:
+            d = json.loads(line); m = str(d.get("ts") or "")[:7] or "undated"
+        except ValueError:
+            d = None; m = "unparsed"
+        if d is not None and len(line) > ROW_CAP:
+            c = [0]; d = _elide(d, c)
+            if c[0]:
+                d["_mirror_elided"] = c[0]; elided_rows += 1
+                line = json.dumps(d, ensure_ascii=False)
+        months.setdefault(m, []).append(line if line.endswith("\n") else line + "\n")
+    out = os.path.join(out_dir, name)
+    os.makedirs(out, exist_ok=True)
+    for f in os.listdir(out):   # a month no longer in the source (a rewritten log) goes too
+        if f.endswith(".jsonl.gz") and f[:-len(".jsonl.gz")] not in months:
+            os.remove(os.path.join(out, f))
+    for m, lines in months.items():
+        p = os.path.join(out, f"{m}.jsonl.gz"); files += 1
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0, compresslevel=6) as g:
+            g.write("".join(lines).encode("utf-8"))
+        blob = buf.getvalue()
+        if not os.path.exists(p) or open(p, "rb").read() != blob:
+            open(p + ".tmp", "wb").write(blob); os.replace(p + ".tmp", p)
+print(f"conversations: {rows} rows from {len(sources)} conversation(s) in {files} month file(s)"
+      + (f"; {elided_rows} oversized row(s) elided" if elided_rows else ""))
+PY
+
 # counts: what the being has vs what the mirror holds (the two known exclusions aside)
-src_n=$(cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' | wc -l)
-dst_n=$(cd "$DEST" && find . -type f ! -path './heartbeats/*' | wc -l)
+src_n=$(cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' | wc -l)
+dst_n=$(cd "$DEST" && find . -type f ! -path './heartbeats/*' ! -path './conversations/*/*' | wc -l)
 # BSD `wc -l` (macOS) pads its count with spaces, and the `|| echo 0` arm below does not, so a
 # being with no heartbeats.jsonl failed here as "0 vs        0" (McNugget, 2026-09-20). Compare numbers.
 src_n=$((src_n)); dst_n=$((dst_n))
@@ -180,6 +242,11 @@ src_b=$(wc -l < "$INSTANCE/heartbeats.jsonl" 2>/dev/null || echo 0)
 dst_b=$(gzip -dc "$DEST"/heartbeats/*.jsonl.gz 2>/dev/null | wc -l)
 src_b=$((src_b)); dst_b=$((dst_b))
 [ "$src_b" = "$dst_b" ] || die "beat count mismatch: $src_b vs $dst_b"
+# Conversation rows: the being's (non-blank lines, as the split counts them) vs the month files'.
+src_c=$(cat "$INSTANCE"/conversations/*.jsonl 2>/dev/null | grep -cv '^[[:space:]]*$')
+dst_c=$(gzip -dc "$DEST"/conversations/*/*.jsonl.gz 2>/dev/null | grep -cv '^[[:space:]]*$')
+src_c=$((src_c)); dst_c=$((dst_c))
+[ "$src_c" = "$dst_c" ] || die "conversation row count mismatch: $src_c vs $dst_c"
 big=$(find "$DEST" -type f -size +9M | head -1); [ -z "$big" ] || die "file over 9MB would be refused by private-context's pre-commit size guard: $big"
 
 cd "$PC" || die "cd"
