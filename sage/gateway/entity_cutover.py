@@ -25,6 +25,9 @@ IT REFUSES BEFORE CHANGING ANYTHING unless every one of these holds:
     taken on the operator's word: on 2026-09-22 a move that ran ahead of the grant left the being unable to write
     its own home, and on 2026-12-03 the flag that used to stand for this (--grant-moved) was passed without the
     grant being moved, and the gate refused sprout-being its own files for six hours (#924);
+  - hestia holds no grant of the being's at or under its new place yet. The grant step's undo re-roots
+    everything there back to the old home, so a grant already there would be moved too, even when the
+    cutover fails before its own re-root (NOVA on #928);
   - the operator has said they know the record still lives in the being's directory (--record-still-in-home),
     for as long as the record groups have not moved into hestia. After this step the being's uid can rewrite
     those files; before it, only the gateway's own checks kept them apart.
@@ -134,7 +137,13 @@ def reroot_argv(scope_cmd: List[str], member: str, src: str, dst: str, apply: bo
 
 
 def grant_step(scope_cmd: List[str], member: str, old: str, dest: str) -> dict:
-    """The being's grants follow its files: re-rooted right after the move, re-rooted back on undo."""
+    """The being's grants follow its files: re-rooted right after the move, re-rooted back on undo.
+
+    The undo is a fresh re-root of everything of the member's under dest, not a replay of what the forward
+    step moved. It is the exact inverse only because readiness refuses to start while hestia already holds a
+    grant of the member's at or under dest (grant_plan's "at_dest"; NOVA on #928). So whatever is under dest
+    when the undo runs, this cutover put there. When the forward re-root was refused, nothing is under dest
+    and the undo matches nothing, which hestia answers as a no-op."""
     return {"what": f"move hestia's standing grants of {member} from {old} to {dest}",
             "do": [reroot_argv(scope_cmd, member, old, dest, apply=True)],
             "undo": [reroot_argv(scope_cmd, member, dest, old, apply=True)]}
@@ -177,6 +186,21 @@ def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
     if ans.get("http") != 200:
         return {"error": f"hestia answered HTTP {ans.get('http')}: {ans.get('error') or ans}"}
     plan = {"matched": int(ans.get("matched") or 0), "moved": ans.get("moved") or []}
+    # The undo re-roots everything of the member's under dest back to old. A grant already there (granted
+    # ahead of the move, as --grant-moved once asked operators to do) would be swept to old with it, even on
+    # a refused forward step, so it is asked about here, before anything moves (NOVA on #928). Not knowing
+    # is not "none": an answer that is not a plan stops the cutover too.
+    try:
+        r = run(reroot_argv(scope_cmd, member, dest, old, apply=False, json_out=True, allow_missing=True),
+                capture_output=True, text=True, timeout=60)
+        back = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        back = {}
+    if not isinstance(back, dict) or back.get("http") != 200:
+        return {"error": f"hestia could not say whether {member} already holds grants under {dest} "
+                         f"({(back.get('error') if isinstance(back, dict) else '') or 'no plan in its answer'})"}
+    if int(back.get("matched") or 0):
+        plan["at_dest"] = back.get("moved") or [{}] * int(back["matched"])
     if not (home and plan["matched"]):
         return plan
     plan["probe"] = probe = _probe_dir(home)
@@ -265,6 +289,12 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict
         why.append(f"hestia holds no standing grant of {lay['member']}'s at or under {old}, so none would follow it "
                    f"to {dest} and the gate would refuse it its own home. Grant it {old} (recursive) first, e.g. "
                    f"on its pending scope request with hestia's tools/operator_scope.py decide, then run this again")
+    if grant.get("at_dest"):
+        where = ", ".join(str(m.get("from") or "?") for m in grant["at_dest"])
+        why.append(f"hestia already holds {len(grant['at_dest'])} grant(s) of {lay['member']}'s at or under {dest} "
+                   f"({where}). Undoing the grant step re-roots everything there back to {old}, so a failed "
+                   f"cutover would move these too. Revoke them, or re-root them to {old} yourself with hestia's "
+                   f"tools/operator_scope.py reroot, then run this again")
     if grant.get("blind"):
         why.append(grant["blind"])
     if not record_ack:

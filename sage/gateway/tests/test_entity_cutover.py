@@ -2,6 +2,7 @@
 
 No command is run: the steps are data, and the runner is a list that records them.
 """
+import json
 import os
 import sys
 import subprocess
@@ -351,6 +352,8 @@ def test_hestia_is_asked_what_would_follow_the_being_as_a_dry_run(tmp_path):
 
     def run(argv, **kw):
         seen.append(argv)
+        if argv[argv.index("--from") + 1] != "/old/instance":            # the ask about the new place: nothing there
+            return _Ran('{"http": 200, "ok": true, "moved": [], "matched": 0}')
         return _Ran('signed in\n{"http": 200, "ok": true, "dry_run": true, "matched": 2, "moved": [{"from": "/o/a"}]}\n')
     plan = ec.grant_plan(cmd, "widget-being", "/old/instance", "/home/widget-01/instance", run=run)
     assert plan == {"matched": 2, "moved": [{"from": "/o/a"}]}
@@ -419,6 +422,8 @@ def test_a_hestia_that_cannot_see_into_the_home_is_a_refusal_before_anything_mov
     def run(blind):
         def ran(argv, **kw):
             seen.append(argv)
+            if argv[argv.index("--to") + 1] in ("/old/instance", "/o"):     # the ask about the new place: nothing there
+                return _Ran('{"http": 200, "ok": true, "moved": [], "matched": 0}')
             if "--allow-missing-target" in argv:
                 return _Ran('{"http": 200, "dry_run": true, "matched": 1, "moved": [], "target_exists": false}')
             if blind:
@@ -439,3 +444,79 @@ def test_a_hestia_that_cannot_see_into_the_home_is_a_refusal_before_anything_mov
     bare.mkdir()
     plan = ec.grant_plan(cmd, "m", "/o", str(bare / "instance"), run=run(True), home=str(bare))
     assert plan["probe"] == "" and "blind" not in plan                    # nothing to ask with: said, not refused
+
+
+class _Hestia:
+    """A stand-in for hestia's standing grants: {path: member}, re-rooted the way POST /api/scope/reroot does
+    (every grant of the member at or under --from, at a segment boundary), dry run or applied."""
+    def __init__(self, grants, refuse_apply=False):
+        self.grants, self.refuse_apply = dict(grants), refuse_apply
+
+    def __call__(self, argv, **kw):
+        val = lambda flag: argv[argv.index(flag) + 1]
+        src, dst, member = val("--from"), val("--to"), val("--member")
+        hits = [p for p, m in self.grants.items() if m == member and (p == src or p.startswith(src + "/"))]
+        moved = [{"plugin_id": member, "from": p, "to": dst + p[len(src):]} for p in hits]
+        if "--apply" in argv:
+            if self.refuse_apply and src != dst and hits and not src.startswith("/new"):
+                raise subprocess.CalledProcessError(1, argv)               # the forward re-root is refused
+            for m in moved:
+                self.grants[m["to"]] = self.grants.pop(m["from"])
+            return _Ran("")
+        return _Ran(json.dumps({"http": 200, "ok": True, "dry_run": True, "matched": len(moved), "moved": moved}))
+
+
+def _cutover_against(hestia, tmp_path, later_fails=False):
+    """Readiness, then (if it says go) the grant step and a later step, run as the cutover runs them."""
+    tool = tmp_path / "operator_scope.py"
+    tool.write_text("")
+    cmd = [sys.executable, str(tool), "--home", "/h"]
+    plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=hestia)
+    lay = {**_lay(tmp_path), "member": "m", "instance": "/new/instance"}
+    why = [w for w in ec.refusals(lay, "/old/instance", [], "inactive", plan, True) if "grant" in w]
+    if why:
+        return why, None
+
+    def run(argv):
+        if argv == ["later"]:
+            if later_fails:
+                raise subprocess.CalledProcessError(1, argv)
+            return
+        hestia(argv)
+    todo = [ec.grant_step(cmd, "m", "/old/instance", "/new/instance"), {"what": "later", "do": [["later"]], "undo": []}]
+    return why, ec.run_steps(todo, run, say=lambda *a: None)
+
+
+def test_a_grant_already_at_the_new_place_refuses_before_anything_moves(tmp_path):
+    """NOVA on #928: the undo re-roots everything under the new place back. With B granted there ahead of the
+    move, a later failure (or a refused forward step, whose undo also runs) would sweep B to the old home."""
+    for later_fails, refuse in ((True, False), (False, True)):
+        h = _Hestia({"/old/instance/notes": "m", "/new/instance/existing": "m"}, refuse_apply=refuse)
+        before = dict(h.grants)
+        why, failed = _cutover_against(h, tmp_path, later_fails=later_fails)
+        assert failed is None and any("already holds 1 grant" in w and "/new/instance/existing" in w for w in why)
+        assert h.grants == before                                          # refused before anything moved
+
+
+def test_without_a_grant_at_the_new_place_a_failure_puts_back_exactly_what_moved(tmp_path):
+    for later_fails, refuse in ((True, False), (False, True)):
+        h = _Hestia({"/old/instance/notes": "m", "/elsewhere": "m", "/new/instance/x": "other"}, refuse_apply=refuse)
+        before = dict(h.grants)
+        why, failed = _cutover_against(h, tmp_path, later_fails=later_fails)
+        assert why == [] and failed is not None
+        assert h.grants == before                                          # the control: restored, nothing else moved
+    h = _Hestia({"/old/instance/notes": "m"})
+    assert _cutover_against(h, tmp_path) == ([], None) and h.grants == {"/new/instance/notes": "m"}
+
+
+def test_not_knowing_what_is_at_the_new_place_is_a_refusal(tmp_path):
+    tool = tmp_path / "operator_scope.py"
+    tool.write_text("")
+    cmd = [sys.executable, str(tool), "--home", "/h"]
+
+    def run(argv, **kw):
+        if argv[argv.index("--from") + 1] == "/old/instance":
+            return _Ran('{"http": 200, "dry_run": true, "matched": 1, "moved": []}')
+        return _Ran('{"http": 401, "error": "no operator session"}')
+    plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=run)
+    assert "already holds grants under /new/instance" in plan["error"] and "no operator session" in plan["error"]
