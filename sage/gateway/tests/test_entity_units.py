@@ -431,3 +431,21 @@ def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
                       ("--pending-events", "pending.json")):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", flag, bad)
         assert rc == 2 and "absolute path" in err and flag in err and not out, bad
+
+
+def test_the_machine_name_is_the_members_mesh_name_never_the_raw_hostname(monkeypatch):
+    # dp, 2026-12-03: Thor's static hostname is `localhost.localdomain`, and the daemon names the being
+    # f"{SAGE_MACHINE}-being", so it came up as `localhost.localdomain-being`. "The being name should match what
+    # it is in the hub mesh": the member id is that name.
+    import socket
+    monkeypatch.setattr(socket, "gethostname", lambda: "localhost.localdomain")
+    assert eu.machine_name("", "thor-being") == ("thor", "")
+    assert eu.machine_name("thor", "thor-being") == ("thor", "")
+    m, why = eu.machine_name("sprout", "thor-being")
+    assert not m and "disagree" in why and "thor-being" in why
+    from sage.gateway import machine_config
+    monkeypatch.setattr(machine_config, "detect_machine", lambda: "unknown")
+    m, why = eu.machine_name("", "some-member")
+    assert not m and "not a fleet name" in why and "--machine" in why, "a dotted hostname is refused, not used"
+    monkeypatch.setattr(machine_config, "detect_machine", lambda: "legion")
+    assert eu.machine_name("", "some-member") == ("legion", "")
