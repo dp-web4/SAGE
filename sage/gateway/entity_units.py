@@ -207,6 +207,8 @@ EnvironmentFile={L['env_file']}
 Environment=SAGE_EXPERIENCE_PATH={L['instance']}/experience_buffer_rs.jsonl
 Environment=SAGE_TRUST_PATH={L['instance']}/peer_trust_rs.json
 Environment=SAGE_CHAT_HISTORY_PATH={L['instance']}/chat_history.jsonl
+# The window the beat resolved, so the daemon asks the shared model for the same one (#924).
+Environment=SAGE_NUM_CTX_FILE={L['instance']}/beat_num_ctx
 ExecStart={L['code']}/bin/sage-daemon
 Restart=on-failure
 RestartSec=30

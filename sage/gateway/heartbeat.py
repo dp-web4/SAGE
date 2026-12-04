@@ -1555,6 +1555,35 @@ CPT = 2.9
 ANSWER_RESERVE_CAP = 6144
 
 
+# The beat resolves the window (model config, then the being's own `num_ctx` param); the daemon, which shares
+# the model, reads it from here on every request (SAGE_NUM_CTX_FILE). Two different windows on one model make
+# Ollama reload it at every switch: the first beat under the sage-01 account timed out on exactly that (#924).
+NUM_CTX_FILE = "beat_num_ctx"
+
+
+def publish_num_ctx(instance, num_ctx) -> bool:
+    """Write the beat's resolved window to <instance>/beat_num_ctx for the daemon. Atomic, unchanged
+    values are not rewritten, and a failure is reported, never raised: it must not cost a beat."""
+    try:
+        n = int(num_ctx)
+        if n <= 0:
+            return False
+        path = Path(instance) / NUM_CTX_FILE
+        text = f"{n}\n"
+        try:
+            if path.read_text() == text:
+                return True
+        except OSError:
+            pass
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[heartbeat] could not publish num_ctx for the daemon: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
 def window_budget_chars(num_ctx: int, num_predict: int, slack: int = 512, cpt: float = None) -> int:
     """How many prompt chars fit beside a p99 answer. One producer for both fitters.
 
@@ -5862,6 +5891,7 @@ def main(argv=None) -> int:
                                host_session_id, args.temperature, args.max_tokens,
                                gate_only=args.gate_only)
     apply_think_budget(llm, instance)
+    publish_num_ctx(instance, getattr(llm, "num_ctx", None))
 
     # S4 inbound: notices addressed to the being's own hub identity, persisted into its
     # home and pointed at from its hestia inbox by the seat (courier), before the peek.
