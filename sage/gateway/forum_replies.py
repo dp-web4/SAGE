@@ -254,7 +254,13 @@ def for_beat(instance: Path, workspace: Optional[str], member: str,
     `UPSTREAM` already holds are still read)."""
     if not workspace:
         return {"block": "", "offered": [], "waiting": 0, "why": "no workspace"}
-    forum = Path(workspace).resolve().parent / "shared-context" / "forum"
+    # THE SAME ROOT THE ASK WAS PUBLISHED UNDER (thor 2026-12-04). This read only `<workspace>/../shared-context`,
+    # while the publisher (fleet_paths) also honours $SAGE_SHARED_CONTEXT and falls back to
+    # ~/ai-workspace/shared-context. On a deployed being the workspace is /opt/sage/<rev>, so thor-being's asks
+    # landed in its own clone under ~/ai-workspace and every answer to them would have stayed unread: the beat
+    # said "no shared-context forum here" beside a forum it had just pushed to. One resolver for both sides.
+    from sage.gateway.fleet_paths import shared_context_root
+    forum = shared_context_root(base=Path(workspace).resolve().parent) / "forum"
     if not forum.is_dir():
         return {"block": "", "offered": [], "waiting": 0, "why": "no shared-context forum here"}
     if fetch is None:

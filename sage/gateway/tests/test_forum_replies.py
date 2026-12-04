@@ -166,6 +166,9 @@ def test_the_excerpt_is_capped_and_the_path_given(ws):
     assert " …" in block and f"shared-context/forum/long-{today()}.md" in block
 
 
-def test_no_forum_is_said_not_raised(tmp_path):
+def test_no_forum_is_said_not_raised(tmp_path, monkeypatch):
+    # the read side now also falls back to ~/ai-workspace/shared-context (fleet_paths): keep the real one out
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    monkeypatch.delenv("SAGE_SHARED_CONTEXT", raising=False)
     got = fr.for_beat(tmp_path / "home", str(tmp_path / "sage"), ME)
     assert got["block"] == "" and got["why"]
