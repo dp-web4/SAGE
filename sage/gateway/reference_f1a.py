@@ -332,7 +332,74 @@ def _two_programs(src: str) -> str:
         more = f" ({len(twice) - 3} more names too)" if len(twice) > 3 else ""
         out += (f" Defined more than once: {named}{more}. A call uses whichever definition ran last before "
                 f"the call, not the one you edited.")
-    return out
+    return out + _starts_over(body)
+
+
+def _starts_over(body) -> str:
+    """A second whole script appended below the first, with no main block and no shared def name, said
+    by the module it imports a second time.
+
+    WHAT #287'S TWO SIGNALS MISSED. cbp-being, 2026-12-03: scratch/xor-2d-visualization.py held a torch
+    script (docstring, imports, class XORMLP, top-level training, a "Visualization saved" print) and below
+    it, from line 102, a numpy script (a second docstring, the same imports again, def mlp, top-level
+    training). Neither had an `if __name__` block and no top-level name was defined twice, so every receipt
+    said only "Python can parse it now". Each run finished the first script and crashed in the second's
+    `mlp`; the being edited the first script's class to fix that crash, then a line of `mlp` that runs after
+    the crash, and answered a seat turn naming the two programs by saying the fix had been made "in a
+    previous beat". A top-level import of a module the file already imported at top level is the boundary
+    the parse can see; a bare string just above it is the second script's docstring and marks the start."""
+    import ast
+
+    def is_doc(n) -> bool:
+        return isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
+
+    first: dict = {}
+    again: list = []
+    code_seen = 0  # top-level statements that are neither imports nor bare strings, so far
+    code_at: dict = {}  # module -> code_seen when it was first imported
+    for i, n in enumerate(body):
+        if isinstance(n, ast.Import):
+            mods = [a.name for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            mods = [f"{n.module}.{a.name}" for a in n.names]
+        else:
+            if not is_doc(n):
+                code_seen += 1
+            continue
+        j = i - 1
+        while j > 0 and isinstance(body[j], (ast.Import, ast.ImportFrom)):
+            j -= 1
+        doc_above = j > 0 and is_doc(body[j])
+        for m in mods:
+            if m not in first:
+                first[m] = n.lineno
+                code_at[m] = code_seen
+            elif doc_above or code_seen - code_at[m] >= 3:
+                # an import header that names a module twice is untidy, not a second script: only a
+                # repeat with a docstring above it, or real code since the first import, starts over
+                again.append((i, m))
+    if not again:
+        return ""
+    i0 = again[0][0]
+    start = body[i0].lineno
+    j = i0 - 1
+    while j > 0 and isinstance(body[j], (ast.Import, ast.ImportFrom)):
+        j -= 1
+    b = body[j] if j > 0 else None
+    if b is not None and is_doc(b):
+        start = b.lineno
+        where = f"From line {start} the file starts over: a second docstring, then"
+    else:
+        where = f"From line {start} the file starts over:"
+    seen: list = []
+    for _, m in again:
+        if m not in seen:
+            seen.append(m)
+    shown = ", ".join(f"{m} (first at line {first[m]})" for m in seen[:3])
+    more = f" and {len(seen) - 3} more" if len(seen) > 3 else ""
+    return (f" {where} it imports {shown}{more} again. Running it runs both scripts from the top: the one "
+            f"above line {start} runs first, and the one below it runs only after the first finishes. A crash "
+            f"at a line below {start} is in the second script. If these are versions of one program, keep one.")
 
 
 

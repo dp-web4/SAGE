@@ -58,3 +58,28 @@ def test_many_duplicate_names_are_bounded():
     src = "".join(f"def f{i}(): pass\ndef f{i}(): pass\n" for i in range(5))
     s = _two_programs(src)
     assert "`f0`" in s and "`f2`" in s and "`f3`" not in s and "(2 more names too)" in s, s
+
+
+def test_a_second_script_with_no_main_and_no_shared_name_is_said(tmp_path):
+    # cbp-being 2026-12-03: scratch/xor-2d-visualization.py, a torch script and below it a numpy script,
+    # neither with a main block, no top-level name defined twice; every receipt said only "can parse"
+    one = ('"""Torch version."""\nimport numpy as np\nimport matplotlib.pyplot as plt\n\n'
+           "class XORMLP:\n    pass\n\nmodel = XORMLP()\nx = 1\nprint('Visualization saved')\n")
+    two = ('"""Numpy version."""\n\nimport numpy as np\nimport matplotlib.pyplot as plt\n\n'
+           "def mlp(X):\n    return X\n\nw = mlp(2)\n")
+    s = _status(tmp_path, one + two)
+    assert "From line 11 the file starts over: a second docstring" in s, s
+    assert "numpy (first at line 2), matplotlib.pyplot (first at line 3) again" in s, s
+    assert "A crash at a line below 11 is in the second script." in s, s
+    assert "Defined more than once" not in s and "__main__" not in s
+
+
+def test_an_import_header_that_names_a_module_twice_is_one_script():
+    # live false hits before the code-between rule: `import os` twice in one header, one call between
+    assert _two_programs("import os\nimport numpy as np\nimport os\n\nx = 1\n") == ""
+    assert _two_programs("import os, site\nsite.addsitedir('a')\nimport os\nx = 1\ny = 2\nz = 3\n") == ""
+
+
+def test_a_repeat_after_code_with_no_docstring_starts_at_the_import():
+    s = _two_programs("import os\na = 1\nb = 2\nprint(a)\nimport os\nprint(b)\n")
+    assert s.startswith(" From line 5 the file starts over: it imports os (first at line 1) again."), s
