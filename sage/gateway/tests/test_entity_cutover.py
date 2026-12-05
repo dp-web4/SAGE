@@ -550,3 +550,12 @@ def test_a_count_that_parses_but_is_wrong_is_a_refusal_too(tmp_path):
             plan = ec.grant_plan(cmd, "m", "/old/instance", "/new/instance", run=run)
             assert "error" in plan and why.lower() in plan["error"].lower(), (forward, back, plan)
     assert [ec._count(v) for v in (None, 0, 3)] == [0, 0, 3]
+
+
+def test_the_cutover_takes_the_seat_and_the_embedding_backend_to_the_units(tmp_path, monkeypatch, capsys):
+    """#931: 'all three taken by the cutover, like the other machine arguments'."""
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", "--seat", "widget-claude",
+                              "--membot-embed", "ollama")
+    assert rc in (0, 1) and lay["seat"] == "widget-claude" and lay["membot_embed"] == "ollama", err
+    rc, out, err, lay = _main(monkeypatch, capsys, tmp_path, "--no-body", "--seat", "Widget")
+    assert rc == 2 and "<machine>-<model>" in err and lay is None

@@ -478,3 +478,28 @@ def test_the_units_a_run_starts_in_have_room_for_its_threads():
     assert tasks("sage-daemon.service") == tasks("membot.service") == eu.TASKS_MAX == 64
     slice_ = next(t for p, t in files.items() if ".slice.d/" in p)
     assert f"TasksMax={2 * eu.TASKS_MAX_RUNS + 2 * eu.TASKS_MAX}\n" in slice_
+
+
+def test_the_seat_and_the_embedding_backend_are_named_or_left_as_they_were():
+    """#931: the rendered units dropped SAGE_SEAT and fixed MEMBOT_EMBED_BACKEND=auto, so legion kept a second env file
+    in drop-ins that `check` cannot see. Unnamed, the bytes are what they were (the pins above)."""
+    plain = eu.render(_fixed())
+    conf = next(t for p, t in plain.items() if p.endswith("entity.conf"))
+    membot = next(t for p, t in plain.items() if p.endswith("membot.service"))
+    assert "SAGE_SEAT=" not in conf and "Environment=MEMBOT_EMBED_BACKEND=auto\n" in membot
+    named = eu.render(_fixed(seat="legion-claude", membot_embed="ollama"))
+    assert "SAGE_SEAT=legion-claude\n" in next(t for p, t in named.items() if p.endswith("entity.conf"))
+    assert "Environment=MEMBOT_EMBED_BACKEND=ollama\n" in next(t for p, t in named.items() if p.endswith("membot.service"))
+
+
+def test_a_seat_or_backend_that_is_not_one_is_refused(monkeypatch, capsys):
+    for bad, why in ((["--seat", "Legion Claude"], "<machine>-<model>"), (["--seat", "claude"], "<machine>-<model>"),
+                     (["--seat", "a-b$c"], "<machine>-<model>")):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget", *bad)
+        assert rc == 2 and why in err and not out, bad
+    import pytest
+    with pytest.raises(SystemExit):
+        _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--membot-embed", "gpu")
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget",
+                         "--seat", "legion-gemma3.5", "--membot-embed", "st")
+    assert rc == 0 and "SAGE_SEAT=legion-gemma3.5\n" in out and "MEMBOT_EMBED_BACKEND=st\n" in out, err
