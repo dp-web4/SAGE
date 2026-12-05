@@ -46,11 +46,16 @@ def rows(lay):
     return out
 
 
-def listen(lay):
+def sock_path(lay):
+    return os.path.join(lay["home"], ".local", "state", "sage", "seat-run.sock")
+
+
+def bound(lay, listening):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    path = os.path.join(lay["home"], ".local", "state", "sage", "seat-run.sock")
-    s.bind(path)
-    os.chmod(path, 0o660)
+    s.bind(sock_path(lay))
+    os.chmod(sock_path(lay), 0o660)
+    if listening:
+        s.listen(4)
     return s
 
 
@@ -83,13 +88,48 @@ def test_unreadable_conversations_are_unknown_not_a_pass_or_a_block(lay, monkeyp
     assert r["ok"] and r["unknown"] and "cannot be read" in r["why"]
 
 
-def test_the_runner_listening_passes_and_its_absence_blocks(lay):
+def test_a_listening_runner_passes_and_its_absence_blocks(lay):
     assert not rows(lay)[eu.SEAT_RUNNER_ROW]["ok"]                      # nothing at the path
-    s = listen(lay)
+    s = bound(lay, listening=True)
     try:
         assert rows(lay)[eu.SEAT_RUNNER_ROW]["ok"]
     finally:
         s.close()
+
+
+def test_a_bound_but_not_listening_socket_blocks(lay):
+    """NOVA on #941: the earlier fixture only bound, and the row said ok."""
+    s = bound(lay, listening=False)
+    try:
+        r = rows(lay)[eu.SEAT_RUNNER_ROW]
+        assert not r["ok"] and "nothing accepts a connection" in r["why"]
+    finally:
+        s.close()
+
+
+def test_a_stale_socket_left_by_a_dead_runner_blocks(lay):
+    bound(lay, listening=True).close()                                  # the file stays, nobody listens
+    assert os.path.exists(sock_path(lay))
+    r = rows(lay)[eu.SEAT_RUNNER_ROW]
+    assert not r["ok"] and "stale" in r["why"]
+
+
+def test_the_liveness_connect_runs_nothing_on_the_real_runner(lay, monkeypatch):
+    """entity_runner.serve, given the check's empty connection, answers "not a request" and never calls handle."""
+    import threading
+    from sage.gateway import entity_runner as er
+    monkeypatch.setattr(er, "handle", lambda *a, **k: pytest.fail("the liveness check made the runner run something"))
+    t = threading.Thread(target=er.serve, args=(sock_path(lay), lay["instance"], [os.getuid()]), kwargs={"once": True},
+                         daemon=True)
+    t.start()
+    for _ in range(200):
+        if os.path.exists(sock_path(lay)):
+            break
+        import time
+        time.sleep(0.01)
+    assert rows(lay)[eu.SEAT_RUNNER_ROW]["ok"]
+    t.join(5)
+    assert not t.is_alive(), "serve(once=True) should have answered the one empty connection and returned"
 
 
 def test_a_plain_file_at_the_runner_path_is_not_a_runner(lay):

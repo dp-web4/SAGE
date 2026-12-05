@@ -565,7 +565,30 @@ def gate_as_being_rows(lay: dict, ask=None) -> List[dict]:
 # conversations.seat_conversation (the same function), and the seat runs it through the account's runner socket,
 # refusing outright when none listens (seat_run_requests.seat_route). Nothing here runs anything.
 SEAT_CONV_ROW = "request_run has a seat to hand its files to (a conversation with it that names whom to wake)"
-SEAT_RUNNER_ROW = "its runner, which runs a file the seat approves as its own account"
+SEAT_RUNNER_ROW = "its runner accepts a connection (it runs a file the seat approves as its own account; nothing sent)"
+
+
+def runner_listens(sock: str, timeout: float = 2.0) -> Tuple[bool, str]:
+    """(True, "") when something ACCEPTS a connection at `sock`; else (False, why). NOVA on #941: a socket file with
+    the right mode is not a runner; a bound-but-not-listening or stale socket looks the same to stat. Liveness is
+    a connect() that is closed at once with nothing sent: the runner reads end-of-file, answers "not a request",
+    and runs nothing (entity_runner.serve). A connect succeeds while the runner is busy with a run too (its listen
+    backlog), so a busy runner is not reported dead."""
+    try:
+        if not stat.S_ISSOCK(os.stat(sock).st_mode):
+            return False, "it is there but is not a socket"
+    except OSError as e:
+        return False, f"{type(e).__name__}: {e}"
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(timeout)
+    try:
+        c.connect(sock)
+    except OSError as e:
+        return False, (f"nothing accepts a connection there ({type(e).__name__}: {e}): a stale socket, or one bound "
+                       f"and not listening")
+    finally:
+        c.close()
+    return True, ""
 
 
 def seat_run_rows(lay: dict) -> List[dict]:
@@ -594,11 +617,7 @@ def seat_run_rows(lay: dict) -> List[dict]:
             continue
         ok, why = ea.can_reach(sock, seat, {lay["uid"]}, os.R_OK | os.W_OK)
         if ok:
-            try:
-                ok = stat.S_ISSOCK(os.stat(sock).st_mode)
-                why = "" if ok else "it is there but is not a socket"
-            except OSError as e:
-                ok, why = False, f"{type(e).__name__}: {e}"
+            ok, why = runner_listens(sock)
         rows.append({"what": SEAT_RUNNER_ROW, "where": f"{sock} (for uid {seat}, in the being's group)", "ok": ok,
                      "why": why, "fix": "" if ok else "sage-seat-runner.service in the being's own user manager "
                                                       "(install starts it); the seat's account in the being's group"})
