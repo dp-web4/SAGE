@@ -364,6 +364,7 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
                      "ok": ok, "why": why,
                      "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
+    rows.extend(seat_run_rows(lay))
     if lay["no_body"]:
         # Without a body directory nothing else names a set both sides share: the beat's default is under the
         # being's own home, the waker's under its account's, and events written to one are lost without an
@@ -554,6 +555,53 @@ def gate_as_being_rows(lay: dict, ask=None) -> List[dict]:
                  "fix": "" if ok else "the being asks with request_scope and the operator grants it standing, recursive, "
                                       "rw or more (operator_scope decide --grant --standing --recursive --modes rw); "
                                       "a reroot only moves grants that already exist"})
+    return rows
+
+
+# CAN ITS OWN FILES BE RUN OUTSIDE THE SANDBOX AT ALL (thor-being 2026-12-05, its own proposal). Its first
+# request_run was allowed by law and came back "no seat conversation is configured on this instance, so there is
+# nobody to hand this to", with every readiness row ok: the being could check its grants but never its services
+# with code. Two halves, each asked the way the act itself goes: the dispatcher hands the file to
+# conversations.seat_conversation (the same function), and the seat runs it through the account's runner socket,
+# refusing outright when none listens (seat_run_requests.seat_route). Nothing here runs anything.
+SEAT_CONV_ROW = "request_run has a seat to hand its files to (a conversation with it that names whom to wake)"
+SEAT_RUNNER_ROW = "its runner, which runs a file the seat approves as its own account"
+
+
+def seat_run_rows(lay: dict) -> List[dict]:
+    from sage.gateway import conversations as conv
+    from sage.gateway import entity_runner as er
+    rows = []
+    where = os.path.join(lay["instance"], "conversations")
+    try:
+        cid = conv.seat_conversation(Path(lay["instance"]), lay["member"])
+    except OSError as e:
+        rows.append({"what": SEAT_CONV_ROW, "where": where, "ok": True, "unknown": True,
+                     "why": f"not shown by this check: its conversations cannot be read from this account ({e})",
+                     "fix": ""})
+    else:
+        rows.append({"what": SEAT_CONV_ROW, "where": f"{where}/{cid}" if cid else where, "ok": bool(cid),
+                     "why": "" if cid else "no conversation with it has a notify map, so request_run comes back "
+                                           "\"no seat conversation is configured\" and nothing is run",
+                     "fix": "" if cid else "the seat adds notify {<seat>: <its mesh id>} to the meta of a conversation "
+                                           "it shares with the being (the being cannot edit meta)"})
+    sock = er.socket_path(lay["home"])
+    for seat in lay["seat_uids"] or [None]:
+        if seat is None:
+            rows.append({"what": SEAT_RUNNER_ROW, "where": sock, "ok": False,
+                         "why": "no --seat-uid: no seat account is named to run its files",
+                         "fix": "pass --seat-uid for the account the seat runs as"})
+            continue
+        ok, why = ea.can_reach(sock, seat, {lay["uid"]}, os.R_OK | os.W_OK)
+        if ok:
+            try:
+                ok = stat.S_ISSOCK(os.stat(sock).st_mode)
+                why = "" if ok else "it is there but is not a socket"
+            except OSError as e:
+                ok, why = False, f"{type(e).__name__}: {e}"
+        rows.append({"what": SEAT_RUNNER_ROW, "where": f"{sock} (for uid {seat}, in the being's group)", "ok": ok,
+                     "why": why, "fix": "" if ok else "sage-seat-runner.service in the being's own user manager "
+                                                      "(install starts it); the seat's account in the being's group"})
     return rows
 
 
