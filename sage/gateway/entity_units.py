@@ -345,10 +345,7 @@ def readiness(lay: dict) -> List[dict]:
             rows.append({"what": ENDPOINT_ANSWERS_ROW, "where": lay["hestia_endpoint"] + via, "ok": ok, "why": why,
                          "fix": "" if ok else "the URL's path must be the one hestia serves MCP on, and hestia must "
                                               "be listening there (hestia serve --unix for a socket)"})
-            rows.append({"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", "ok": True, "unknown": True,
-                         "why": "not shown by this check: whether hestia knows this uid as the member and answers "
-                                "its gate with that member's policy is only seen when the being acts under its "
-                                "own account (look for a hestia witness naming it after one beat)", "fix": ""})
+            rows.extend(gate_as_being_rows(lay))
     elif lay["hestia_socket"]:
         rows.append({"what": LAW_ROW, "where": "(none given)", "ok": False,
                      "why": "no --hestia-shared: the installed law is inside the operator's hestia home, which this "
@@ -452,6 +449,112 @@ def hestia_answers(endpoint: str, socket_path: str = "", timeout: float = 3.0) -
     if isinstance(reply.get("result"), dict) and reply["result"].get("protocolVersion"):
         return True, ""
     return False, f"answered, but not as MCP initialize: {text[:120]!r}"
+
+
+# ASKED AS THE BEING, WHEN THIS CHECK CAN BE THE BEING (thor 2026-12-04). thor-being's instance moved to its own
+# home on 12-02 and nobody granted it that path: for two days every memory_read/memory_write in its OWN home was
+# refused mrh.path, and with --gate-only the refusals were not even witnessed, so it read as an outage. Every row
+# here was ok. The being itself suggested the row: after any hestia or unit change, ask the gate, as the being,
+# whether its own instance is admitted. Only root can ask as another uid (the socket knows the caller by its uid),
+# so run as anyone else both rows stay UNKNOWN, as the second one always was.
+# NARROWED TO WHAT IT SHOWS (NOVA on #940): the grant table, read with the gate's own semantics, gives r and w on a
+# file inside the instance. It is not a live act, so it does not show that a memory_read or memory_write will pass
+# every other rule; the beat's own receipts show that.
+HOME_GRANT_ROW = ("its grants give it read and write on files in its own instance "
+                  "(asked as the being; the grant table, not a live act)")
+#: The file the row asks about: a child of the instance, so an exact grant on the directory alone does not pass.
+HOME_PROBE_FILE = "journal.md"
+# Run under the being's uid with the published law importable. The roots come from the gate's own
+# `scope_roots_with_modes` (the helper it publishes for consumers that confine acts the way it does): full grants
+# as rwed, narrowed ones with their modes, each with whether it is recursive. The read-only floor is added as r.
+_SNAPSHOT_PROBE = """
+import json, os, sys, types
+sys.path.insert(0, os.environ["HESTIA_SHARED_DIR"])
+import hestia_gate_mechanism as m
+import hestia_gate_core as core
+s = m._fetch_policy_snapshot_uncached(sys.argv[1], "sage-raising", None, declares_review_door=False, deadline=None)
+if s is None:
+    print("null"); sys.exit(0)
+ws = sys.argv[2]
+pol = types.SimpleNamespace(scope=list(s.get("in_scope") or []),
+                            mode_scope=[tuple(e) for e in (s.get("in_scope_modes") or [])])
+roots = [[r, bool(rec), modes] for r, rec, modes in core.scope_roots_with_modes(pol, ws)]
+roots += [[r, bool(rec), "r"] for r, rec in core._scope_roots_with_reach(list(s.get("in_scope_read") or []), ws)]
+print(json.dumps({"member_id": s.get("member_id"), "source": s.get("source"), "in_scope": s.get("in_scope"),
+                  "in_scope_modes": s.get("in_scope_modes"), "roots": roots}))
+"""
+
+
+def ask_gate_as_being(lay: dict, timeout: float = 30.0) -> Tuple[object, str]:
+    """(snapshot subset with the gate's grant roots, "") fetched the way the being's gate client fetches it, under
+    the being's uid; (None, why) when it cannot be asked or nothing came back. Root only: anyone else would be asking
+    as themselves."""
+    import json
+    import subprocess
+    if os.geteuid() != 0:
+        return None, "not shown by this check: only root can ask hestia as the being's uid; run the check as root"
+    env = [f"HESTIA_SHARED_DIR={lay['hestia_shared']}", f"HESTIA_ENDPOINT={lay['hestia_endpoint']}",
+           "PATH=/usr/bin:/bin", f"HOME={lay['home']}"]
+    if lay["hestia_socket"]:
+        env.append(f"HESTIA_SOCKET={lay['hestia_socket']}")
+    try:
+        r = subprocess.run(["runuser", "-u", lay["name"], "--", "env", "-i", *env, lay["python"], "-c",
+                            _SNAPSHOT_PROBE, lay["member"], lay["instance"]], capture_output=True, text=True,
+                           timeout=timeout, cwd="/")
+    except Exception as e:
+        return None, f"could not run the probe as {lay['name']}: {type(e).__name__}: {e}"
+    try:
+        snap = json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        return None, f"the probe as {lay['name']} printed no snapshot (exit {r.returncode}): {r.stderr.strip()[-300:]}"
+    if snap is None:
+        return None, "hestia returned no policy snapshot to the being's uid (unreachable, or the uid is unknown there)"
+    return snap, ""
+
+
+def held_modes(path: str, roots) -> str:
+    """The grant modes `roots` ([root, recursive, modes] as the gate lists them) give on `path`: a root covers itself,
+    and what lies under it only when recursive. Path components, not string prefixes."""
+    path = os.path.normpath(path)
+    held = set()
+    for root, recursive, modes in roots or []:
+        root = os.path.normpath(root)
+        if path == root or (recursive and path.startswith(root.rstrip("/") + "/")):
+            held |= set(modes)
+    return "".join(m for m in "rwed" if m in held)
+
+
+def gate_as_being_rows(lay: dict, ask=None) -> List[dict]:
+    """GATE_AS_BEING_ROW and HOME_GRANT_ROW, answered by asking as the being when this check can; UNKNOWN when not.
+    The second depends on the first: a policy that is not this member's live one shows nothing about its grants."""
+    uid = lay["uid"]
+    snap, why = (ask or ask_gate_as_being)(lay)
+    if snap is None:
+        unknown = why.startswith("not shown")
+        row = {"ok": unknown, "unknown": unknown, "why": why,
+               "fix": "" if unknown else "hestia's caller map must name this uid as the member (setup_entity_user.sh)"}
+        return [{"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", **row},
+                {"what": HOME_GRANT_ROW, "where": lay["instance"], **row,
+                 "fix": "" if unknown else "answer the row above first"}]
+    member_ok = snap.get("member_id") == lay["member"] and snap.get("source") == "daemon-live"
+    rows = [{"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", "ok": member_ok,
+             "why": "" if member_ok else f"answered as member {snap.get('member_id')!r}, source {snap.get('source')!r}",
+             "fix": "" if member_ok else "hestia's caller map must name this uid as the member"}]
+    target = os.path.join(lay["instance"], HOME_PROBE_FILE)
+    if not member_ok:
+        rows.append({"what": HOME_GRANT_ROW, "where": target, "ok": False,
+                     "why": "not asked: the policy that came back is not this member's live policy (row above)",
+                     "fix": "answer the row above first"})
+        return rows
+    held = held_modes(target, snap.get("roots"))
+    ok = "r" in held and "w" in held
+    rows.append({"what": HOME_GRANT_ROW, "where": target, "ok": ok,
+                 "why": "" if ok else (f"its grants give {held or 'nothing'} there (needs r and w); in_scope "
+                                       f"{snap.get('in_scope')}, narrowed {snap.get('in_scope_modes')}"),
+                 "fix": "" if ok else "the being asks with request_scope and the operator grants it standing, recursive, "
+                                      "rw or more (operator_scope decide --grant --standing --recursive --modes rw); "
+                                      "a reroot only moves grants that already exist"})
+    return rows
 
 
 LAW_ROW = "hestia's law (the shared engine its gate client imports)"
