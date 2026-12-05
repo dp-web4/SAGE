@@ -496,9 +496,13 @@ def test_a_seat_or_backend_that_is_not_one_is_refused(monkeypatch, capsys):
     for bad, why in ((["--seat", "Legion Claude"], "<machine>-<model>"), (["--seat", "claude"], "<machine>-<model>"),
                      (["--seat", "a-b$c"], "<machine>-<model>"), (["--seat", "widget--claude"], "single dashes"),
                      (["--seat", "widget-claude-"], "single dashes"), (["--seat", "widget-gemma3..5"], "single dashes"),
+                     (["--seat", "widget-qwen3.8-"], "single dashes"), (["--seat", "widget.claude"], "must start with widget-"),
                      (["--seat", "sprout-claude"], "not a seat of this machine (widget)")):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget", *bad)
         assert rc == 2 and why in err and not out, bad
+    for good in ("widget-qwen3.8-27b", "widget-gemma-3.5"):  # a dotted word may sit anywhere in the model (legion on #946)
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget", "--seat", good)
+        assert rc == 0 and f"SAGE_SEAT={good}\n" in out, (good, err)
     import pytest
     with pytest.raises(SystemExit):
         _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--membot-embed", "gpu")
