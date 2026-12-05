@@ -19,19 +19,18 @@ from pathlib import Path
 _SAGE_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _fleet_repo(name: str, override_var: str, base: Path = None) -> Path:
+def _fleet_repo(name: str, override_var: str) -> Path:
     explicit = os.getenv(override_var, "").strip()
     if explicit:
         return Path(os.path.expanduser(explicit))
-    beside = (base if base is not None else _SAGE_ROOT.parent) / name
+    beside = _SAGE_ROOT.parent / name
     if beside.is_dir():
         return beside
     return Path.home() / "ai-workspace" / name
 
 
-def shared_context_root(base: Path = None) -> Path:
-    """`base` replaces the directory step 2 looks in (the parent of a workspace the caller was handed)."""
-    return _fleet_repo("shared-context", "SAGE_SHARED_CONTEXT", base)
+def shared_context_root() -> Path:
+    return _fleet_repo("shared-context", "SAGE_SHARED_CONTEXT")
 
 
 def private_context_root() -> Path:

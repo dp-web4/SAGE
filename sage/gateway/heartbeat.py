@@ -5935,7 +5935,7 @@ def main(argv=None) -> int:
     if not args.gate_only:
         try:
             from sage.gateway import forum_replies as _fr
-            forum_replies = _fr.for_beat(instance, workspace, args.member)
+            forum_replies = _fr.for_beat(instance, workspace, args.member, forum_dir=args.forum_dir)
             if forum_replies.get("block"):
                 inbox = inbox + "\n\n" + forum_replies["block"]
         except Exception as _e:
