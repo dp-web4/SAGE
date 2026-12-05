@@ -88,6 +88,24 @@ def test_what_runs_is_the_sealed_copy_that_was_hashed_not_the_path(tmp_path):
     os.close(fd)
 
 
+def test_a_python_without_os_memfd_create_still_seals_the_copy(tmp_path, monkeypatch):
+    """Conda's 3.12 (Legion's seat runner) has no os.memfd_create; the copy comes from libc and is sealed the same."""
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    p = tmp_path / "s.py"
+    p.write_bytes(b"print('sealed')\n")
+    fd, sha = er.sealed_copy(p)
+    try:
+        assert sha == hashlib.sha256(b"print('sealed')\n").hexdigest()
+        assert os.pread(fd, 64, 0) == b"print('sealed')\n"
+        with pytest.raises(OSError):
+            os.write(fd, b"x")                                         # sealed: it can no longer be written
+        assert open(f"/proc/self/fd/{fd}", "rb").read() == b"print('sealed')\n"   # what the interpreter is given
+        import fcntl
+        assert fcntl.fcntl(fd, 1034) & 0x000F == 0x000F                 # F_GET_SEALS: write, shrink, grow, seal
+    finally:
+        os.close(fd)
+
+
 def test_a_file_too_large_to_be_an_approved_script_is_refused_unread(tmp_path, monkeypatch):
     monkeypatch.setattr(er, "MAX_SCRIPT", 16)
     sha = _file(tmp_path, "big.py", "print('x')\n" * 10)
