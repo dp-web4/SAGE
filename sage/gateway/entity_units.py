@@ -837,7 +837,7 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
     seat = getattr(a, "seat", "")
     if seat and not SEAT_RE.match(seat):
         return {}, (f"refused: --seat {seat!r} must be <machine>-<model>: lowercase letters and digits in parts "
-                    f"joined by single dashes, dots only inside the model part (legion-gemma3.5)")
+                    f"joined by single dashes or dots (legion-qwen3.8-27b)")
     if seat and not seat.startswith(machine + "-"):
         # A seat copied from another machine's command line would sign every PR attribution with the wrong seat,
         # and nothing downstream would notice (legion on #945).
@@ -850,9 +850,10 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
 
 
 MACHINE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-#: <machine>-<model>, by fleet rule: parts joined by single dashes, none leading or trailing; the model part (the
-#: last) may carry dots inside it (legion-gemma3.5), not at its ends.
-SEAT_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*-[a-z0-9]+(\.[a-z0-9]+)*$")
+#: <machine>-<model>, by fleet rule. Separator hygiene only: parts of letters and digits joined by single dashes or
+#: dots, none leading or trailing. That it starts "<machine>-" is the prefix check in machine_facts, so a model with
+#: a dot and then a dash (legion-qwen3.8-27b) is a seat (legion on #946).
+SEAT_RE = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)+$")
 
 
 def machine_name(given: str, member: str) -> Tuple[str, str]:
