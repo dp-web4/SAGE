@@ -2256,14 +2256,22 @@ def appeals_block(disp, last: dict) -> tuple:
     construction. An older daemon without the tool renders nothing. Pure given `disp._call`."""
     if disp is None or not hasattr(disp, "_call"):
         return "", {}
+    # A BEAT THAT CANNOT READ ITS APPEALS CARRIES THE SEEN SET FORWARD. "Since the last beat" is
+    # read from the previous beat's record only, so a record without ruled_seen made every old
+    # ruling "RULED since your last beat" on the next beat. Measured 2026-12-04/05 on cbp-being,
+    # 3 of 3 times: the daemon went unreachable for one beat (RuntimeError), the next beat
+    # re-rendered all 20 rulings (14,617 chars), and explore AND posture both got 0 steps
+    # (window_full: preflight, about 21.3k and 23.5k estimated tokens against num_ctx 20480).
+    prior = (last or {}).get("appeals") or {}
+    carried = {k: prior[k] for k in ("ruled_seen", "open") if k in prior}
     try:
         ma = disp._call("hestia_my_appeals", {"limit": 20})
     except Exception as e:
-        return "", {"error": type(e).__name__}
+        return "", {"error": type(e).__name__, **carried}
     rows = ma.get("appeals") if isinstance(ma, dict) and "_hestia_error" not in ma else None
     if rows is None:
-        return "", {}
-    seen = set(((last or {}).get("appeals") or {}).get("ruled_seen") or [])
+        return "", carried
+    seen = set(prior.get("ruled_seen") or [])
     ruled = [a for a in rows if a.get("status") == "ruled"]
     fresh = [a for a in ruled if a.get("deny_hash") not in seen]
     open_ = [a for a in rows if a.get("status") == "open"]
