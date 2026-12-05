@@ -107,6 +107,17 @@ RESERVED_SUBTREES = ("conversations", "asks_sent.jsonl")
 # A memory_read miss names same-named files one directory away; past this many it names the
 # first ones and says how many more there are, rather than dropping them silently.
 _SAME_NAME_SHOWN = 5
+
+# A POINTER THE HARNESS HANDS OUT MUST BE READABLE BY THE TOOL THE BEING HOLDS. Mesh replies to a
+# being carry `sage://conversation/<name>#seq=A[-B]` (hestia_dispatch builds that form), and they
+# reach its inbox. Measured 2026-12-01 00:22Z on cbp-being (beat heartbeat-0e3bd6462f32): the beat
+# selected seat turn 18614, and its first act was memory_read on `sage://conversation/cbp-claude#
+# seq=18607`. The answer was "no such path", so it read conversations/cbp-claude.jsonl from line 1,
+# paged to lines 36-55 (June 2026 raising turns about "the pause"), and said a reply to THOSE into
+# the live seat thread as seq 18615. The seat's actual question went to an answer phase with no read.
+_CONV_POINTER = re.compile(r"sage://conversation/([A-Za-z0-9._-]+)#seq=(\d+)(?:-(\d+))?")
+_CONV_SEQ = re.compile(r'"seq":\s*(\d+)')
+_POINTER_TURNS_SHOWN = 8
 # memory_read with `find` (#351) lists at most this many matching lines, and cuts a matching line
 # longer than _FIND_LINE_CHARS, saying it did both.
 _FIND_SHOWN = 40
@@ -1918,10 +1929,66 @@ class ReferenceF1aDispatcher:
                 "change lines in a file, that is memory_edit."))
         return ResultEnvelope(ok=True, result="witnessed", witness_id=self._witness(event))
 
+    def _memory_read_conversation_pointer(self, m: "re.Match") -> ResultEnvelope:
+        """Read `sage://conversation/<name>#seq=A[-B]` as those turns of conversations/<name>.jsonl.
+
+        Reads only a file in the home (the same read memory_read gives for its plain path), so it
+        adds no reach. A range longer than _POINTER_TURNS_SHOWN shows its NEWEST turns: a mesh
+        pointer's range runs from an old start to the turn just said, and the end is what is new.
+        A missing file or seq says so and names the newest turn, so a miss is never "no such path"
+        followed by a read from line 1."""
+        shown, name = m.group(0), m.group(1)
+        a = int(m.group(2))
+        b = int(m.group(3) or a)
+        if b < a:
+            a, b = b, a
+        rel = f"conversations/{name}.jsonl"
+        f = self.memory_root / rel
+        if not f.is_file():
+            return ResultEnvelope(ok=True, result=(
+                f"[{shown} names turns of conversation '{name}', which would be stored in '{rel}', "
+                f"and your home holds no such file. Nothing was read.]"),
+                witness_id=self._witness(f"memory_read {shown} (no {rel})"))
+        at, newest = {}, None
+        with open(f, errors="replace") as fh:
+            for i, line in enumerate(fh, 1):
+                hit = _CONV_SEQ.search(line)
+                if not hit:
+                    continue
+                s = int(hit.group(1))
+                newest = s
+                if a <= s <= b:
+                    at[s] = i
+        span = f"{a}" if a == b else f"{a}-{b}"
+        if not at:
+            return ResultEnvelope(ok=True, result=(
+                f"[{shown}: no turn numbered {span} is in '{rel}'; the newest turn there is seq "
+                f"{newest}. Nothing was read.]"),
+                witness_id=self._witness(f"memory_read {shown} (seq not found)"))
+        seqs = sorted(at)
+        keep = seqs[-_POINTER_TURNS_SHOWN:]
+        start, end = at[keep[0]], at[keep[-1]]
+        inner = self._do_memory_read(BeingIntent("memory_read", {
+            "path": rel, "start_line": start, "end_line": end}))
+        earlier = ""
+        if len(seqs) > len(keep):
+            earlier = (f" The range holds {len(seqs)} turns, so only the newest {len(keep)} are "
+                       f"shown; for earlier ones, memory_read path '{rel}' with start_line "
+                       f"{at[seqs[0]]} and end_line {at[seqs[-len(keep) - 1]]}.")
+        head = (f"[{shown} is turn{'' if a == b else 's'} {span} of conversation '{name}', stored "
+                f"in '{rel}'. Shown: seq {keep[0]}{'' if len(keep) == 1 else f'-{keep[-1]}'}, "
+                f"lines {start}-{end} of that file.{earlier} The newest turn in that conversation "
+                f"is seq {newest}.]\n")
+        return ResultEnvelope(ok=inner.ok, result=head + str(inner.result or ""),
+                              error=inner.error, witness_id=inner.witness_id)
+
     def _do_memory_read(self, intent: BeingIntent) -> ResultEnvelope:
         if not str(intent.args.get("path", "")).strip():
             return ResultEnvelope(ok=False, error=missing_args(
                 intent.args, ("path",), "memory_read", "A relative path is inside your home."))
+        pointer = _CONV_POINTER.fullmatch(str(intent.args["path"]).strip())
+        if pointer:
+            return self._memory_read_conversation_pointer(pointer)
         p = self._safe_path(intent.args["path"])
         # AN EMPTY ANSWER MUST SAY WHY IT IS EMPTY (the rule git_read got on 2026-09-08, which
         # this effector never did). Measured 2026-09-15: dp granted cbp-being read on
