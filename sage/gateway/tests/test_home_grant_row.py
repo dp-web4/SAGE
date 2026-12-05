@@ -86,3 +86,15 @@ def test_held_modes_is_by_path_component_and_recursion():
     assert eu.held_modes(FILE, [[INST + "2", True, "rwed"]]) == ""
     assert eu.held_modes(FILE, [["/home/thor-being/inst", True, "rwed"]]) == ""
     assert eu.held_modes(INST, [[INST, False, "rw"]]) == "rw"
+
+
+def test_a_grant_reached_through_a_link_is_compared_by_real_path(tmp_path):
+    """The law copy's `current` links into shared/builds/<hash>; the gate hands the root resolved (thor 12-05)."""
+    build = tmp_path / "shared" / "builds" / "bd195d"
+    build.mkdir(parents=True)
+    (build / "hestia_gate_core.py").write_text("")
+    (tmp_path / "shared" / "current").symlink_to(build)
+    via_link = str(tmp_path / "shared" / "current" / "hestia_gate_core.py")
+    assert eu.held_modes(via_link, [[str(build), True, "r"]]) == "r"
+    assert eu.held_modes(via_link, [[str(tmp_path / "shared" / "current"), True, "r"]]) == "r"
+    assert eu.held_modes(str(build / "x.py"), [[str(tmp_path / "shared" / "current"), True, "r"]]) == "r"
