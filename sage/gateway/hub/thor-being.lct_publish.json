@@ -1,0 +1,35 @@
+{
+  "_sprout": {
+    "note": "seed generated and held on sprout; document only is relayed",
+    "public_key_hex": "a44cedb731fb25c9c67ec78fff0c02b0602c202f2225d424f1995f4fa240fc66",
+    "seed_path": "/home/thor-being/.web4/thor-being/channel_key.bin"
+  },
+  "action": "lct_publish",
+  "document": {
+    "binding_proof": {
+      "bytes": "25d8991ba2feea88e9d83e5e7a6b1622404c7cf4c8ebd796308f483a099b264cd4011b9fa678fe33c0d096837a56f1b1b372aae5ac4c3039f066cc4131528e0f"
+    },
+    "created_at": "2026-12-05T21:01:32.741829777Z",
+    "created_by": null,
+    "entity_type": "ai_embodied",
+    "hardware_binding": {
+      "description": "Software-bound keys (development)",
+      "level": 4,
+      "trust_ceiling": 0.75
+    },
+    "id": "fec6b682-1141-4077-aced-05deb50435f0",
+    "lineage_depth": 0,
+    "mrh": {
+      "horizon_depth": 0
+    },
+    "parent_id": null,
+    "public_key": {
+      "key": "a44cedb731fb25c9c67ec78fff0c02b0602c202f2225d424f1995f4fa240fc66"
+    },
+    "status": "active"
+  },
+  "lct_id": "lct:web4:mb32:bjevawog5yz22ve5fshgduk7b63lwmrefth3tynxpoxm4cetr6nta",
+  "provenance": "self_issued",
+  "published_at": "<relayer: set at send time>",
+  "published_by": "<relayer: MUST equal the envelope signer's member uuid>"
+}
