@@ -6466,6 +6466,45 @@ _TB_FRAME = re.compile(r'^  File "([^"]+)", line (\d+), in (.+)$')
 RUN_HEADLINE_EXC_MAX = 300
 
 
+_RUN_SHAPES = re.compile(r"^\[run: shapes on the failing line \(line (\d+) of ([^)]+)\): (.+)\]$")
+RUN_SHAPES_MAX = 200
+
+
+def _run_shapes(lines: list, own) -> str:
+    """The headline's shape clause, from the line run_hook/sitecustomize.py printed (SAGE #915).
+
+    WHY. cbp-being, 2026-12-02..03: tone-classifier.py's feature line gave each sample an extra
+    axis, so `outputs` was (N, 1, 2). The headline named the loss line, "Expected target size
+    [1, 2], got [1]", and for six beats the being reshaped the labels, which were right. The hook
+    prints `outputs (1, 1, 2) float32; batch_y (1,) int64` before the traceback. Said right after
+    the exception, inside the first ~200 characters a reflect read keeps (#896).
+
+    ONLY WHAT STDERR SAYS still holds: this quotes a line the run printed. It is quoted only when
+    it is the line straight above the traceback that ends stderr, and names the same line and file
+    as the own frame the headline names, so a stale or child process's line is never credited."""
+    if not own:
+        return ""
+    starts = [i for i, ln in enumerate(lines) if ln.startswith("Traceback (most recent call last)")]
+    # The hook prints once, above the FIRST header of the chain that ended the run, so walk back
+    # from the last header across chain connectors only; any other text ends the walk.
+    for i in reversed(starts):
+        m = _RUN_SHAPES.match(lines[i - 1].strip()) if i else None
+        if m:
+            if m.group(1) != own[1] or m.group(2) != own[0]:
+                return ""
+            body = m.group(3)
+            if len(body) > RUN_SHAPES_MAX:
+                body = body[:RUN_SHAPES_MAX] + " …"
+            return f" On that line ({own[0]} line {own[1]}) the run held: {body}."
+        j = i - 1
+        while j >= 0 and not lines[j].strip():
+            j -= 1
+        if j < 0 or not lines[j].startswith(("During handling of the above exception",
+                                             "The above exception was the direct cause")):
+            return ""
+    return ""
+
+
 def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     """A failed run's verdict, quoted from its own traceback, to lead the result: the exception
     line and the deepest frame in one of the run's own files. "" when there is no traceback.
@@ -6545,7 +6584,8 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
         where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
                   f"in {caller[2]}: that line made the call.")
     stop = "" if exc.endswith((".", ":", "…")) else "."
-    return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{where} "
+    shapes = _run_shapes(lines, own)
+    return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{shapes}{where} "
             f"Text printed above the traceback in stderr is not what ended the run.")
 
 
