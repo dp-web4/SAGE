@@ -47,6 +47,8 @@ BEAT_ARGS = ("--max-steps", "8")
 #: Another machine's measurements are given with --cap; a beat that peaks above MemoryMax is killed by it.
 CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256, 400)}
 TASKS_MAX = 64
+#: What membot_server.py reads from MEMBOT_EMBED_BACKEND.
+MEMBOT_EMBED = ("auto", "ollama", "st")
 #: The units the being's own runs start inside (the beat's sandbox, the seat runner) get room for a run's threads.
 #: A run shares its unit's task count, and a library that sizes a pool to the machine (OpenBLAS: one thread per
 #: core) went over 64 at `import numpy` on a 32-core host: pthread_create failed and the run died with 139, a
@@ -92,7 +94,8 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
            seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
            beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "",
-           beat_timeout: str = "", hestia_shared: str = "", hestia_endpoint: str = "") -> dict:
+           beat_timeout: str = "", hestia_shared: str = "", hestia_endpoint: str = "", seat: str = "",
+           membot_embed: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry.
 
     `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
@@ -112,6 +115,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "beat_timeout": beat_timeout or str(BEAT_TIMEOUT_S),
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "hestia_shared": hestia_shared, "hestia_endpoint": hestia_endpoint,
+            "seat": seat, "membot_embed": membot_embed or "auto",
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
@@ -152,6 +156,10 @@ def render(lay: dict) -> Dict[str, str]:
         env.append(f"HESTIA_SHARED_DIR={L['hestia_shared']}")
     if L["speak_socket"] and not L["no_body"]:
         env.append(f"SAGE_SPEAK_SOCKET={L['speak_socket']}")
+    if L["seat"]:
+        # The seat that composes the being's outward acts (being_gate_client.seat_name: pr_attribution and the
+        # seed's "From the seat" header). Unset, both say they do not know (legion on #931).
+        env.append(f"SAGE_SEAT={L['seat']}")
     head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
     u = L["unit_dir"]
@@ -234,7 +242,7 @@ Description=Memory server for {L['member']} (its own cartridges, in its home)
 Type=simple
 WorkingDirectory={L['membot_dir']}
 EnvironmentFile={L['env_file']}
-Environment=MEMBOT_EMBED_BACKEND=auto
+Environment=MEMBOT_EMBED_BACKEND={L['membot_embed']}
 Environment=MEMBOT_DATA_DIR={L['home']}/membot
 ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --host 127.0.0.1 --port 8010 --writable --mount {L['member']}
 Restart=on-failure
@@ -759,6 +767,12 @@ def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--machine", default="", metavar="NAME",
                     help="the machine's fleet name, written to the units as SAGE_MACHINE; the daemon names the being "
                          "<machine>-being from it (default: machine_config.detect_machine(), never the raw hostname)")
+    ap.add_argument("--seat", default="", metavar="NAME",
+                    help="the seat that composes the being's outward acts, <machine>-<model> (e.g. sprout-claude), "
+                         "written to entity.conf as SAGE_SEAT (default: not set)")
+    ap.add_argument("--membot-embed", default="", choices=("", *MEMBOT_EMBED), metavar="BACKEND",
+                    help=f"the memory server's embedding backend, one of {', '.join(MEMBOT_EMBED)} (default auto; a "
+                         "machine that keeps the being's model pinned in VRAM names ollama, so auto cannot embed beside it)")
     ap.add_argument("--no-body", action="store_true",
                     help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
     ap.add_argument("--pending-events", default="", metavar="PATH",
@@ -820,12 +834,18 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
     machine, why = machine_name(getattr(a, "machine", ""), getattr(a, "member", ""))
     if why:
         return {}, why
+    seat = getattr(a, "seat", "")
+    if seat and not SEAT_RE.match(seat):
+        return {}, f"refused: --seat {seat!r} must be <machine>-<model>: lowercase letters, digits and dashes"
     return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
             "pending_events": a.pending_events, "beat_timeout": a.beat_timeout,
-            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint, "machine": machine}, ""
+            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint, "machine": machine,
+            "seat": seat, "membot_embed": getattr(a, "membot_embed", "")}, ""
 
 
 MACHINE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+#: <machine>-<model>, by fleet rule; the model part may carry dots (legion-gemma3.5).
+SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-[a-z0-9][a-z0-9.-]*$")
 
 
 def machine_name(given: str, member: str) -> Tuple[str, str]:
