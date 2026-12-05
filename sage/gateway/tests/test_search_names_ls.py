@@ -58,3 +58,44 @@ def test_the_composed_listing_is_one_the_gate_reads_as_read_only(tmp_path):
     cmd = B.search_command({"pattern": "*", "names": True, "path": str(tmp_path)}, {})
     assert shlex.split(cmd)[0] == "ls"
     assert not any(tok in cmd for tok in (">", "<", "$(", "`", "|", ";", "&"))
+
+
+# NOVA on #953: framing must not be inferred from filename punctuation; whitespace-only names are names; .git is pruned
+# as find prunes it, the target itself included. Each case is checked against the old find command, not a hand list.
+
+def test_a_single_file_named_with_a_trailing_colon_is_listed(tmp_path):
+    f = tmp_path / "report:"
+    f.write_text("x")
+    one = os.path.realpath(f)
+    assert listed_by_ls(one) == listed_by_find(one) == [one]
+    plain = tmp_path / "normal.txt"                          # control
+    plain.write_text("x")
+    assert listed_by_ls(os.path.realpath(plain)) == [os.path.realpath(plain)]
+
+
+def test_colon_and_whitespace_names_inside_a_folder_are_kept(tmp_path):
+    d = tmp_path / "d"
+    (d / "sub:").mkdir(parents=True)
+    for name in ("report:", " ", "  two  ", "sub:/inner"):
+        (d / name).write_text("x")
+    target = os.path.realpath(d)
+    got = listed_by_ls(target)
+    assert got == listed_by_find(target)
+    assert f"{target}/report:" in got and f"{target}/ " in got and f"{target}/sub:/inner" in got
+
+
+def test_a_git_folder_or_gitfile_as_the_target_lists_nothing_as_find_did(tmp_path):
+    (tmp_path / ".git" / "objects").mkdir(parents=True)
+    (tmp_path / ".git" / "HEAD").write_text("x")
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / ".git").write_text("gitdir: x")
+    for t in (tmp_path / ".git", tmp_path / "w" / ".git"):
+        assert listed_by_ls(os.path.realpath(t)) == listed_by_find(os.path.realpath(t)) == []
+    inside = os.path.realpath(tmp_path / ".git" / "objects")   # find tests basenames: below .git still lists
+    (tmp_path / ".git" / "objects" / "o1").write_text("x")
+    assert listed_by_ls(inside) == listed_by_find(inside)
+
+
+def test_the_command_uses_only_options_gnu_and_bsd_ls_share(tmp_path):
+    argv = shlex.split(B.search_command({"pattern": "*", "names": True, "path": str(tmp_path)}, {}))
+    assert argv[:3] == ["ls", "-R1Ap", "--"] and not any(a.startswith("--") and a != "--" for a in argv)
