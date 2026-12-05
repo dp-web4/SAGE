@@ -96,9 +96,18 @@ def _seat_id() -> str:
 LOCK_WAIT_S = 90.0
 
 
+def answering_lock_path(inst: Path, cid: str) -> Path:
+    """The lock is the SEAT's: it orders the seat's own processes, so it lives in the seat's home, beside the wake
+    pause (`conversations.wake_pause_path`). It used to sit in the being's `conversations/`, which a being on its
+    own account owns (SAGE #834): every seat `run` there died on PermissionError before anything was checked
+    (Legion, 2026-12-05, the first seat-approved run after the cutover)."""
+    from sage.gateway import conversations as conv
+    return conv.wake_pause_path(inst, cid).with_name(f".{cid}.answering.lock")
+
+
 @contextlib.contextmanager
 def answering_lock(inst: Path, cid: str, wait: float | None = None):
-    path = inst / "conversations" / f".{cid}.answering.lock"
+    path = answering_lock_path(inst, cid)
     path.parent.mkdir(parents=True, exist_ok=True)
     wait = LOCK_WAIT_S if wait is None else wait
     with open(path, "a+") as fh:

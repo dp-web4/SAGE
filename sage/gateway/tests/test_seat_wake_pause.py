@@ -233,13 +233,28 @@ def test_a_second_answerer_waits_then_refuses(inst, monkeypatch):
     monkeypatch.setattr(srr, "LOCK_WAIT_S", 0.3)
     posted = []
     monkeypatch.setattr(srr, "_say", posted.append)
-    lock = inst / "conversations" / f".{SEAT}.answering.lock"
+    lock = srr.answering_lock_path(inst, SEAT)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)                  # another seat process is mid-answer
         with pytest.raises(SystemExit) as e:
             srr.cmd_decline(_decline_args(s))
     assert "another seat process" in str(e.value) and posted == []
+
+
+def test_the_lock_is_the_seats_not_the_beings(inst, tmp_path):
+    """A being on its own account owns its conversations/ (SAGE #834). The seat's lock must not need to write
+    there: Legion's first seat-approved run after the cutover died on PermissionError taking it."""
+    path = srr.answering_lock_path(inst, SEAT)
+    assert (tmp_path / "notify") in path.parents and inst not in path.parents, path
+    conv_dir = inst / "conversations"
+    mode = conv_dir.stat().st_mode
+    conv_dir.chmod(0o555)                                # the seat may read the being's record, not write it
+    try:
+        with srr.answering_lock(inst, SEAT, wait=0.1):
+            assert path.exists()
+    finally:
+        conv_dir.chmod(mode)
 
 
 def test_the_second_answerer_finds_the_request_already_answered(inst, monkeypatch):
@@ -339,7 +354,7 @@ def test_a_pause_taken_while_waiting_for_the_lock_is_honoured(inst, monkeypatch)
     s = ask(inst)
     posted, outcome = [], {}
     monkeypatch.setattr(srr, "_say", posted.append)
-    lock = inst / "conversations" / f".{SEAT}.answering.lock"
+    lock = srr.answering_lock_path(inst, SEAT)
     lock.parent.mkdir(parents=True, exist_ok=True)
     fh = open(lock, "a+")
     fcntl.flock(fh, fcntl.LOCK_EX)                       # someone is mid-answer
