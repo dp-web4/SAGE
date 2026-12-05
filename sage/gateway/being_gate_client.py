@@ -1323,6 +1323,37 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
 # A names listing outside a worktree: everything under the target that is not a directory, .git
 # pruned. find walks without following links, so a link is listed and never entered.
 _REACH_NAMES_EXPR = ("-name", ".git", "-prune", "-o", "-not", "-type", "d", "-print")
+# NAMES OVER A READ-ONLY GRANT (thor 2026-12-05). The names listing outside the worktree was `find <target> ...`, and
+# hestia admits a shell command on a NARROWED (read-only) grant only when every verb is on its read-only list
+# (READ_ONLY_ROOT_VERBS: cat head tail grep wc ls stat); find is not (it can -exec and -delete). thor-being, granted
+# READ on the law copy, was refused `search names:true` there: "this act has no mode the gate can name, so only a grant
+# of all four modes (rwed) admits it", and the refusal opened a scope request for a FULL grant on the law. `ls` lists
+# the same tree and is on the list; -p marks folders with /, -A shows dotfiles, -1 one name per line, literal quoting
+# so a name is printed as it is. ls_recursive_files turns its blocks back into find's one-path-per-line list.
+_REACH_NAMES_LS = ("ls", "-R1Ap", "--quoting-style=literal", "--")
+
+
+def ls_recursive_files(stdout: str, target: str) -> str:
+    """`ls -R1Ap` output -> the files under `target`, one absolute path per line, as `find <target> -name .git -prune
+    -o -not -type d -print` listed them: folders (trailing /) are not listed, anything inside a .git folder is skipped.
+    A target that is a FILE is listed by ls as itself, with no block header."""
+    import os
+    lines = (stdout or "").splitlines()
+    if not any(ln.endswith(":") for ln in lines):           # a single file: ls prints its path
+        return "\n".join(ln for ln in lines if ln.strip() and not ln.endswith("/"))
+    out, cur = [], None
+    for ln in lines:
+        if not ln.strip():
+            continue
+        if ln.endswith(":") and (ln[:-1] == target or ln[:-1].startswith(target.rstrip("/") + "/")):
+            cur = ln[:-1]
+            continue
+        if cur is None or ln.endswith("/") or ln == ".git":    # folders are not listed; find pruned .git
+            continue
+        if ".git" in os.path.relpath(cur, target).split(os.sep):  # nothing inside a .git folder
+            continue
+        out.append(cur.rstrip("/") + "/" + ln)
+    return "\n".join(out)
 
 
 def reach_search_target(cmd: str) -> Optional[str]:
@@ -1331,8 +1362,8 @@ def reach_search_target(cmd: str) -> Optional[str]:
     taken from the string the law judged rather than recomposed."""
     import shlex
     argv = shlex.split(cmd)
-    if argv[:1] == ["find"] and argv[2:] == list(_REACH_NAMES_EXPR):
-        return argv[1]
+    if argv[:4] == list(_REACH_NAMES_LS) and len(argv) == 5:
+        return argv[4]
     if not argv or argv[0] != "grep" or "--" not in argv:
         return None
     rest = argv[argv.index("--") + 1:]
@@ -1373,7 +1404,7 @@ def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
         raise ValueError(f"search 'path' {path!r} does not exist, so there is nothing there to "
                          f"search. Name a folder or file that exists, by its absolute path.")
     if names:
-        return f"find {shlex.quote(target)} " + " ".join(_REACH_NAMES_EXPR)
+        return " ".join(_REACH_NAMES_LS) + " " + shlex.quote(target)
     mode, ran, _ = search_regex(pattern)
     # --null with context: `path NUL 12:text` is a match and `path NUL 12-text` a context line,
     # whatever the path contains. Only when context > 0, so a plain search composes as before.

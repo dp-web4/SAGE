@@ -67,7 +67,7 @@ def test_a_names_pattern_is_never_part_of_the_command(pattern, tmp_path):
     assert B.search_command({"pattern": pattern, "names": True}, WT) == (
         "git --no-pager -C /wt ls-files -z --cached --others --exclude-standard -- /wt")
     assert B.search_command({"pattern": pattern, "names": "true", "path": str(tmp_path)}, {}) == (
-        f"find {os.path.realpath(tmp_path)} -name .git -prune -o -not -type d -print")
+        f"ls -R1Ap --quoting-style=literal -- {os.path.realpath(tmp_path)}")
 
 
 @pytest.mark.parametrize("pattern", HOSTILE + ["seed, posture = compose"])
@@ -100,11 +100,13 @@ def test_a_names_path_with_a_space_in_the_tree_is_one_quoted_argv(tmp_path):
     assert argv[3] == str(spaced) and argv[-1] == str(spaced)
 
 
-def test_the_reach_target_is_read_from_a_names_command_and_from_no_other_find(tmp_path):
+def test_the_reach_target_is_read_from_a_names_command_and_from_no_other_shape(tmp_path):
     cmd = B.search_command({"pattern": "*", "names": True, "path": str(tmp_path)}, {})
     assert B.reach_search_target(cmd) == os.path.realpath(tmp_path)
     assert B.reach_search_target(f"find {tmp_path} -delete") is None
-    assert B.reach_search_target(f"find {tmp_path} -name .git -prune -o -type f -exec cat") is None
+    assert B.reach_search_target(f"find {tmp_path} -name .git -prune -o -not -type d -print") is None  # old shape
+    assert B.reach_search_target(f"ls -R1Ap --quoting-style=literal -- {tmp_path} /etc") is None       # two targets
+    assert B.reach_search_target(f"ls -la -- {tmp_path}") is None
 
 
 def test_names_does_not_read_the_home_or_a_relative_path_without_a_worktree(tmp_path):
