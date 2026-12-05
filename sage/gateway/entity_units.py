@@ -47,6 +47,16 @@ BEAT_ARGS = ("--max-steps", "8")
 #: Another machine's measurements are given with --cap; a beat that peaks above MemoryMax is killed by it.
 CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256, 400)}
 TASKS_MAX = 64
+#: The units the being's own runs start inside (the beat's sandbox, the seat runner) get room for a run's threads.
+#: A run shares its unit's task count, and a library that sizes a pool to the machine (OpenBLAS: one thread per
+#: core) went over 64 at `import numpy` on a 32-core host: pthread_create failed and the run died with 139, a
+#: segfault with nothing pointing at the cap (legion on #938, measured 2026-12-04; 512 is what fixed it live).
+TASKS_MAX_RUNS = 512
+RUNS_IN = ("sage-heartbeat",)
+
+
+def tasks_max(unit: str) -> int:
+    return TASKS_MAX_RUNS if unit in RUNS_IN else TASKS_MAX
 
 
 #: What the being's processes create is writable by its own group. Until the record moves into hestia (S2a), a
@@ -58,7 +68,7 @@ UMASK = "0007"
 def _caps(caps: dict, unit: str) -> str:
     high, mx = caps[unit]
     return (f"UMask={UMASK}\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\n"
-            f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={TASKS_MAX}\n")
+            f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={tasks_max(unit)}\n")
 
 
 def parse_caps(specs: Iterable[str]) -> Dict[str, Tuple[int, int]]:
@@ -248,8 +258,10 @@ RestartSec=5
 WantedBy=default.target
 """
     high, mx = (sum(v[i] for v in L["caps"].values()) + L["caps"]["sage-heartbeat"][i] for i in (0, 1))
+    # The same sum for tasks: each capped unit once, and the beat's caps a second time for the seat runner.
+    tasks = sum(tasks_max(u) for u in L["caps"]) + tasks_max("sage-heartbeat")
     out[L["slice_dropin"]] = (f"# Everything {L['name']} (uid {L['uid']}) runs, together: the sum of its units' caps (SAGE #834).\n"
-                              f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={TASKS_MAX * 4}\n")
+                              f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={tasks}\n")
     return out
 
 

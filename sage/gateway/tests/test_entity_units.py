@@ -5,6 +5,7 @@ tmp_path, and the deploy script runs against a three-file repository made for th
 """
 import configparser
 import os
+import re
 import subprocess
 from collections import namedtuple
 from pathlib import Path
@@ -226,7 +227,8 @@ def test_the_runner_unit_serves_only_the_seats_named_and_listens_in_the_beings_h
 # Re-pinned once, on purpose, for #924: the daemon unit gained exactly two lines (a comment and
 # SAGE_NUM_CTX_FILE), 161 bytes; test_the_daemon_follows_the_window_the_beat_resolved pins them.
 _FIXED = PW("widget-01", 3000, "", "/home/widget-01")
-_BEFORE = "a2ca8f05e8c4a5ad9b766ad4336d032de5d21ad12a338819a297d62817dd18c7"
+# #938: the beat and seat runner units' TasksMax 64 -> 512, the slice's 256 -> 1152 (6180 -> 6183 characters).
+_BEFORE = "2bba01d995729803111b4faeeb7724d26d2324cefea622570cc5873fa1f2d0b5"
 
 
 def _fixed(**kw):
@@ -248,7 +250,7 @@ def test_with_no_new_argument_the_render_is_byte_for_byte_what_it_was():
     import hashlib
     files = eu.render(_fixed(speak_socket="/var/lib/sage/body/speak.sock"))
     text = "".join(f"### {p}\n{t}" for p, t in files.items())
-    assert len(text) == 6180 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
+    assert len(text) == 6183 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
     beat = _unit(files["/home/widget-01/.config/systemd/user/sage-heartbeat.service"])["Service"]
     assert beat["ExecStart"].startswith("/usr/bin/python3 -m sage.gateway.heartbeat ") and beat["ExecStart"].endswith(" --max-steps 8")
 
@@ -462,3 +464,17 @@ def test_the_machine_name_is_the_members_mesh_name_never_the_raw_hostname(monkey
     assert not m and "not a fleet name" in why and "--machine" in why, "a dotted hostname is refused, not used"
     monkeypatch.setattr(machine_config, "detect_machine", lambda: "legion")
     assert eu.machine_name("", "some-member") == ("legion", "")
+
+
+def test_the_units_a_run_starts_in_have_room_for_its_threads():
+    """#938: a run shares its unit's task count. OpenBLAS starts a thread per core, so at TasksMax=64 `import numpy`
+    in a run died with 139 on a 32-core host. The beat and the seat runner get room; the rest keep 64; the slice is
+    the sum (the beat's caps counted twice, as for memory, for the runner)."""
+    files = eu.render(_fixed(speak_socket="/var/lib/sage/body/speak.sock"))
+    def tasks(name):
+        body = next(t for p, t in files.items() if p.endswith("/" + name))
+        return int(re.search(r"^TasksMax=(\d+)$", body, re.M).group(1))
+    assert tasks("sage-heartbeat.service") == tasks("sage-seat-runner.service") == eu.TASKS_MAX_RUNS >= 512
+    assert tasks("sage-daemon.service") == tasks("membot.service") == eu.TASKS_MAX == 64
+    slice_ = next(t for p, t in files.items() if ".slice.d/" in p)
+    assert f"TasksMax={2 * eu.TASKS_MAX_RUNS + 2 * eu.TASKS_MAX}\n" in slice_
