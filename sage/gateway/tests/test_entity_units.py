@@ -494,12 +494,15 @@ def test_the_seat_and_the_embedding_backend_are_named_or_left_as_they_were():
 
 def test_a_seat_or_backend_that_is_not_one_is_refused(monkeypatch, capsys):
     for bad, why in ((["--seat", "Legion Claude"], "<machine>-<model>"), (["--seat", "claude"], "<machine>-<model>"),
-                     (["--seat", "a-b$c"], "<machine>-<model>")):
+                     (["--seat", "a-b$c"], "<machine>-<model>"), (["--seat", "widget--claude"], "single dashes"),
+                     (["--seat", "widget-claude-"], "single dashes"), (["--seat", "widget-gemma3."], "<machine>-<model>"),
+                     (["--seat", "widget-.claude"], "<machine>-<model>"),
+                     (["--seat", "legion-claude"], "disagree"), (["--seat", "widgets-claude"], "disagree")):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget", *bad)
         assert rc == 2 and why in err and not out, bad
     import pytest
     with pytest.raises(SystemExit):
         _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--membot-embed", "gpu")
     rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget",
-                         "--seat", "legion-gemma3.5", "--membot-embed", "st")
-    assert rc == 0 and "SAGE_SEAT=legion-gemma3.5\n" in out and "MEMBOT_EMBED_BACKEND=st\n" in out, err
+                         "--seat", "widget-gemma3.5", "--membot-embed", "st")
+    assert rc == 0 and "SAGE_SEAT=widget-gemma3.5\n" in out and "MEMBOT_EMBED_BACKEND=st\n" in out, err
