@@ -5,6 +5,7 @@ tmp_path, and the deploy script runs against a three-file repository made for th
 """
 import configparser
 import os
+import re
 import subprocess
 from collections import namedtuple
 from pathlib import Path
@@ -223,8 +224,11 @@ def test_the_runner_unit_serves_only_the_seats_named_and_listens_in_the_beings_h
 
 # A second machine's facts are parameters (no body, interpreter, beat arguments, caps). With none given, every
 # rendered byte is what it was before they existed: the digest below was taken from that code.
+# Re-pinned once, on purpose, for #924: the daemon unit gained exactly two lines (a comment and
+# SAGE_NUM_CTX_FILE), 161 bytes; test_the_daemon_follows_the_window_the_beat_resolved pins them.
 _FIXED = PW("widget-01", 3000, "", "/home/widget-01")
-_BEFORE = "738f2809723873b618de2284c709bb76d7853b787b226cfe103f1ae9b8266fa1"
+# #938: the beat and seat runner units' TasksMax 64 -> 512, the slice's 256 -> 1152 (6180 -> 6183 characters).
+_BEFORE = "2bba01d995729803111b4faeeb7724d26d2324cefea622570cc5873fa1f2d0b5"
 
 
 def _fixed(**kw):
@@ -246,7 +250,7 @@ def test_with_no_new_argument_the_render_is_byte_for_byte_what_it_was():
     import hashlib
     files = eu.render(_fixed(speak_socket="/var/lib/sage/body/speak.sock"))
     text = "".join(f"### {p}\n{t}" for p, t in files.items())
-    assert len(text) == 6019 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
+    assert len(text) == 6183 and hashlib.sha256(text.encode()).hexdigest() == _BEFORE
     beat = _unit(files["/home/widget-01/.config/systemd/user/sage-heartbeat.service"])["Service"]
     assert beat["ExecStart"].startswith("/usr/bin/python3 -m sage.gateway.heartbeat ") and beat["ExecStart"].endswith(" --max-steps 8")
 
@@ -322,6 +326,17 @@ def test_a_beat_timeout_given_is_the_units_bound_and_the_one_the_beat_is_told(tm
     for bad in ("0", "25min", "-5", "1500 "):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", f"--beat-timeout={bad}")
         assert rc == 2 and "--beat-timeout" in err and not out, bad
+
+
+def test_the_daemon_follows_the_window_the_beat_resolved(tmp_path):
+    # #924: with no window set the daemon asked Ollama's default while the beat asked the being's, and the
+    # shared model reloaded at every switch. The daemon reads the file the beat writes, in the being's home.
+    lay = _lay(tmp_path)
+    text = eu.render(lay)[os.path.join(lay["unit_dir"], "sage-daemon.service")]
+    envs = [ln.split("=", 1)[1] for ln in text.splitlines() if ln.startswith("Environment=")]
+    from sage.gateway.heartbeat import NUM_CTX_FILE
+    assert f"SAGE_NUM_CTX_FILE={lay['instance']}/{NUM_CTX_FILE}" in envs
+    assert not any(e.startswith("SAGE_NUM_CTX=") for e in envs)     # a static window drifts on the first retune
 
 
 def test_a_cap_given_changes_that_unit_and_the_slice_and_a_wrong_one_is_refused(tmp_path, monkeypatch, capsys):
@@ -431,3 +446,63 @@ def test_an_argument_systemd_would_rewrite_is_refused(monkeypatch, capsys):
                       ("--pending-events", "pending.json")):
         rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", flag, bad)
         assert rc == 2 and "absolute path" in err and flag in err and not out, bad
+
+
+def test_the_machine_name_is_the_members_mesh_name_never_the_raw_hostname(monkeypatch):
+    # dp, 2026-12-03: Thor's static hostname is `localhost.localdomain`, and the daemon names the being
+    # f"{SAGE_MACHINE}-being", so it came up as `localhost.localdomain-being`. "The being name should match what
+    # it is in the hub mesh": the member id is that name.
+    import socket
+    monkeypatch.setattr(socket, "gethostname", lambda: "localhost.localdomain")
+    assert eu.machine_name("", "thor-being") == ("thor", "")
+    assert eu.machine_name("thor", "thor-being") == ("thor", "")
+    m, why = eu.machine_name("sprout", "thor-being")
+    assert not m and "disagree" in why and "thor-being" in why
+    from sage.gateway import machine_config
+    monkeypatch.setattr(machine_config, "detect_machine", lambda: "unknown")
+    m, why = eu.machine_name("", "some-member")
+    assert not m and "not a fleet name" in why and "--machine" in why, "a dotted hostname is refused, not used"
+    monkeypatch.setattr(machine_config, "detect_machine", lambda: "legion")
+    assert eu.machine_name("", "some-member") == ("legion", "")
+
+
+def test_the_units_a_run_starts_in_have_room_for_its_threads():
+    """#938: a run shares its unit's task count. OpenBLAS starts a thread per core, so at TasksMax=64 `import numpy`
+    in a run died with 139 on a 32-core host. The beat and the seat runner get room; the rest keep 64; the slice is
+    the sum (the beat's caps counted twice, as for memory, for the runner)."""
+    files = eu.render(_fixed(speak_socket="/var/lib/sage/body/speak.sock"))
+    def tasks(name):
+        body = next(t for p, t in files.items() if p.endswith("/" + name))
+        return int(re.search(r"^TasksMax=(\d+)$", body, re.M).group(1))
+    assert tasks("sage-heartbeat.service") == tasks("sage-seat-runner.service") == eu.TASKS_MAX_RUNS >= 512
+    assert tasks("sage-daemon.service") == tasks("membot.service") == eu.TASKS_MAX == 64
+    slice_ = next(t for p, t in files.items() if ".slice.d/" in p)
+    assert f"TasksMax={2 * eu.TASKS_MAX_RUNS + 2 * eu.TASKS_MAX}\n" in slice_
+
+
+def test_the_seat_and_the_embedding_backend_are_named_or_left_as_they_were():
+    """#931: the rendered units dropped SAGE_SEAT and fixed MEMBOT_EMBED_BACKEND=auto, so legion kept a second env file
+    in drop-ins that `check` cannot see. Unnamed, the bytes are what they were (the pins above)."""
+    plain = eu.render(_fixed())
+    conf = next(t for p, t in plain.items() if p.endswith("entity.conf"))
+    membot = next(t for p, t in plain.items() if p.endswith("membot.service"))
+    assert "SAGE_SEAT=" not in conf and "Environment=MEMBOT_EMBED_BACKEND=auto\n" in membot
+    named = eu.render(_fixed(seat="legion-claude", membot_embed="ollama"))
+    assert "SAGE_SEAT=legion-claude\n" in next(t for p, t in named.items() if p.endswith("entity.conf"))
+    assert "Environment=MEMBOT_EMBED_BACKEND=ollama\n" in next(t for p, t in named.items() if p.endswith("membot.service"))
+
+
+def test_a_seat_or_backend_that_is_not_one_is_refused(monkeypatch, capsys):
+    for bad, why in ((["--seat", "Legion Claude"], "<machine>-<model>"), (["--seat", "claude"], "<machine>-<model>"),
+                     (["--seat", "a-b$c"], "<machine>-<model>"), (["--seat", "widget--claude"], "single dashes"),
+                     (["--seat", "widget-claude-"], "single dashes"), (["--seat", "widget-gemma3."], "<machine>-<model>"),
+                     (["--seat", "widget-.claude"], "<machine>-<model>"), (["--seat", "widget-qwen3..8"], "single dashes"),
+                     (["--seat", "legion-claude"], "disagree"), (["--seat", "widgets-claude"], "disagree")):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget", *bad)
+        assert rc == 2 and why in err and not out, bad
+    import pytest
+    with pytest.raises(SystemExit):
+        _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--membot-embed", "gpu")
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget",
+                         "--seat", "widget-qwen3.8-27b", "--membot-embed", "st")
+    assert rc == 0 and "SAGE_SEAT=widget-qwen3.8-27b\n" in out and "MEMBOT_EMBED_BACKEND=st\n" in out, err

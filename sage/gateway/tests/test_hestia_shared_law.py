@@ -340,7 +340,9 @@ def test_a_valid_endpoint_reaches_both_render_and_cutover(tmp_path, monkeypatch,
     monkeypatch.setattr(pwd, "getpwnam", lambda name: namedtuple("Op", "pw_uid pw_gid pw_dir")(21002, 21002, "/home/op"))
     monkeypatch.setattr(ec, "_beat_state", lambda operator, unit: "inactive")
     monkeypatch.setattr(eu, "readiness", lambda lay: lays.append(lay) or [])
-    assert ec.main([*args, "--operator", "fixture-operator", "--grant-moved", "--record-still-in-home"]) == 0
+    # #924: hestia is asked which grants follow the being; here, one would.
+    monkeypatch.setattr(ec, "grant_plan", lambda cmd, member, old, dest, **kw: {"matched": 1, "moved": []})
+    assert ec.main([*args, "--operator", "fixture-operator", "--record-still-in-home"]) == 0
     assert not capsys.readouterr().err
     assert len(lays) == 1 and lays[0]["hestia_endpoint"] == endpoint
     assert f"HESTIA_ENDPOINT={endpoint}\n" in eu.render(lays[0])[lays[0]["env_file"]]
@@ -408,7 +410,8 @@ def test_a_named_endpoint_is_tried_and_the_beings_own_reach_is_said_to_be_unknow
         assert r[eu.ENDPOINT_ANSWERS_ROW]["ok"], r[eu.ENDPOINT_ANSWERS_ROW]
         assert r[eu.GATE_AS_BEING_ROW].get("unknown") and "UNKNOWN  " + eu.GATE_AS_BEING_ROW in said
         assert "ok       " + eu.GATE_AS_BEING_ROW not in said and "All " not in said.splitlines()[-1]
-        assert "1 unknown" in said.splitlines()[-1]                       # other rows block here; it is still counted
+        # not root here, so the home-grant row (asked as the being) is UNKNOWN too; both are counted
+        assert r[eu.HOME_GRANT_ROW].get("unknown") and "2 unknown" in said.splitlines()[-1]
         only = [x for x in eu.readiness(_lay(tmp_path, hestia_socket=sock, hestia_shared=shared,
                                              hestia_endpoint="http://127.0.0.1:1/mcp")) if x["ok"]]
         assert "UNKNOWN, not shown" in eu.describe(only).splitlines()[-1]  # nothing blocked: still not "All reachable"

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import socket
 import stat
 import sys
@@ -46,6 +47,18 @@ BEAT_ARGS = ("--max-steps", "8")
 #: Another machine's measurements are given with --cap; a beat that peaks above MemoryMax is killed by it.
 CAPS = {"sage-heartbeat": (900, 1200), "sage-daemon": (192, 320), "membot": (256, 400)}
 TASKS_MAX = 64
+#: What membot_server.py reads from MEMBOT_EMBED_BACKEND.
+MEMBOT_EMBED = ("auto", "ollama", "st")
+#: The units the being's own runs start inside (the beat's sandbox, the seat runner) get room for a run's threads.
+#: A run shares its unit's task count, and a library that sizes a pool to the machine (OpenBLAS: one thread per
+#: core) went over 64 at `import numpy` on a 32-core host: pthread_create failed and the run died with 139, a
+#: segfault with nothing pointing at the cap (legion on #938, measured 2026-12-04; 512 is what fixed it live).
+TASKS_MAX_RUNS = 512
+RUNS_IN = ("sage-heartbeat",)
+
+
+def tasks_max(unit: str) -> int:
+    return TASKS_MAX_RUNS if unit in RUNS_IN else TASKS_MAX
 
 
 #: What the being's processes create is writable by its own group. Until the record moves into hestia (S2a), a
@@ -57,7 +70,7 @@ UMASK = "0007"
 def _caps(caps: dict, unit: str) -> str:
     high, mx = caps[unit]
     return (f"UMask={UMASK}\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\n"
-            f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={TASKS_MAX}\n")
+            f"MemorySwapMax={64 if mx < 1000 else 256}M\nTasksMax={tasks_max(unit)}\n")
 
 
 def parse_caps(specs: Iterable[str]) -> Dict[str, Tuple[int, int]]:
@@ -81,7 +94,8 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
            model_url: str = "http://127.0.0.1:11434", membot_dir: str = "", machine: str = "",
            seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
            beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "",
-           beat_timeout: str = "", hestia_shared: str = "", hestia_endpoint: str = "") -> dict:
+           beat_timeout: str = "", hestia_shared: str = "", hestia_endpoint: str = "", seat: str = "",
+           membot_embed: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry.
 
     `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
@@ -101,6 +115,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "beat_timeout": beat_timeout or str(BEAT_TIMEOUT_S),
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "hestia_shared": hestia_shared, "hestia_endpoint": hestia_endpoint,
+            "seat": seat, "membot_embed": membot_embed or "auto",
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
@@ -141,6 +156,10 @@ def render(lay: dict) -> Dict[str, str]:
         env.append(f"HESTIA_SHARED_DIR={L['hestia_shared']}")
     if L["speak_socket"] and not L["no_body"]:
         env.append(f"SAGE_SPEAK_SOCKET={L['speak_socket']}")
+    if L["seat"]:
+        # The seat that composes the being's outward acts (being_gate_client.seat_name: pr_attribution and the
+        # seed's "From the seat" header). Unset, both say they do not know (legion on #931).
+        env.append(f"SAGE_SEAT={L['seat']}")
     head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
     u = L["unit_dir"]
@@ -207,6 +226,8 @@ EnvironmentFile={L['env_file']}
 Environment=SAGE_EXPERIENCE_PATH={L['instance']}/experience_buffer_rs.jsonl
 Environment=SAGE_TRUST_PATH={L['instance']}/peer_trust_rs.json
 Environment=SAGE_CHAT_HISTORY_PATH={L['instance']}/chat_history.jsonl
+# The window the beat resolved, so the daemon asks the shared model for the same one (#924).
+Environment=SAGE_NUM_CTX_FILE={L['instance']}/beat_num_ctx
 ExecStart={L['code']}/bin/sage-daemon
 Restart=on-failure
 RestartSec=30
@@ -221,7 +242,7 @@ Description=Memory server for {L['member']} (its own cartridges, in its home)
 Type=simple
 WorkingDirectory={L['membot_dir']}
 EnvironmentFile={L['env_file']}
-Environment=MEMBOT_EMBED_BACKEND=auto
+Environment=MEMBOT_EMBED_BACKEND={L['membot_embed']}
 Environment=MEMBOT_DATA_DIR={L['home']}/membot
 ExecStart={L['membot_dir']}/.venv/bin/python {L['membot_dir']}/membot_server.py --transport http --host 127.0.0.1 --port 8010 --writable --mount {L['member']}
 Restart=on-failure
@@ -245,8 +266,10 @@ RestartSec=5
 WantedBy=default.target
 """
     high, mx = (sum(v[i] for v in L["caps"].values()) + L["caps"]["sage-heartbeat"][i] for i in (0, 1))
+    # The same sum for tasks: each capped unit once, and the beat's caps a second time for the seat runner.
+    tasks = sum(tasks_max(u) for u in L["caps"]) + tasks_max("sage-heartbeat")
     out[L["slice_dropin"]] = (f"# Everything {L['name']} (uid {L['uid']}) runs, together: the sum of its units' caps (SAGE #834).\n"
-                              f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={TASKS_MAX * 4}\n")
+                              f"[Slice]\nMemoryAccounting=yes\nMemoryHigh={high}M\nMemoryMax={mx}M\nTasksMax={tasks}\n")
     return out
 
 
@@ -342,10 +365,7 @@ def readiness(lay: dict) -> List[dict]:
             rows.append({"what": ENDPOINT_ANSWERS_ROW, "where": lay["hestia_endpoint"] + via, "ok": ok, "why": why,
                          "fix": "" if ok else "the URL's path must be the one hestia serves MCP on, and hestia must "
                                               "be listening there (hestia serve --unix for a socket)"})
-            rows.append({"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", "ok": True, "unknown": True,
-                         "why": "not shown by this check: whether hestia knows this uid as the member and answers "
-                                "its gate with that member's policy is only seen when the being acts under its "
-                                "own account (look for a hestia witness naming it after one beat)", "fix": ""})
+            rows.extend(gate_as_being_rows(lay))
     elif lay["hestia_socket"]:
         rows.append({"what": LAW_ROW, "where": "(none given)", "ok": False,
                      "why": "no --hestia-shared: the installed law is inside the operator's hestia home, which this "
@@ -364,6 +384,7 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": WAKE_DOOR_ROW, "where": f"{lay['wake_door']} (for uid {seat}, in the being's group)",
                      "ok": ok, "why": why,
                      "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
+    rows.extend(seat_run_rows(lay))
     if lay["no_body"]:
         # Without a body directory nothing else names a set both sides share: the beat's default is under the
         # being's own home, the waker's under its account's, and events written to one are lost without an
@@ -449,6 +470,178 @@ def hestia_answers(endpoint: str, socket_path: str = "", timeout: float = 3.0) -
     if isinstance(reply.get("result"), dict) and reply["result"].get("protocolVersion"):
         return True, ""
     return False, f"answered, but not as MCP initialize: {text[:120]!r}"
+
+
+# ASKED AS THE BEING, WHEN THIS CHECK CAN BE THE BEING (thor 2026-12-04). thor-being's instance moved to its own
+# home on 12-02 and nobody granted it that path: for two days every memory_read/memory_write in its OWN home was
+# refused mrh.path, and with --gate-only the refusals were not even witnessed, so it read as an outage. Every row
+# here was ok. The being itself suggested the row: after any hestia or unit change, ask the gate, as the being,
+# whether its own instance is admitted. Only root can ask as another uid (the socket knows the caller by its uid),
+# so run as anyone else both rows stay UNKNOWN, as the second one always was.
+# NARROWED TO WHAT IT SHOWS (NOVA on #940): the grant table, read with the gate's own semantics, gives r and w on a
+# file inside the instance. It is not a live act, so it does not show that a memory_read or memory_write will pass
+# every other rule; the beat's own receipts show that.
+HOME_GRANT_ROW = ("its grants give it read and write on files in its own instance "
+                  "(asked as the being; the grant table, not a live act)")
+#: The file the row asks about: a child of the instance, so an exact grant on the directory alone does not pass.
+HOME_PROBE_FILE = "journal.md"
+# Run under the being's uid with the published law importable. The roots come from the gate's own
+# `scope_roots_with_modes` (the helper it publishes for consumers that confine acts the way it does): full grants
+# as rwed, narrowed ones with their modes, each with whether it is recursive. The read-only floor is added as r.
+_SNAPSHOT_PROBE = """
+import json, os, sys, types
+sys.path.insert(0, os.environ["HESTIA_SHARED_DIR"])
+import hestia_gate_mechanism as m
+import hestia_gate_core as core
+s = m._fetch_policy_snapshot_uncached(sys.argv[1], "sage-raising", None, declares_review_door=False, deadline=None)
+if s is None:
+    print("null"); sys.exit(0)
+ws = sys.argv[2]
+pol = types.SimpleNamespace(scope=list(s.get("in_scope") or []),
+                            mode_scope=[tuple(e) for e in (s.get("in_scope_modes") or [])])
+roots = [[r, bool(rec), modes] for r, rec, modes in core.scope_roots_with_modes(pol, ws)]
+roots += [[r, bool(rec), "r"] for r, rec in core._scope_roots_with_reach(list(s.get("in_scope_read") or []), ws)]
+print(json.dumps({"member_id": s.get("member_id"), "source": s.get("source"), "in_scope": s.get("in_scope"),
+                  "in_scope_modes": s.get("in_scope_modes"), "roots": roots}))
+"""
+
+
+def ask_gate_as_being(lay: dict, timeout: float = 30.0) -> Tuple[object, str]:
+    """(snapshot subset with the gate's grant roots, "") fetched the way the being's gate client fetches it, under
+    the being's uid; (None, why) when it cannot be asked or nothing came back. Root only: anyone else would be asking
+    as themselves."""
+    import json
+    import subprocess
+    if os.geteuid() != 0:
+        return None, "not shown by this check: only root can ask hestia as the being's uid; run the check as root"
+    env = [f"HESTIA_SHARED_DIR={lay['hestia_shared']}", f"HESTIA_ENDPOINT={lay['hestia_endpoint']}",
+           "PATH=/usr/bin:/bin", f"HOME={lay['home']}"]
+    if lay["hestia_socket"]:
+        env.append(f"HESTIA_SOCKET={lay['hestia_socket']}")
+    try:
+        r = subprocess.run(["runuser", "-u", lay["name"], "--", "env", "-i", *env, lay["python"], "-c",
+                            _SNAPSHOT_PROBE, lay["member"], lay["instance"]], capture_output=True, text=True,
+                           timeout=timeout, cwd="/")
+    except Exception as e:
+        return None, f"could not run the probe as {lay['name']}: {type(e).__name__}: {e}"
+    try:
+        snap = json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        return None, f"the probe as {lay['name']} printed no snapshot (exit {r.returncode}): {r.stderr.strip()[-300:]}"
+    if snap is None:
+        return None, "hestia returned no policy snapshot to the being's uid (unreachable, or the uid is unknown there)"
+    return snap, ""
+
+
+def held_modes(path: str, roots) -> str:
+    """The grant modes `roots` ([root, recursive, modes] as the gate lists them) give on `path`: a root covers itself,
+    and what lies under it only when recursive. Path components, not string prefixes."""
+    path = os.path.normpath(path)
+    held = set()
+    for root, recursive, modes in roots or []:
+        root = os.path.normpath(root)
+        if path == root or (recursive and path.startswith(root.rstrip("/") + "/")):
+            held |= set(modes)
+    return "".join(m for m in "rwed" if m in held)
+
+
+def gate_as_being_rows(lay: dict, ask=None) -> List[dict]:
+    """GATE_AS_BEING_ROW and HOME_GRANT_ROW, answered by asking as the being when this check can; UNKNOWN when not.
+    The second depends on the first: a policy that is not this member's live one shows nothing about its grants."""
+    uid = lay["uid"]
+    snap, why = (ask or ask_gate_as_being)(lay)
+    if snap is None:
+        unknown = why.startswith("not shown")
+        row = {"ok": unknown, "unknown": unknown, "why": why,
+               "fix": "" if unknown else "hestia's caller map must name this uid as the member (setup_entity_user.sh)"}
+        return [{"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", **row},
+                {"what": HOME_GRANT_ROW, "where": lay["instance"], **row,
+                 "fix": "" if unknown else "answer the row above first"}]
+    member_ok = snap.get("member_id") == lay["member"] and snap.get("source") == "daemon-live"
+    rows = [{"what": GATE_AS_BEING_ROW, "where": f"uid {uid}", "ok": member_ok,
+             "why": "" if member_ok else f"answered as member {snap.get('member_id')!r}, source {snap.get('source')!r}",
+             "fix": "" if member_ok else "hestia's caller map must name this uid as the member"}]
+    target = os.path.join(lay["instance"], HOME_PROBE_FILE)
+    if not member_ok:
+        rows.append({"what": HOME_GRANT_ROW, "where": target, "ok": False,
+                     "why": "not asked: the policy that came back is not this member's live policy (row above)",
+                     "fix": "answer the row above first"})
+        return rows
+    held = held_modes(target, snap.get("roots"))
+    ok = "r" in held and "w" in held
+    rows.append({"what": HOME_GRANT_ROW, "where": target, "ok": ok,
+                 "why": "" if ok else (f"its grants give {held or 'nothing'} there (needs r and w); in_scope "
+                                       f"{snap.get('in_scope')}, narrowed {snap.get('in_scope_modes')}"),
+                 "fix": "" if ok else "the being asks with request_scope and the operator grants it standing, recursive, "
+                                      "rw or more (operator_scope decide --grant --standing --recursive --modes rw); "
+                                      "a reroot only moves grants that already exist"})
+    return rows
+
+
+# CAN ITS OWN FILES BE RUN OUTSIDE THE SANDBOX AT ALL (thor-being 2026-12-05, its own proposal). Its first
+# request_run was allowed by law and came back "no seat conversation is configured on this instance, so there is
+# nobody to hand this to", with every readiness row ok: the being could check its grants but never its services
+# with code. Two halves, each asked the way the act itself goes: the dispatcher hands the file to
+# conversations.seat_conversation (the same function), and the seat runs it through the account's runner socket,
+# refusing outright when none listens (seat_run_requests.seat_route). Nothing here runs anything.
+SEAT_CONV_ROW = "request_run has a seat to hand its files to (a conversation with it that names whom to wake)"
+SEAT_RUNNER_ROW = "its runner accepts a connection (it runs a file the seat approves as its own account; nothing sent)"
+
+
+def runner_listens(sock: str, timeout: float = 2.0) -> Tuple[bool, str]:
+    """(True, "") when something ACCEPTS a connection at `sock`; else (False, why). NOVA on #941: a socket file with
+    the right mode is not a runner; a bound-but-not-listening or stale socket looks the same to stat. Liveness is
+    a connect() that is closed at once with nothing sent: the runner reads end-of-file, answers "not a request",
+    and runs nothing (entity_runner.serve). A connect succeeds while the runner is busy with a run too (its listen
+    backlog), so a busy runner is not reported dead."""
+    try:
+        if not stat.S_ISSOCK(os.stat(sock).st_mode):
+            return False, "it is there but is not a socket"
+    except OSError as e:
+        return False, f"{type(e).__name__}: {e}"
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(timeout)
+    try:
+        c.connect(sock)
+    except OSError as e:
+        return False, (f"nothing accepts a connection there ({type(e).__name__}: {e}): a stale socket, or one bound "
+                       f"and not listening")
+    finally:
+        c.close()
+    return True, ""
+
+
+def seat_run_rows(lay: dict) -> List[dict]:
+    from sage.gateway import conversations as conv
+    from sage.gateway import entity_runner as er
+    rows = []
+    where = os.path.join(lay["instance"], "conversations")
+    try:
+        cid = conv.seat_conversation(Path(lay["instance"]), lay["member"])
+    except OSError as e:
+        rows.append({"what": SEAT_CONV_ROW, "where": where, "ok": True, "unknown": True,
+                     "why": f"not shown by this check: its conversations cannot be read from this account ({e})",
+                     "fix": ""})
+    else:
+        rows.append({"what": SEAT_CONV_ROW, "where": f"{where}/{cid}" if cid else where, "ok": bool(cid),
+                     "why": "" if cid else "no conversation with it has a notify map, so request_run comes back "
+                                           "\"no seat conversation is configured\" and nothing is run",
+                     "fix": "" if cid else "the seat adds notify {<seat>: <its mesh id>} to the meta of a conversation "
+                                           "it shares with the being (the being cannot edit meta)"})
+    sock = er.socket_path(lay["home"])
+    for seat in lay["seat_uids"] or [None]:
+        if seat is None:
+            rows.append({"what": SEAT_RUNNER_ROW, "where": sock, "ok": False,
+                         "why": "no --seat-uid: no seat account is named to run its files",
+                         "fix": "pass --seat-uid for the account the seat runs as"})
+            continue
+        ok, why = ea.can_reach(sock, seat, {lay["uid"]}, os.R_OK | os.W_OK)
+        if ok:
+            ok, why = runner_listens(sock)
+        rows.append({"what": SEAT_RUNNER_ROW, "where": f"{sock} (for uid {seat}, in the being's group)", "ok": ok,
+                     "why": why, "fix": "" if ok else "sage-seat-runner.service in the being's own user manager "
+                                                      "(install starts it); the seat's account in the being's group"})
+    return rows
 
 
 LAW_ROW = "hestia's law (the shared engine its gate client imports)"
@@ -571,6 +764,15 @@ def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
                     help=f"the URL of hestia's endpoint, written to the units as HESTIA_ENDPOINT for hestia's own "
                          f"gate (with --hestia-socket use http://; only its path is used); "
                          f"hestia's default is {HESTIA_ENDPOINT}")
+    ap.add_argument("--machine", default="", metavar="NAME",
+                    help="the machine's fleet name, written to the units as SAGE_MACHINE; the daemon names the being "
+                         "<machine>-being from it (default: machine_config.detect_machine(), never the raw hostname)")
+    ap.add_argument("--seat", default="", metavar="NAME",
+                    help="the seat that composes the being's outward acts, <machine>-<model> (e.g. sprout-claude), "
+                         "written to entity.conf as SAGE_SEAT (default: not set)")
+    ap.add_argument("--membot-embed", default="", choices=("", *MEMBOT_EMBED), metavar="BACKEND",
+                    help=f"the memory server's embedding backend, one of {', '.join(MEMBOT_EMBED)} (default auto; a "
+                         "machine that keeps the being's model pinned in VRAM names ollama, so auto cannot embed beside it)")
     ap.add_argument("--no-body", action="store_true",
                     help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
     ap.add_argument("--pending-events", default="", metavar="PATH",
@@ -629,9 +831,58 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
                         f"a valid port when given, no space and none of {UNIT_SPECIAL}")
         if a.hestia_socket and endpoint.scheme != "http":
             return {}, "refused: --hestia-endpoint must use http:// with --hestia-socket (the Unix transport does not use TLS)"
+    machine, why = machine_name(getattr(a, "machine", ""), getattr(a, "member", ""))
+    if why:
+        return {}, why
+    seat = getattr(a, "seat", "")
+    if seat and not SEAT_RE.match(seat):
+        return {}, (f"refused: --seat {seat!r} must be <machine>-<model>: lowercase letters and digits in parts "
+                    f"joined by single dashes or dots (legion-qwen3.8-27b)")
+    if seat and not seat.startswith(machine + "-"):
+        # A seat copied from another machine's command line would sign every PR attribution with the wrong seat,
+        # and nothing downstream would notice (legion on #945).
+        return {}, (f"refused: --seat {seat!r} and machine {machine!r} disagree: the seat on this machine is "
+                    f"{machine}-<model>")
     return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
             "pending_events": a.pending_events, "beat_timeout": a.beat_timeout,
-            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint}, ""
+            "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint, "machine": machine,
+            "seat": seat, "membot_embed": getattr(a, "membot_embed", "")}, ""
+
+
+MACHINE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+#: <machine>-<model>, by fleet rule. Separator hygiene only: parts of letters and digits joined by single dashes or
+#: dots, none leading or trailing. That it starts "<machine>-" is the prefix check in machine_facts, so a model with
+#: a dot and then a dash (legion-qwen3.8-27b) is a seat (legion on #946).
+SEAT_RE = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)+$")
+
+
+def machine_name(given: str, member: str) -> Tuple[str, str]:
+    """(the fleet name the units write as SAGE_MACHINE, "") or ("", why it is refused).
+
+    The Rust daemon names the being f"{SAGE_MACHINE}-being", and that name is what the mesh roster, the
+    conversations' participants and the dashboard all carry. It used to default to socket.gethostname(): Thor's
+    static hostname is `localhost.localdomain`, so its being came up as `localhost.localdomain-being`, a name
+    nothing else in the fleet knows (dp, 2026-12-03: "the being name should match what it is in the hub mesh").
+    The member id is the being's mesh name, so a member of the form `<machine>-being` names the machine and is the
+    default; a --machine given must agree with it. Any other member falls back to SAGE's own detection (device
+    tree, then hostname patterns), and only then to the hostname, as before."""
+    from_member = member[:-len("-being")] if member.endswith("-being") else ""
+    if given:
+        if from_member and given != from_member:
+            return "", (f"refused: --machine {given!r} and member {member!r} disagree: the daemon would call the "
+                        f"being {given}-being, not {member}")
+        machine = given
+    elif from_member:
+        machine = from_member
+    else:
+        from sage.gateway import machine_config   # stdlib-only; imported here so render/check stay importable alone
+        machine = machine_config.detect_machine()
+        if machine in ("unknown", "custom"):
+            machine = socket.gethostname()
+    if not MACHINE_RE.match(machine):
+        return "", (f"refused: machine name {machine!r} is not a fleet name (lowercase letters, digits and dashes); "
+                    f"give it with --machine")
+    return machine, ""
 
 
 def main(argv=None) -> int:

@@ -20,11 +20,20 @@ IT REFUSES BEFORE CHANGING ANYTHING unless every one of these holds:
   - the account exists, and every readiness line passes except the instance directory, which this creates;
   - no beat is running (the operator's beat unit is inactive);
   - the instance directory is a real directory, and nothing is at its new place;
-  - the operator has said hestia's grant for the being's home names the new place (--grant-moved). On 2026-09-22
-    a move that ran ahead of that grant left the being unable to write its own home;
+  - hestia holds a standing grant of the being's at or under its home, so there is a grant to follow it. Asked of
+    hestia itself, as the operator (its re-root route's dry run, through hestia's tools/operator_scope.py), not
+    taken on the operator's word: on 2026-09-22 a move that ran ahead of the grant left the being unable to write
+    its own home, and on 2026-12-03 the flag that used to stand for this (--grant-moved) was passed without the
+    grant being moved, and the gate refused sprout-being its own files for six hours (#924);
+  - hestia holds no grant of the being's at or under its new place yet. The grant step's undo re-roots
+    everything there back to the old home, so a grant already there would be moved too, even when the
+    cutover fails before its own re-root (NOVA on #928);
   - the operator has said they know the record still lives in the being's directory (--record-still-in-home),
     for as long as the record groups have not moved into hestia. After this step the being's uid can rewrite
     those files; before it, only the gateway's own checks kept them apart.
+
+THE GRANT MOVES WITH THE FILES. Right after the move, one step re-roots the being's standing grants from the old
+path to the new one: one witnessed act in hestia, which undo re-roots back.
 
 IF A STEP FAILS, that step and the steps already done are undone in reverse order, and it says which step
 failed. The old path stays as a link to the new one, so every tool that names the old path keeps working.
@@ -36,6 +45,7 @@ added stays. The unit files written into the being's home stay too; they are ine
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -117,8 +127,119 @@ def wire_operator(lay: dict, old: str, operator: str, operator_ids: str, operato
                      _user(operator, "daemon-reload")]}
 
 
+def reroot_argv(scope_cmd: List[str], member: str, src: str, dst: str, apply: bool, json_out: bool = False,
+                allow_missing: bool = False) -> List[str]:
+    """hestia's tools/operator_scope.py reroot, moving `member`'s standing grants at or under src to dst."""
+    argv = [*scope_cmd, "reroot", "--from", src, "--to", dst, "--member", member,
+            "--reason", f"SAGE #834 cutover: {member}'s home moved from {src} to {dst}"]
+    return argv + (["--apply"] if apply else []) + (["--json"] if json_out else []) + \
+        (["--allow-missing-target"] if allow_missing else [])
+
+
+def grant_step(scope_cmd: List[str], member: str, old: str, dest: str) -> dict:
+    """The being's grants follow its files: re-rooted right after the move, re-rooted back on undo.
+
+    The undo is a fresh re-root of everything of the member's under dest, not a replay of what the forward
+    step moved. It is the exact inverse only because readiness refuses to start while hestia already holds a
+    grant of the member's at or under dest (grant_plan's "at_dest"; NOVA on #928). So whatever is under dest
+    when the undo runs, this cutover put there. When the forward re-root was refused, nothing is under dest
+    and the undo matches nothing, which hestia answers as a no-op."""
+    return {"what": f"move hestia's standing grants of {member} from {old} to {dest}",
+            "do": [reroot_argv(scope_cmd, member, old, dest, apply=True)],
+            "undo": [reroot_argv(scope_cmd, member, dest, old, apply=True)]}
+
+
+def _probe_dir(home: str) -> str:
+    """A directory strictly inside the account's home that exists now, for asking whether hestia can see in."""
+    try:
+        subs = sorted(e.name for e in os.scandir(home) if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return ""
+    for name in [".config", ".local", *subs]:
+        if name in subs:
+            return os.path.join(home, name)
+    return ""
+
+
+def _count(v) -> Optional[int]:
+    """A count from hestia's JSON: a whole number, not a bool, not negative. Absent or null reads as 0; anything
+    else (2.5, true, -1, "two") is None, so the caller refuses instead of reading a wrong count (legion on #936)."""
+    if v is None:
+        return 0
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def grant_plan(scope_cmd: List[str], member: str, old: str, dest: str,
+               run: Callable = subprocess.run, home: str = "", account: str = "") -> dict:
+    """Ask hestia, as the operator, what a re-root of the being's grants would move: {"matched": n, "moved": [...]}
+    or {"error": why}. A dry run: nothing changes. The new place does not exist yet, so the daemon is told that
+    is intended (it refuses a re-root onto a missing directory otherwise).
+
+    Given the account's `home`, a second dry run asks whether hestia's own process can see inside it: the real
+    step has no --allow-missing-target, and hestia checks the target is a directory from ITS process. A daemon
+    started before the operator joined the account's group cannot traverse a 0750 home, would answer "not a
+    directory" there, and the whole cutover would roll back at that step (legion on #928). Then "blind" says so.
+    "probe" names the directory asked about, or is "" when the home held none to ask with.
+
+    The "already under dest" ask (at_dest) is answered once, here at readiness, not again at undo time. A grant
+    under dest made during the cutover itself (an operator approving a scope ask mid-run) would still be swept
+    back to old by an undo. Beats are stopped for the cutover, so that window is small (legion on #928).
+    An answer whose "matched" is not a whole, non-negative number is not a plan: it is an error, like any other (legion on #928)."""
+    if not os.path.isfile(scope_cmd[1]):
+        return {"error": f"{scope_cmd[1]} is not there"}
+    try:
+        r = run(reroot_argv(scope_cmd, member, old, dest, apply=False, json_out=True, allow_missing=True),
+                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"error": f"could not run {scope_cmd[1]}: {e}"}
+    try:
+        ans = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": ((r.stderr or r.stdout or "").strip()[-300:] or f"exit {r.returncode}, no answer")}
+    if ans.get("http") != 200:
+        return {"error": f"hestia answered HTTP {ans.get('http')}: {ans.get('error') or ans}"}
+    matched = _count(ans.get("matched"))
+    if matched is None:
+        return {"error": f"hestia's plan named no count it could be read by: matched={ans.get('matched')!r}"}
+    plan = {"matched": matched, "moved": ans.get("moved") or []}
+    # The undo re-roots everything of the member's under dest back to old. A grant already there (granted
+    # ahead of the move, as --grant-moved once asked operators to do) would be swept to old with it, even on
+    # a refused forward step, so it is asked about here, before anything moves (NOVA on #928). Not knowing
+    # is not "none": an answer that is not a plan stops the cutover too.
+    try:
+        r = run(reroot_argv(scope_cmd, member, dest, old, apply=False, json_out=True, allow_missing=True),
+                capture_output=True, text=True, timeout=60)
+        back = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        back = {}
+    there = _count(back.get("matched")) if isinstance(back, dict) else None
+    if there is None and isinstance(back, dict) and back.get("http") == 200:
+        back = {"error": f"its count was not a whole number: matched={back.get('matched')!r}"}
+    if there is None or back.get("http") != 200:
+        return {"error": f"hestia could not say whether {member} already holds grants under {dest} "
+                         f"({(back.get('error') if isinstance(back, dict) else '') or 'no plan in its answer'})"}
+    if there:
+        plan["at_dest"] = back.get("moved") or [{}] * there
+    if not (home and plan["matched"]):
+        return plan
+    plan["probe"] = probe = _probe_dir(home)
+    if probe:
+        try:
+            r = run(reroot_argv(scope_cmd, member, old, probe, apply=False, json_out=True),
+                    capture_output=True, text=True, timeout=60)
+            seen = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            seen = {}
+        if isinstance(seen, dict) and seen.get("target_exists") is False:
+            plan["blind"] = (f"hestia's daemon cannot see inside {home} (it answered that {probe} is not a directory), "
+                             f"so it would refuse the real re-root onto {dest} and the cutover would roll back. Its "
+                             f"process most likely started before the operator joined {account or 'the account'}'s "
+                             f"group: restart hestia (it is down a few minutes while it replays), then run this again")
+    return plan
+
+
 def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: str = "sage-heartbeat.service",
-          operator_ids: str = "", operator_home: str = "") -> List[dict]:
+          operator_ids: str = "", operator_home: str = "", scope_cmd: Optional[List[str]] = None) -> List[dict]:
     """The cutover as an ordered list. Each step has what it does, the command, and the command that undoes it."""
     name, uid, dest = lay["name"], str(lay["uid"]), lay["instance"]
     back_to = operator_ids or f"{operator}:"       # "name:" is chown's spelling of that account's own primary group
@@ -139,6 +260,7 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
                                                                       ["chmod", "-R", "g+rwX", dest]],
          "undo": [["chown", "-R", back_to, dest]]},
         {"what": "leave the old path as a link to the new one", "do": [["ln", "-s", dest, old]], "undo": [["rm", old]]},
+        *([grant_step(scope_cmd, lay["member"], old, dest)] if scope_cmd else []),
         {"what": f"let {name}'s user manager run without a login", "do": [["loginctl", "enable-linger", name]],
          "undo": [["loginctl", "disable-linger", name]]},
         {"what": f"start the being's own units as {name}",
@@ -151,7 +273,7 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
     return out
 
 
-def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved: bool, record_ack: bool,
+def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict, record_ack: bool,
              undo: bool = False) -> List[str]:
     """Every reason not to start. Empty means go."""
     why = []
@@ -178,8 +300,22 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant_moved
     for r in rows:
         if not r["ok"] and (r["what"] not in made or "no --seat-uid" in r["why"]):
             why.append(f"not reachable by the account: {r['what']} at {r['where']}" + (f" (needs: {r['fix']})" if r["fix"] else ""))
-    if not grant_moved:
-        why.append(f"hestia's grant for the being's home must name {dest} first; say so with --grant-moved")
+    if grant.get("error"):
+        why.append(f"hestia could not say which of {lay['member']}'s grants would follow it to {dest}: {grant['error']} "
+                   f"(it is asked as the operator: run with HESTIA_HOME set to the operator's hestia home, and "
+                   f"--operator-scope naming hestia's tools/operator_scope.py)")
+    elif not grant.get("matched"):
+        why.append(f"hestia holds no standing grant of {lay['member']}'s at or under {old}, so none would follow it "
+                   f"to {dest} and the gate would refuse it its own home. Grant it {old} (recursive) first, e.g. "
+                   f"on its pending scope request with hestia's tools/operator_scope.py decide, then run this again")
+    if grant.get("at_dest"):
+        where = ", ".join(str(m.get("from") or "?") for m in grant["at_dest"])
+        why.append(f"hestia already holds {len(grant['at_dest'])} grant(s) of {lay['member']}'s at or under {dest} "
+                   f"({where}). Undoing the grant step re-roots everything there back to {old}, so a failed "
+                   f"cutover would move these too. Revoke them, or re-root them to {old} yourself with hestia's "
+                   f"tools/operator_scope.py reroot, then run this again")
+    if grant.get("blind"):
+        why.append(grant["blind"])
     if not record_ack:
         why.append("the being's record (receipts, rulings, what it was told) is still in its directory, and after this "
                    "its own uid can rewrite it; say you know with --record-still-in-home, or wait for S2a")
@@ -240,7 +376,10 @@ def main(argv=None) -> int:
                     help="one of the operator's units for the being (repeatable). Name the beat's timer, not the beat "
                          "service: undo starts every unit named here, and starting the service would fire a beat")
     ap.add_argument("--beat-unit", default="sage-heartbeat.service")
-    ap.add_argument("--grant-moved", action="store_true")
+    ap.add_argument("--grant-moved", action="store_true",
+                    help="no longer read: hestia is asked, and the grant is moved as a step (#924)")
+    ap.add_argument("--operator-scope", default="",
+                    help="hestia's tools/operator_scope.py (default: <operator home>/ai-workspace/hestia/tools/...)")
     ap.add_argument("--record-still-in-home", action="store_true")
     ap.add_argument("--undo", action="store_true")
     ap.add_argument("--apply", action="store_true")
@@ -279,9 +418,22 @@ def main(argv=None) -> int:
     lay = eu.layout(acct, a.member, a.model, a.body_dir, a.code, a.hestia_socket, membot_dir=a.membot_dir,
                     seat_uids=[seat_uid, *a.seat_uid], speak_socket=a.speak_socket, **url, **facts)
     op = pwd.getpwnam(a.operator)
-    todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}", op.pw_dir)
+    scope_tool = a.operator_scope or os.path.join(op.pw_dir, "ai-workspace", "hestia", "tools", "operator_scope.py")
+    hestia_home = os.environ.get("HESTIA_HOME") or os.path.join(op.pw_dir, ".hestia")
+    scope_cmd = [sys.executable, scope_tool, "--home", hestia_home]
+    todo = steps(lay, old, a.operator, a.stop, a.beat_unit, f"{op.pw_uid}:{op.pw_gid}", op.pw_dir, scope_cmd)
+    if a.grant_moved:
+        print("--grant-moved is no longer read: hestia is asked which grants follow the being, and they are moved "
+              "as a step (#924).")
+    grant = {"matched": 0}
+    if not a.undo:
+        grant = grant_plan(scope_cmd, a.member, old, lay["instance"], home=lay["home"], account=lay["name"])
+        for m in grant.get("moved") or []:
+            print(f"  hestia would move: {m.get('from')} -> {m.get('to')}")
+        if grant.get("probe") == "":
+            print(f"  not checked whether hestia can see inside {lay['home']}: no directory in it to ask about yet")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
-                   a.grant_moved, a.record_still_in_home, undo=a.undo)
+                   grant, a.record_still_in_home, undo=a.undo)
     order = list(reversed(todo)) if a.undo else todo
     key = "undo" if a.undo else "do"
     print(("Putting the being back:" if a.undo else f"Moving {a.member} onto its account {lay['name']}:"))

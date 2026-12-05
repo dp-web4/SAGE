@@ -146,6 +146,17 @@ def listing(instance: Path) -> list[dict]:
     return out
 
 
+def seat_conversation(instance: Path, member: str) -> Optional[str]:
+    """The conversation `request_run` hands a file to: the first, in listing order, that has the being among its
+    participants and a `notify` map (someone to wake). None means request_run has nowhere to go. ONE definition, used
+    by the dispatcher that hands the request over and by the readiness row that asks whether it can (thor-being
+    2026-12-05: its request_run came back "no seat conversation is configured" while every readiness row was ok)."""
+    for m in listing(instance):
+        if member in (m.get("participants") or []) and (m.get("notify") or {}):
+            return m["id"]
+    return None
+
+
 def witness_path(instance: Path, conv_id: str) -> Path:
     """Where a conversation's high-water witness lives: OUTSIDE the repository.
 

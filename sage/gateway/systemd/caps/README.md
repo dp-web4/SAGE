@@ -17,8 +17,10 @@ most 11 tasks. Daemon 89 MB. Memory server 113 MB. Before #832 a beat peaked at 
   the memory server are small and steady, so they get more relative headroom (about 3×) at little absolute cost.
 - `MemorySwapMax` keeps a capped unit from moving its overage into swap and slowing the whole machine.
 - `TasksMax` counts threads, and every process the beat forks (a run box, a test run, a build) is inside the cap.
-  The 11-task peak was measured on Sprout's 6 cores, with run boxes but no measured pytest or build beat;
-  thread pools grow with cores, so another machine re-measures rather than copying 64.
+  The 11-task peak was measured on Sprout's 6 cores, with run boxes but no measured pytest or build beat.
+  Thread pools grow with cores: on a 32-core host OpenBLAS alone took a run over 64 at `import numpy`, and the run
+  died with 139 (legion, #938). So the beat's cap is 512, room for a run's pools, not its measured peak; the daemon
+  and the memory server keep 64.
 - No `CPUQuota`: a beat spends about 30 s of CPU in 5–20 min of wall time. The model's compute is the model
   server's, which is shared and sits outside these units.
 

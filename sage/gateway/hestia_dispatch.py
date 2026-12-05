@@ -5263,12 +5263,7 @@ class HestiaF1aDispatcher:
 
         # The request goes where the seat already reads and can already answer: its own
         # conversation. No second queue to build, and dp can read it there too.
-        seat_conv = None
-        for m in conv.listing(self.memory_root):
-            parts = m.get("participants") or []
-            if self.member in parts and (m.get("notify") or {}):
-                seat_conv = m["id"]
-                break
+        seat_conv = conv.seat_conversation(self.memory_root, self.member)
         if not seat_conv:
             return ResultEnvelope(ok=False, pending=True, note=(
                 "no seat conversation is configured on this instance, so there is nobody to "

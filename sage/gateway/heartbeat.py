@@ -1619,6 +1619,35 @@ CPT = 2.9
 ANSWER_RESERVE_CAP = 6144
 
 
+# The beat resolves the window (model config, then the being's own `num_ctx` param); the daemon, which shares
+# the model, reads it from here on every request (SAGE_NUM_CTX_FILE). Two different windows on one model make
+# Ollama reload it at every switch: the first beat under the sage-01 account timed out on exactly that (#924).
+NUM_CTX_FILE = "beat_num_ctx"
+
+
+def publish_num_ctx(instance, num_ctx) -> bool:
+    """Write the beat's resolved window to <instance>/beat_num_ctx for the daemon. Atomic, unchanged
+    values are not rewritten, and a failure is reported, never raised: it must not cost a beat."""
+    try:
+        n = int(num_ctx)
+        if n <= 0:
+            return False
+        path = Path(instance) / NUM_CTX_FILE
+        text = f"{n}\n"
+        try:
+            if path.read_text() == text:
+                return True
+        except OSError:
+            pass
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[heartbeat] could not publish num_ctx for the daemon: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
 def window_budget_chars(num_ctx: int, num_predict: int, slack: int = 512, cpt: float = None) -> int:
     """How many prompt chars fit beside a p99 answer. One producer for both fitters.
 
@@ -5980,6 +6009,7 @@ def main(argv=None) -> int:
                                host_session_id, args.temperature, args.max_tokens,
                                gate_only=args.gate_only)
     apply_think_budget(llm, instance)
+    publish_num_ctx(instance, getattr(llm, "num_ctx", None))
 
     # S4 inbound: notices addressed to the being's own hub identity, persisted into its
     # home and pointed at from its hestia inbox by the seat (courier), before the peek.
@@ -6023,7 +6053,7 @@ def main(argv=None) -> int:
     if not args.gate_only:
         try:
             from sage.gateway import forum_replies as _fr
-            forum_replies = _fr.for_beat(instance, workspace, args.member)
+            forum_replies = _fr.for_beat(instance, workspace, args.member, forum_dir=args.forum_dir)
             if forum_replies.get("block"):
                 inbox = inbox + "\n\n" + forum_replies["block"]
         except Exception as _e:
@@ -7482,6 +7512,8 @@ def harness_revision(workspace: str) -> dict:
             return None
 
     head = _git("rev-parse", "HEAD")
+    if head is None and (deployed := deployed_revision(workspace)):
+        return deployed
     # DIRTY ABOUT THE HARNESS, NOT ABOUT THE BEING'S OWN DIARY. The instance directory is
     # TRACKED in this checkout and is written by the running beat — journal, todo,
     # conversations, account — so a plain `status --porcelain` is non-empty every time the
@@ -7549,6 +7581,32 @@ def harness_revision(workspace: str) -> dict:
             "identity": (f"{short}+{digest[:12]}" if digest else short)}
 
 
+def deployed_revision(workspace: str):
+    """The revision of a deployed code copy (deploy_code.sh), or None when `workspace` is not one.
+
+    A being with its own account runs from a root-owned copy of one commit (/opt/sage/current), not
+    a checkout. git cannot read it, so every beat said LIVE TREE UNKNOWN and the record lost which
+    code ran (legion, #932). The copy names its commit in `.deployed-rev`, written by the deploy.
+
+    What this can say is narrower than a checkout's state. The commit is the deploy's word for it;
+    that the files still match it is what `deploy_code.sh --verify` checks, as the operator. What the
+    being's own process can check is that it cannot write that code: a copy it could edit would be
+    its own code, and the alarm says so."""
+    try:
+        sha = (Path(workspace) / ".deployed-rev").read_text().strip()
+    except OSError:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None
+    short = sha[:9]
+    writable = os.access(Path(workspace) / "sage", os.W_OK) or os.access(workspace, os.W_OK)
+    return {"head": sha, "short": short, "branch": "deployed copy", "dirty": None, "dirty_paths": None,
+            "dirty_count": None, "dirty_digest": None, "dirty_excludes": None, "nested_checkouts": None,
+            "main_ref": MAIN_REF, "on_main": None, "ahead_of_main": None,
+            "state": "deployed-writable" if writable else "deployed",
+            "deployed_at": str(Path(workspace).resolve()), "identity": short}
+
+
 MAIN_REF = "origin/main"
 HASH_CHUNK = 1 << 20  # untracked files are hashed whole, read 1 MiB at a time
 
@@ -7595,8 +7653,11 @@ def harness_alarm(rev: dict):
     """The one line an operator sees when the being is running code that is not reviewed main,
     or None when it is. Loud by design: printed to stderr every beat it stays true."""
     st = rev.get("state")
-    if st == "clean":
+    if st in ("clean", "deployed"):
         return None
+    if st == "deployed-writable":
+        return (f"DEPLOYED COPY WRITABLE: running {rev.get('identity')} from {rev.get('deployed_at')}, which this "
+                "process can write, so the code it runs is no longer only what was deployed")
     if st == "dirty":
         paths = ", ".join(rev.get("dirty_paths") or [])
         more = (rev.get("dirty_count") or 0) - len(rev.get("dirty_paths") or [])
