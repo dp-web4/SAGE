@@ -248,13 +248,22 @@ def delivered(turn, killed) -> bool:
 
 
 def for_beat(instance: Path, workspace: Optional[str], member: str,
-             now: Optional[float] = None, fetch: Optional[bool] = None) -> Dict:
+             now: Optional[float] = None, fetch: Optional[bool] = None,
+             forum_dir: Optional[str] = None) -> Dict:
     """{block, offered[], waiting, upstream}: the replies this beat offers. Marks nothing (see
     `acknowledge`). `fetch` defaults to on; SAGE_FORUM_FETCH=0 turns the fetch off (the posts
     `UPSTREAM` already holds are still read)."""
-    if not workspace:
+    # THE FORUM THE ASKS WERE PUBLISHED TO (thor 2026-12-04). The beat hands `forum_dir`: its --forum-dir, the same
+    # value build_client gives make_forum_publisher. Without it this guessed `<workspace>/../shared-context`, which
+    # on a deployed being (/opt/sage/<rev>) is /opt/sage/shared-context, while its asks went to its clone under
+    # ~/ai-workspace: thor-being's first beat with a clone said "no shared-context forum here" beside the forum it
+    # pushes to, and every answer would have stayed unread. One value, not two resolvers (NOVA on #939).
+    if forum_dir:
+        forum = Path(forum_dir)
+    elif not workspace:
         return {"block": "", "offered": [], "waiting": 0, "why": "no workspace"}
-    forum = Path(workspace).resolve().parent / "shared-context" / "forum"
+    else:
+        forum = Path(workspace).resolve().parent / "shared-context" / "forum"
     if not forum.is_dir():
         return {"block": "", "offered": [], "waiting": 0, "why": "no shared-context forum here"}
     if fetch is None:
