@@ -1458,6 +1458,10 @@ def _takes(llm, name: str) -> bool:
         return False
 
 
+ATTEMPT_SERVER_TIMING = ("prompt_eval_cached_count", "prompt_eval_duration", "load_duration",
+                         "eval_duration", "total_duration")
+
+
 def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
     """Return (response, attempt metadata) for ONE provider call, without changing it.
 
@@ -1501,6 +1505,13 @@ def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
         "done_reason": raw.get("done_reason"),
         "prompt_eval_count": raw.get("prompt_eval_count"),
         "eval_count": raw.get("eval_count"),
+        # PROMPT REUSE AND TIME, as the server reports them (SAGE #955). prompt_eval_count INCLUDES cached
+        # tokens, so without these a beat cannot tell a reused prompt from a re-read one (measured on
+        # cbp-being 12-05: an exact repeat reported the same count at 0.03 of the cold time). Ollama
+        # 0.40.19+ reports prompt_eval_cached_count; uncached input = prompt_eval_count - cached. Durations
+        # are nanoseconds, unconverted. Absent stays None (unknown), never 0: an older server or a
+        # transport failure reports nothing, and a 0 here would read as "nothing was reused".
+        **{k: raw.get(k) for k in ATTEMPT_SERVER_TIMING},
         "transport_error": bool(((response or {}).get("content") or "").startswith("[OllamaIRP:")
                                 and not (response or {}).get("tool_calls")),
     }
