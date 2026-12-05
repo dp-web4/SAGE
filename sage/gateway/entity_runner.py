@@ -93,6 +93,27 @@ def child_environment(root: str, gpu: bool, script_dir: str = "") -> dict:
     return env
 
 
+# The kernel's numbers (linux/memfd.h, linux/fcntl.h). A Python built without them -- conda's 3.12 on Legion has no
+# os.memfd_create and no fcntl.F_ADD_SEALS -- runs on a kernel that has the call all the same, so the runner asks
+# libc for it rather than failing every approved run with AttributeError.
+_MFD_CLOEXEC, _MFD_ALLOW_SEALING = 0x0001, 0x0002
+_F_ADD_SEALS, _F_SEAL_SEAL, _F_SEAL_SHRINK, _F_SEAL_GROW, _F_SEAL_WRITE = 1033, 0x0001, 0x0002, 0x0004, 0x0008
+
+
+def _memfd(name: str) -> int:
+    """A sealable in-memory file, close-on-exec: from os where Python has it, else from libc."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    fd = libc.memfd_create(name.encode(), _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, f"memfd_create: {os.strerror(e)}")
+    return fd
+
+
 def sealed_copy(p: Path) -> Optional[tuple]:
     """(fd, sha256) of the file's bytes, read once into an in-memory file that can no longer be changed. None when
     the file is larger than MAX_SCRIPT."""
@@ -100,12 +121,12 @@ def sealed_copy(p: Path) -> Optional[tuple]:
         data = f.read(MAX_SCRIPT + 1)
     if len(data) > MAX_SCRIPT:
         return None
-    fd = os.memfd_create("approved", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    fd = _memfd("approved")
     try:
         os.write(fd, data)
         import fcntl
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
-                    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", _F_ADD_SEALS),
+                    _F_SEAL_WRITE | _F_SEAL_SHRINK | _F_SEAL_GROW | _F_SEAL_SEAL)
     except BaseException:
         os.close(fd)
         raise

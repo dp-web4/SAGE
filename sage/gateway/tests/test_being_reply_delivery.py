@@ -434,6 +434,31 @@ def test_the_beat_shows_a_new_ruling_verbatim_once():
     assert appeals_block(old, {}) == ("", {}), "a daemon without the tool renders nothing"
 
 
+def test_a_beat_that_cannot_read_its_appeals_does_not_make_old_rulings_new():
+    """cbp-being 2026-12-04/05, 3 of 3: one beat with the daemon unreachable recorded no
+    ruled_seen, so the next beat showed all 20 old rulings as new (14,617 chars) and both act
+    phases lost their window. The seen set has to survive the beat that could not read."""
+    from sage.gateway.heartbeat import appeals_block
+    rows = {"appeals": [
+        {"deny_hash": "c29e24e65f21aaaa", "status": "ruled",
+         "ruling": {"verdict": "deny stands", "adjudicator": "claude-code", "ruled_at": "2026-09-16T04:38:30Z",
+                    "rationale": "Deny stands. The path does not exist."}}]}
+    ok = SimpleNamespace(_call=lambda name, args: rows)
+    _, rec1 = appeals_block(ok, {})
+
+    def down(name, args):
+        raise RuntimeError("daemon unreachable")
+    _, rec_err = appeals_block(SimpleNamespace(_call=down), {"appeals": rec1})
+    assert rec_err["error"] == "RuntimeError" and rec_err["ruled_seen"] == ["c29e24e65f21aaaa"]
+    text, rec3 = appeals_block(ok, {"appeals": rec_err})
+    assert "RULED since your last beat" not in text and "No new rulings" in text
+    assert rec3["new_this_beat"] == []
+    old = SimpleNamespace(_call=lambda name, args: {"_hestia_error": {"code": "unknown_tool"}})
+    _, rec_old = appeals_block(old, {"appeals": rec1})
+    text4, _ = appeals_block(ok, {"appeals": rec_old})
+    assert "RULED since your last beat" not in text4, "a hestia error row carries the seen set too"
+
+
 def test_an_appeal_rulers_reason_reaches_the_being_whole():
     from sage.gateway.heartbeat import appeals_block, RULER_NOTE_MAX
 

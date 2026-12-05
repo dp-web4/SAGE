@@ -497,10 +497,18 @@ s = m._fetch_policy_snapshot_uncached(sys.argv[1], "sage-raising", None, declare
 if s is None:
     print("null"); sys.exit(0)
 ws = sys.argv[2]
-pol = types.SimpleNamespace(scope=list(s.get("in_scope") or []),
-                            mode_scope=[tuple(e) for e in (s.get("in_scope_modes") or [])])
+# THE GATE'S OWN PARSERS, the way it builds its policy from this snapshot (hestia_gate_core: scope from
+# _parse_scope_entries, mode_scope from _parse_mode_scope). in_scope_modes arrives as [{"entry", "modes"}, ...];
+# tuple() of such a dict is its KEYS, which read every narrowed grant as entry "entry", modes "modes" (thor 12-05:
+# the first narrowed grant, a read-only one on the law copy, would have been invisible to this row).
+def parse(raw):
+    try:
+        return tuple(core._parse_scope_entries(raw)) if isinstance(raw, list) else ()
+    except Exception:
+        return ()
+pol = types.SimpleNamespace(scope=parse(s.get("in_scope")), mode_scope=core._parse_mode_scope(s.get("in_scope_modes")))
 roots = [[r, bool(rec), modes] for r, rec, modes in core.scope_roots_with_modes(pol, ws)]
-roots += [[r, bool(rec), "r"] for r, rec in core._scope_roots_with_reach(list(s.get("in_scope_read") or []), ws)]
+roots += [[r, bool(rec), "r"] for r, rec in core._scope_roots_with_reach(list(parse(s.get("in_scope_read"))), ws)]
 print(json.dumps({"member_id": s.get("member_id"), "source": s.get("source"), "in_scope": s.get("in_scope"),
                   "in_scope_modes": s.get("in_scope_modes"), "roots": roots}))
 """
@@ -536,10 +544,12 @@ def ask_gate_as_being(lay: dict, timeout: float = 30.0) -> Tuple[object, str]:
 def held_modes(path: str, roots) -> str:
     """The grant modes `roots` ([root, recursive, modes] as the gate lists them) give on `path`: a root covers itself,
     and what lies under it only when recursive. Path components, not string prefixes."""
-    path = os.path.normpath(path)
+    # REAL PATHS, as the gate compares them: it resolves a grant's root (the law copy's `current` is a link into
+    # shared/builds/<hash>, and the root arrives resolved) and the act's path alike.
+    path = os.path.realpath(path)
     held = set()
     for root, recursive, modes in roots or []:
-        root = os.path.normpath(root)
+        root = os.path.realpath(root)
         if path == root or (recursive and path.startswith(root.rstrip("/") + "/")):
             held |= set(modes)
     return "".join(m for m in "rwed" if m in held)
