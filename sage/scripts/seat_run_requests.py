@@ -330,7 +330,14 @@ WHERE_GPU = "with the GPU visible to it"
 # 2026-10-17 (seq 1100-1101): nvvidconv under the hidden GPU failed "no CUDA-capable device is
 # detected" after Argus had opened sensor 0, the receipt carried no clause, and the cause read
 # as the hardware's. So the NVMM-path elements count as naming a GPU stack.
-_GPU_WORDS = re.compile(r"cuda|torch|tensorflow|\bjax\b|cupy|\bgpu\b|nvidia|tensorrt"
+# A FRAMEWORK NAME IS NOT AN ASK FOR THE DEVICE. Measured on cbp-being 2026-12-06 (seq 20034-20037):
+# a torch script that never names cuda (CPU tensors only) stopped on `NameError: name 'a2'` at its
+# own line 73; the receipt opened with the hidden-GPU clause because the file says `import torch`,
+# and the being's say, journal, todo and remember all recorded "CUDA_VISIBLE_DEVICES was empty, so
+# training never ran; rerun with CUDA_VISIBLE_DEVICES=0". Same as 12-02 seq 19211 (torch, todo
+# "--cuda flag"). torch, tensorflow and jax fall back to the CPU under hidden devices; only code
+# that names the device ("cuda", .cuda(), device="cuda") or a GPU-only stack (cupy, tensorrt) stops.
+_GPU_WORDS = re.compile(r"cuda|cupy|\bgpu\b|nvidia|tensorrt"
                         r"|nvvidconv|nvjpegenc|nvv4l2|nvarguscamerasrc|nvbufsurf|memory:NVMM", re.I)
 
 
