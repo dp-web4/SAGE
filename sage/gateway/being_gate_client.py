@@ -1729,6 +1729,11 @@ RUN_FSIZE_BYTES = 512 << 20           # any one file the run writes, its output 
 # it lacked a root entry, that a user it wanted existed at 65534, then that none did, and asked for
 # write access to the account list over and over. These three are world-readable on every seat and
 # hold no secret (passwords live in /etc/shadow, which stays out). -try: a seat without one mounts none.
+#: SAGE #915: the seat's start-up hook for bwrap runs (run_hook/sitecustomize.py) and where the box
+#: sees it. Read-only; first on the run's PYTHONPATH.
+RUN_HOOK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_hook")
+RUN_HOOK_MOUNT = "/sage-run-hook"
+
 RUN_ETC_BINDS = (" --ro-bind-try /etc/matplotlibrc /etc/matplotlibrc"
                  " --ro-bind-try /etc/passwd /etc/passwd --ro-bind-try /etc/group /etc/group"
                  " --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf")
@@ -2439,7 +2444,12 @@ def run_command(args: dict, ctx: Optional[dict] = None) -> str:
         import shlex as _shlex
         q = _shlex.quote(_wt)
         wt_bind = f" --ro-bind {q} {q}"
-        wt_env = f" --setenv PYTHONPATH {q}"
+    # THE SHAPE LINE (SAGE #915): run_hook/sitecustomize.py, read-only at RUN_HOOK_MOUNT and first
+    # on PYTHONPATH, prints the shapes of the names on the failing line of the run's own file
+    # before an uncaught exception's traceback. Shapes and dtypes only, never values. It is the
+    # seat's code, not the being's: the law judged the being's bytes, and those run unchanged.
+    wt_bind += f" --ro-bind-try {shlex.quote(RUN_HOOK_DIR)} {RUN_HOOK_MOUNT}"
+    wt_env = f" --setenv PYTHONPATH {RUN_HOOK_MOUNT}" + (f":{shlex.quote(_wt)}" if _wt else "")
     # THE BEING'S GRANTS, AT THEIR OWN PATHS, AS THE POLICY HOLDS THEM (run_grant_mounts): the
     # bind type is the grant's mode. After the worktree, so a grant covering it gives the run
     # the reach memory_write has there. The home is masked last, so no grant can show it, and a
