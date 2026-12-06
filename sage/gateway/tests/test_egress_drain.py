@@ -401,3 +401,45 @@ def test_a_routed_review_request_is_forwarded_in_the_hub_vocabulary():
     for k in ("review_request", "coordination", "review_done", "reply"):
         ed._forward({"forward_on": "peer", "kind": k, "pointer_uri": "https://x/1"}, sender=sender)
     assert sent == ["pr_review_request", "coordination", "review_done", "reply"], sent
+
+
+def test_a_hung_send_is_a_failed_row_and_the_rows_behind_it_still_go():
+    """cbp 2026-12-06: hub-notify hung past its 60 s timeout and TimeoutExpired escaped
+    drain_once. No mark_failed was sent, so `attempts` never rose, max_attempts never fired, the
+    author was never told, and the same row was re-sent (and hung) on 105 consecutive beats.
+    Through the real _forward path, a hung send must be reported as that row's failure, and the
+    next row in the same pass must still be sent."""
+    import subprocess, tempfile
+    from sage.gateway import egress_drain as ed
+    home = _home_with({SEAT_ENV: "seat-lct", BEING_ENV: "being-lct"})
+    fake_notify = os.path.join(tempfile.mkdtemp(prefix="notify-"), "hub-notify.sh")
+    with open(fake_notify, "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(fake_notify, 0o755)
+    sent = []
+    class P:
+        returncode = 0; stdout = "[hub-notify] -> peer kind=coordination ledger=43 hash=h"; stderr = ""
+    real_run = ed.subprocess.run
+    def fake_run(argv, **kw):
+        if argv and argv[0] == fake_notify:
+            sent.append(argv[3])
+            if argv[3].endswith("hung.md"):
+                raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return P()
+        return real_run(argv, **kw)
+    old_notify = ed.HUB_NOTIFY
+    ed.HUB_NOTIFY = fake_notify; ed.subprocess.run = fake_run
+    try:
+        with _SwapHome(home):
+            hung = dict(ROW, id=8, from_plugin="cbp-being", transport=None, pointer_uri="shared-context/escalations/hung.md")
+            fine = dict(ROW, id=9, from_plugin="cbp-being", transport=None, pointer_uri="shared-context/forum/fine.md")
+            m = FakeMcp(pending=[hung, fine])
+            r = drain_once(plugin_id="cbp-being", mcp=m, log=lambda *_: None)
+    finally:
+        ed.HUB_NOTIFY = old_notify; ed.subprocess.run = real_run
+    assert r["error"] is None, r
+    assert r["failed"] == 1 and r["forwarded"] == 1, r
+    assert sent == ["shared-context/escalations/hung.md", "shared-context/forum/fine.md"], sent
+    failed = [a for n, a in m.calls if "mark_failed" in a]
+    assert failed and failed[0]["mark_failed"] == 8 and "60 s" in failed[0]["reason"], failed
+    assert [a["mark_forwarded"] for n, a in m.calls if "mark_forwarded" in a] == [9]

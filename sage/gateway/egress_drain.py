@@ -217,7 +217,19 @@ def _forward(row: Dict[str, Any], sender=None, plugin_id: str = "sprout-being",
         return False, "no hub identity file to sign with on this host"
     env = _clean_env()
     env["HUB_MESH_ENV"] = env_file
-    p = subprocess.run([HUB_NOTIFY, str(to), str(kind), str(ptr)], capture_output=True, text=True, timeout=60, env=env)
+    # A HUNG SEND IS A FAILED ROW, NOT A FAILED PASS (cbp 2026-12-06). An uncaught
+    # TimeoutExpired left drain_once by exception: no mark_failed, so `attempts` never rose and
+    # max_attempts never fired, the beat recorded only `egress: {error: TimeoutExpired}`, and
+    # every row behind it in the pass went unsent. One cbp-being escalation row was re-sent
+    # (and timed out, 60 s each) on 105 consecutive beats from 05:25Z. Reporting it as a send
+    # failure lets the daemon count it, bound it and tell the author. If the hub did accept the
+    # row before the timeout, the retry can duplicate it, which the old loop did every beat.
+    try:
+        p = subprocess.run([HUB_NOTIFY, str(to), str(kind), str(ptr)], capture_output=True, text=True, timeout=60, env=env)
+    except subprocess.TimeoutExpired:
+        return False, f"signed_as={signed_as} hub-notify did not finish within 60 s (no hub answer; the hub may or may not have taken it)"
+    except OSError as e:
+        return False, f"signed_as={signed_as} hub-notify could not be started: {type(e).__name__}: {e}"
     # stderr FIRST, stdout LAST: only the tail is kept, and the receipt is hub-notify's stdout
     # success line ("[hub-notify] -> peer (lct) kind=… ledger=N …"). With stdout first, its stderr
     # notes ("resolved 'legion-being' via hub roster …") pushed that line out of the tail, and every
