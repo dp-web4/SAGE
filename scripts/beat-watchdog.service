@@ -12,5 +12,7 @@ Type=oneshot
 # Unset SAGE_INSTANCE is a failed unit, never a guess.
 ExecStart=/bin/bash %h/ai-workspace/SAGE/scripts/beat_watchdog.sh
 # exit 3 = the watchdog had to intervene. That is a fault and must show as a failed unit.
-TimeoutStartSec=120
+# Above the script's whole budget (SAGE_WATCHDOG_BUDGET_S, 360 s by default), so the unit can never end a run
+# between the probe that finds the model silent and the restart it calls for (Nova, HOLD on #962).
+TimeoutStartSec=420
 Nice=15
