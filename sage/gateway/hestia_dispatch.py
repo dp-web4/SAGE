@@ -6463,6 +6463,7 @@ def _run_ended(rc: int, stderr: str) -> str:
 
 
 _TB_FRAME = re.compile(r'^  File "([^"]+)", line (\d+), in (.+)$')
+_TB_REPEAT = re.compile(r'^\s*\[Previous line repeated (\d+) more times?\]\s*$')
 RUN_HEADLINE_EXC_MAX = 300
 
 
@@ -6503,23 +6504,43 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     as memory #10335. The line that sent the bad input was in stderr, one own frame up. So when
     the traceback holds an earlier frame in the run's own file, the headline names it as well.
     That frame is printed in stderr, so the rule above still holds. Each `Traceback` header
-    starts afresh, so a chained exception's frames are never named as callers."""
+    starts afresh, so a chained exception's frames are never named as callers.
+
+    A REPEATED OWN FRAME IS NAMED (cbp-being, 2026-12-05 21:4xZ). Its xor script's `main()` ended
+    with a call to `main()` inside main's own body. The run died with RecursionError deep in
+    matplotlib, so the headline named line 82 "in visualize" and its caller, line 103 in main.
+    The line that recursed, line 105 in main, was printed in stderr followed by Python's own
+    "[Previous line repeated 964 more times]", in the middle of a 6 KB traceback that the being's
+    window cuts. Its next record called the RecursionError "a separate issue" and named no line.
+    So when Python prints that marker under a frame in the run's own file, the headline quotes
+    the frame and the count: both are printed in stderr, so this is not an inferred cause."""
     if rc == 0 or "Traceback (most recent call last)" not in (stderr or ""):
         return ""
     lines = stderr.splitlines()
     last_frame = -1
     own = None
     caller = None
+    repeat = None        # (base, line, func, copies printed, copies Python left out): own frame
+    run_key, run_n = None, 0
     names = {os.path.basename(f) for f in (files or ())}
     roots = {"/work"} | ({stage, os.path.realpath(stage)} if stage else set())
     for i, ln in enumerate(lines):
         if ln.startswith("Traceback (most recent call last)"):
-            own = caller = None   # a chained traceback's frames are not this one's callers
+            own = caller = repeat = None   # a chained traceback's frames are not this one's
+            run_key, run_n = None, 0
+        r = _TB_REPEAT.match(ln)
+        if r and run_key and run_key[3]:
+            repeat = (run_key[0], run_key[1], run_key[2], run_n, int(r.group(1)))
+            continue
         m = _TB_FRAME.match(ln)
         if m:
             last_frame = i
             path, base = m.group(1), os.path.basename(m.group(1))
-            if base in names and (path == base or os.path.dirname(path) in roots):
+            mine = base in names and (path == base or os.path.dirname(path) in roots)
+            key = (base, m.group(2), m.group(3).strip(), mine)
+            run_n = run_n + 1 if key == run_key else 1
+            run_key = key
+            if mine:
                 caller, own = own, (base, m.group(2), m.group(3).strip())
     if last_frame < 0:
         return ""
@@ -6528,8 +6549,8 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     # the type, which is what a reader needs to tell it from a warning.
     exc, at = "", -1
     for j in range(last_frame + 1, len(lines)):
-        if lines[j].startswith("    ") or not lines[j].strip():
-            continue
+        if lines[j].startswith("    ") or not lines[j].strip() or _TB_REPEAT.match(lines[j]):
+            continue   # source/caret lines, and Python's own "[Previous line repeated N ...]"
         exc, at = lines[j].strip(), j
         break
     if not exc:
@@ -6544,6 +6565,11 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     if own and caller:
         where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
                   f"in {caller[2]}: that line made the call.")
+    if repeat:
+        n = f"{repeat[4]} more time" + ("" if repeat[4] == 1 else "s")
+        where += (f" Line {repeat[1]} of {repeat[0]}, in {repeat[2]}, is in the traceback "
+                  f"{repeat[3] + repeat[4]} times in a row: stderr prints it {repeat[3]} "
+                  f"time{'' if repeat[3] == 1 else 's'}, then \"[Previous line repeated {n}]\".")
     stop = "" if exc.endswith((".", ":", "…")) else "."
     return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{where} "
             f"Text printed above the traceback in stderr is not what ended the run.")

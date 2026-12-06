@@ -178,3 +178,52 @@ def test_a_chained_tracebacks_frames_are_not_callers():
            '  File "/work/a.py", line 4, in <module>\n    raise KeyError("k")\nKeyError: \'k\'')
     h = _run_headline(1, err, ["a.py"])
     assert "line 4 of a.py" in h and "made the call" not in h and "line 2" not in h, h
+
+
+# cbp-being, 2026-12-05 21:34Z: `main()` called itself as the last line of its own body. The
+# RecursionError hit inside matplotlib, so the last own frame was a plotting line; the line that
+# recursed sat mid-traceback under Python's "[Previous line repeated N more times]".
+_RECURSE_TB = ('Fontconfig error: Cannot load default config file: No such file: (null)\n'
+               'Traceback (most recent call last):\n'
+               '  File "/work/xor.py", line 108, in <module>\n    main()\n'
+               + '  File "/work/xor.py", line 105, in main\n    main()\n' * 3
+               + '  [Previous line repeated 964 more times]\n'
+               '  File "/work/xor.py", line 103, in main\n    visualize(X, y, w, b)\n'
+               '  File "/work/xor.py", line 82, in visualize\n    plt.colorbar(s)\n'
+               f'  File "{_LIB_MOD}", line 1771, in __init__\n    super().__init__(*args)\n'
+               'RecursionError: maximum recursion depth exceeded\n')
+
+
+def test_a_repeated_own_frame_is_named_with_its_count():
+    h = _run_headline(1, _RECURSE_TB, ["xor.py"])
+    assert "RecursionError: maximum recursion depth exceeded" in h, h
+    assert "line 82 of xor.py, in visualize" in h, h            # what raised is still said
+    assert ("Line 105 of xor.py, in main, is in the traceback 967 times in a row: stderr prints "
+            'it 3 times, then "[Previous line repeated 964 more times]".') in h, h
+    assert len(h) < HEADLINE_KEEP_MAX
+
+
+def test_a_repeated_library_frame_is_not_named():
+    err = _RECURSE_TB.replace("/work/xor.py\", line 105", f"{_LIB_MOD}\", line 105")
+    h = _run_headline(1, err, ["xor.py"])
+    assert "RecursionError" in h and "in a row" not in h and "line 105" not in h, h
+
+
+def test_a_real_recursion_quotes_the_exception_not_the_repeat_marker():
+    """When the recursing frame is the last one printed, Python's marker is the first line after
+    it that is not source: it must not be quoted as the exception."""
+    d = tempfile.mkdtemp(prefix="run-headline-")
+    open(os.path.join(d, "rec.py"), "w").write("def main():\n    main()\n\nmain()\n")
+    r = subprocess.run([sys.executable, "rec.py"], cwd=d, capture_output=True, text=True)
+    h = _run_headline(r.returncode, r.stderr, ["rec.py"], stage=d)
+    assert "ends with: RecursionError: maximum recursion depth exceeded" in h, h
+    assert "Line 2 of rec.py, in main, is in the traceback" in h, h
+    assert "ends with: [Previous" not in h, h
+
+
+def test_one_omitted_copy_is_said_in_the_singular():
+    err = ('Traceback (most recent call last):\n  File "/work/a.py", line 9, in <module>\n'
+           '    f()\n' + '  File "/work/a.py", line 2, in f\n    f()\n' * 3
+           + '  [Previous line repeated 1 more time]\nRecursionError: x\n')
+    h = _run_headline(1, err, ["a.py"])
+    assert 'is in the traceback 4 times in a row' in h and 'repeated 1 more time]"' in h, h
