@@ -2748,6 +2748,38 @@ class HestiaF1aDispatcher:
     # 13.4k tokens of a 24.5k window: a query searches, an idx reads one result in full.
     _PASSAGE_MAX = 6000
 
+    # MEMBOT'S COVERAGE LINE (Waving Cat, 2026-12-05, answering dp's 12-03 ask). Every search
+    # reply may open with one machine-readable line, the prose unchanged beneath it:
+    #   MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"x",
+    #                "searched":4213,"returned":3,"ms":41,"results":[{"id":912,...}]}
+    # `status` is an enum (ok, no_match, no_visible_match, not_mounted, empty_cart, bad_query,
+    # busy, error, and since 12-06 stale_mount); `looked: false` means NOTHING WAS SEARCHED;
+    # `searched: null` means "looked, cannot say how many", never 0. Two reasons to read it here rather than pass it on:
+    # recall pastes the reply into the being's context verbatim, so the being would read a
+    # line of JSON; and it is the first reply shape that says "didn't look" as a field instead
+    # of a sentence we have to recognise (9-08: an unnoticed mount failure lost 223 memories).
+    # A reply without the line (an older membot) is returned unchanged.
+    _MEMBOT_META = "MEMBOT-META"
+    #: looked:true statuses that mean the whole mounted cartridge was searched as it is on disk.
+    _MEMBOT_CLEAN = frozenset({"ok", "no_match", "no_visible_match"})
+
+    @classmethod
+    def _split_membot_meta(cls, reply: str):
+        """(meta dict or None, the reply without its MEMBOT-META line). raw_decode, not one
+        line: the JSON may be wrapped. A marker whose JSON does not parse is still stripped,
+        since that line is never memory content, and meta is then None."""
+        text = reply or ""
+        if not text.startswith(cls._MEMBOT_META):
+            return None, text
+        start = len(cls._MEMBOT_META)
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        try:
+            meta, end = json.JSONDecoder().raw_decode(text, start)
+        except ValueError:
+            return None, text.partition("\n")[2].lstrip("\n")
+        return (meta if isinstance(meta, dict) else None), text[end:].lstrip("\r\n")
+
     def _do_recall(self, intent: BeingIntent) -> ResultEnvelope:
         raw_idx = intent.args.get("idx", intent.args.get("index"))
         if raw_idx is not None and str(raw_idx).strip():
@@ -2772,16 +2804,48 @@ class HestiaF1aDispatcher:
         except Exception as e:                      # never let the home search take recall down
             home = f"(home search failed: {type(e).__name__})"
         try:
-            lt = self._membot_call("memory_search", {"query": q, "top_k": max(1, min(k, 20))})
-            if self._NOT_MOUNTED in lt:
+            meta, lt = self._split_membot_meta(
+                self._membot_call("memory_search", {"query": q, "top_k": max(1, min(k, 20))}))
+            status = str((meta or {}).get("status") or "")
+            if status == "not_mounted" or self._NOT_MOUNTED in lt:
                 # "no cartridge" is not "nothing remembered": reporting this as an empty
                 # result would teach the being its past is gone when the store is merely
                 # unreachable. Say it was not searched, and say it in the answer text,
                 # since home_recall may still have matched and carried ok=True.
                 lt = ("(long-term memory NOT searched: membot has no cartridge mounted for "
                       f"{self.membot_cartridge!r}. This is not an empty past.)")
+            elif meta is not None and meta.get("looked") is False:
+                # Membot says in a field that it did not look (empty_cart, bad_query, busy,
+                # error). Same rule as above: not searched is never an empty past.
+                why = {"busy": "membot was busy; this is temporary, so recall again",
+                       "empty_cart": "the cartridge holds nothing searchable yet",
+                       "bad_query": "membot refused the query before searching"}.get(
+                           status, f"membot answered {status or 'without a status'}")
+                note = str(meta.get("note") or "").strip()
+                lt = (f"(long-term memory NOT searched: {why}"
+                      + (f" ({note[:160]})" if note else "") + ". This is not an empty past.)")
+            elif lt and lt.strip():
+                searched = (meta or {}).get("searched")
+                head = ("From long-term memory "
+                        f"({searched} memories searched):" if isinstance(searched, int)
+                        and not isinstance(searched, bool) else "From long-term memory:")
+                # LOOKED IS NECESSARY, NOT SUFFICIENT (Waving Cat, 12-06). `stale_mount` carries
+                # looked:true: it searched, but the mounted view is behind the file on disk
+                # (another process, a sync, a second seat wrote it), so the answer may be
+                # incomplete. Only the statuses that mean "a full search" read as clean; any
+                # other looked:true status, including ones added after this was written, is
+                # shown with a caveat rather than as the whole of what is remembered. Not
+                # remounted here: a remount reloads from disk and would drop unsaved stores.
+                if meta is not None and status not in self._MEMBOT_CLEAN:
+                    if status == "stale_mount":
+                        why = ("searched, but this view of long-term memory is behind what is on "
+                               "disk, so newer memories may be missing")
+                    else:
+                        why = f"membot answered {status or 'without a status'}, so this may be incomplete"
+                    head = head[:-1] + f" ({why}):"
+                lt = head + "\n" + lt
             else:
-                lt = "From long-term memory:\n" + lt if lt and lt.strip() else ""
+                lt = ""
         except Exception as e:
             lt = f"(long-term memory unreachable: {type(e).__name__})"
             if not home:
