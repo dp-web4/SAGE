@@ -3375,6 +3375,15 @@ def _own_running_claims(instance: Path, member: str, stamp: str, most: int = 3) 
 # listed, and the log itself is never changed.
 TODO_WINDOW_H = 48
 TODO_SHOWN = 15
+# ONE ITEM CANNOT TAKE THE WINDOW. Measured on cbp-being 2026-11-30: a 21:01Z todo item was its
+# reasoning pasted whole (6,031 chars, "The correct formula is ... I think the correct formula is ...
+# Let me just try it."), shown in full every beat. The todo section went from ~2.3k to 8.1k chars,
+# explore's prompt came within ~200 tokens of its 20,480 window, and over 140 beats explore averaged
+# 2.76 steps when that item was shown (n=41, two beats with ZERO steps: preflight window_full) against
+# 7.09 when it was not (n=99). In the zero-step beat the being was asked to edit and run a script and
+# could only answer from reflect, with a prediction. A shown item is cut at TODO_ITEM_SHOWN chars and
+# says so, with the `all:` line that closes it (a done line copied from the cut text would not match).
+TODO_ITEM_SHOWN = 300
 _BLOCK = re.compile(r"^\s*(20\d\d-\d\d-\d\d)[ T](\d\d:\d\d)")
 # A SECTION HEADER IN THE SHAPES THE BEING WRITES IT (#779). Measured on mcnugget-being's todo.md 2026-11-18:
 # `## done`, `## added`, `## still open`, `**done:**` and `**still open:**` all occur, and none matched the
@@ -3659,6 +3668,24 @@ def _parse_todo(text: str, closures: Optional[list] = None) -> dict:
     return items
 
 
+def _todo_close_phrase(text: str) -> str:
+    """The `all:` phrase that closes this item: its opening words, stopped before the first bracket,
+    comma or dash (todo_membot.close_all reads those as the start of a note, or as a second phrase)."""
+    head = re.split(r"[(\[,]|\s[—–-]\s", text, maxsplit=1)[0]
+    return " ".join(head.split()[:8])
+
+
+def _todo_item_shown(text: str) -> str:
+    """An open item as the window shows it: whole up to TODO_ITEM_SHOWN chars, else cut, with the
+    count of what was cut and the done line that closes it (see TODO_ITEM_SHOWN)."""
+    if len(text) <= TODO_ITEM_SHOWN:
+        return text
+    phrase = _todo_close_phrase(text)
+    close = (f" To close it, write the done item `all: {phrase}`." if len(phrase) >= 4 else "")
+    return (f"{text[:TODO_ITEM_SHOWN].rstrip()} [… {len(text) - TODO_ITEM_SHOWN} more chars of this item "
+            f"not shown; memory_read todo.md has it whole.{close}]")
+
+
 def todo_view(instance: Path, now=None, scope_snap=None) -> str:
     """The todo section of the window: what is still open, from the whole log.
 
@@ -3679,7 +3706,7 @@ def todo_view(instance: Path, now=None, scope_snap=None) -> str:
     groups = _tm.group(rec)
     lines = [f"## todo.md: still open ({len(rec)})"]
     for t, s, n, k in groups[:TODO_SHOWN]:
-        lines.append(f"- [ ] {t}" + (f" (since {s:%Y-%m-%d %H:%M} UTC)" if s else "")
+        lines.append(f"- [ ] {_todo_item_shown(t)}" + (f" (since {s:%Y-%m-%d %H:%M} UTC)" if s else "")
                      # neutral: the shown item is the newest; the others are not claimed to share its state
                      + (f" — {n} open items mention {k}; this is the newest of them" if n > 1 else ""))
         live = _tm.scope_status_note(t, scope_snap)
