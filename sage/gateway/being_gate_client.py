@@ -404,6 +404,44 @@ _SEARCH_HOME_POINTER = (
     "To find a line in your own files (notes/, scratch/, todo.md, journal.md), use memory_read "
     "with the file's path and find: it lists matching line numbers in that file.")
 
+
+def _home_file_of(path: str, home) -> "str | None":
+    """The home-relative name a search path means, when it names something in the home.
+
+    CBP 2026-12-03: 797 of 982 "is not an absolute path" refusals on cbp-being were relative
+    names of its OWN files (notes/inbox x124, scratch/<script>.py, todo.md, bare script names).
+    That refusal opened with "not an absolute path ... named by its absolute path", and the
+    memory_read route came only after reflect's 240-char cut, so reflect stored rules like
+    "memory_edit and search require absolute paths like /home/user/scratch/..." (remember
+    #10953, and n>=3 earlier). A relative name is tried against the home, then its scratch/
+    and notes/ (bare script names); the first that exists inside the home is returned."""
+    import os
+    if not home or not path or os.path.isabs(path) or ".." in path.split("/"):
+        return None
+    h = os.path.realpath(str(home))
+    for base in ("", "scratch", "notes"):
+        cand = os.path.realpath(os.path.join(h, base, path))
+        if (cand == h or cand.startswith(h + os.sep)) and os.path.exists(cand):
+            return os.path.relpath(cand, h)
+    return None
+
+
+def _search_home_refusal(rel: str, pattern: str, home) -> str:
+    """The home refusal, route first: the exact memory_read call leads, inside reflect's view."""
+    import json
+    import os
+    import re
+    if os.path.isdir(os.path.join(str(home), rel)):
+        return (f"search does not read your home; {rel!r} is a folder in it. Name ONE file in it to "
+                f"memory_read with find, e.g. memory_read {{\"path\": \"{rel}/<file>\", \"find\": "
+                f"\"<text>\"}}: it lists the matching line numbers. " + _SEARCH_HOME_POINTER)
+    lit = pattern if pattern and not re.search(r"[\\^$.|?*+()\[\]{}]", pattern) else "<text>"
+    call = json.dumps({"path": rel, "find": lit})
+    return (f"search does not read your home; {rel!r} is your own file. Use memory_read {call}: "
+            f"it lists the matching line numbers (find is literal text, not a regex). "
+            f"memory_read and memory_edit take this same relative path.")
+
+
 GIT_OPS =("log", "show", "diff", "status", "blame", "cat")
 #: Ops a being reaches for that the grammar already serves under another name. `ls` on a
 #: directory is `cat`: `git show <rev>:<dir>` prints the tree's entries. mcnugget-being sent
@@ -1357,6 +1395,9 @@ def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
     if any(ch.isspace() for ch in path):
         raise ValueError("search 'path' may not contain whitespace")
     raw = os.path.expanduser(path)
+    own = _home_file_of(raw, (ctx or {}).get("memory_root"))
+    if own is not None and not path.startswith("-"):
+        raise ValueError(_search_home_refusal(own, pattern, ctx.get("memory_root")))
     if not os.path.isabs(raw) or path.startswith("-") or ".." in raw.split("/"):
         raise ValueError(
             f"search 'path' {path!r} is not an absolute path. With no worktree here, search reads "
@@ -1367,6 +1408,8 @@ def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
     if home:
         h = os.path.realpath(str(home))
         if target == h or target.startswith(h + os.sep):
+            if target != h and os.path.exists(target):
+                raise ValueError(_search_home_refusal(os.path.relpath(target, h), pattern, h))
             raise ValueError(
                 f"search does not read your home ({path!r} is inside it). " + _SEARCH_HOME_POINTER)
     if not os.path.exists(target):
