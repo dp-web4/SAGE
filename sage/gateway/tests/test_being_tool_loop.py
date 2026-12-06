@@ -2317,3 +2317,38 @@ def test_a_reply_cut_by_its_output_budget_with_room_left_still_stands():
     r = run_ollama_tool_turn(_client(OK_DISPATCH), llm, [{"role": "user", "content": "hi"}])
     assert len(seen) == 1, "an output-budget cut with content is not retried by this change"
     assert r.reply == "a long answer that ran out of budget"
+
+
+def test_attempt_evidence_keeps_the_servers_cache_and_timing_counts():
+    """SAGE #955: prompt_eval_count includes cached tokens, so reuse is only visible through the cached count
+    and the durations. They are kept as reported (ns), and an absent one stays None, never 0."""
+    from sage.gateway.being_tool_loop import run_ollama_tool_turn, ATTEMPT_SERVER_TIMING
+
+    class FakeLLM:
+        max_response_tokens = 1000
+        responses = iter([
+            {"content": "[OllamaIRP: transport failure]"},
+            {"content": "done", "raw": {"done_reason": "stop", "prompt_eval_count": 4101, "eval_count": 9,
+                                        "prompt_eval_cached_count": 3059, "prompt_eval_duration": 606_500_000,
+                                        "load_duration": 1_100_000, "eval_duration": 90_000_000,
+                                        "total_duration": 700_000_000}},
+        ])
+
+        def get_chat_response(self, messages, **kwargs):
+            return next(self.responses)
+
+    result = run_ollama_tool_turn(_client(OK_DISPATCH), FakeLLM(), [])
+    failed, reported = result.generates[0]["attempts"]
+    assert all(failed[k] is None for k in ATTEMPT_SERVER_TIMING)
+    assert reported["prompt_eval_cached_count"] == 3059
+    assert reported["prompt_eval_count"] - reported["prompt_eval_cached_count"] == 1042
+    assert reported["prompt_eval_duration"] == 606_500_000
+    assert reported["total_duration"] == 700_000_000
+    # an explicit zero is a fact ("nothing reused"), kept distinct from unknown
+    class ZeroLLM(FakeLLM):
+        responses = iter([{"content": "done", "raw": {"done_reason": "stop", "prompt_eval_count": 4101,
+                                                       "eval_count": 9, "prompt_eval_cached_count": 0}}])
+
+    zero = run_ollama_tool_turn(_client(OK_DISPATCH), ZeroLLM(), []).generates[0]["attempts"][0]
+    assert zero["prompt_eval_cached_count"] == 0
+    assert zero["prompt_eval_duration"] is None
