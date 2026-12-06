@@ -3073,6 +3073,23 @@ class HestiaF1aDispatcher:
     #: An earlier subject this often asked about, with nothing settled on it, gets one line naming settle.
     SUBJECT_SETTLE_HINT_AT = 5
 
+    #: A script file named in a settled entry. An entry that names scripts, none of them the requested one,
+    #: is about another file and is not attached to this request's receipt.
+    _SCRIPT_NAME = re.compile(r"[\w.-]+\.(?:py|sh|ipynb)\b")
+
+    @classmethod
+    def _settled_on_another_file(cls, entry: dict, rel: str) -> bool:
+        """True when the entry names script files and none is the requested one. cbp 2026-12-06 (heartbeat
+        10:20:31Z, seq 20043/20045): the only entry the ranker attached to a request_run of
+        xor-2d-visualization.py was s986, a success settled about xor-3d-visualization.py ("runs successfully
+        ... png (140043 bytes)"). The beat read the pending receipt, wrote a "complete and running" note for
+        the 2D file citing "140043 bytes", and said it ran, while the real run (seq 20044) exited 1. An entry
+        naming no script (a device, a question about the subject) still comes back: dp 2026-10-27, a subject
+        spans many files."""
+        text = f"{entry.get('question', '')} {entry.get('answer', '')} {entry.get('evidence', '')}"
+        named = {m.group(0) for m in cls._SCRIPT_NAME.finditer(text)}
+        return bool(named) and Path(rel).name not in named
+
     def _request_subject(self, seat_conv: str, rel: str, why: str, p: Path) -> dict:
         """For a request_run receipt: earlier requests on the same subject and how they were answered
         (`earlier_on_this`), and what the being has settled that bears on it (`you_settled`). Either key
@@ -3092,7 +3109,8 @@ class HestiaF1aDispatcher:
         mine = []
         if entries and not err:
             rk = relevance.Ranker([f"{e['question']} {e.get('answer', '')}" for e in entries])
-            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))][:3]
+            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))
+                    if not self._settled_on_another_file(entries[i], rel)][:3]
         notes = being_settled.seat_notes(self.memory_root, entries) if mine else {}
         if mine:
             out["you_settled"] = ("You settled this, or something close to it, in your own words. These are "
