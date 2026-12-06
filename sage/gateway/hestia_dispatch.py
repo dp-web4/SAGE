@@ -2753,13 +2753,15 @@ class HestiaF1aDispatcher:
     #   MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"x",
     #                "searched":4213,"returned":3,"ms":41,"results":[{"id":912,...}]}
     # `status` is an enum (ok, no_match, no_visible_match, not_mounted, empty_cart, bad_query,
-    # busy, error); `looked: false` means NOTHING WAS SEARCHED; `searched: null` means "looked,
-    # cannot say how many", never 0. Two reasons to read it here rather than pass it on:
+    # busy, error, and since 12-06 stale_mount); `looked: false` means NOTHING WAS SEARCHED;
+    # `searched: null` means "looked, cannot say how many", never 0. Two reasons to read it here rather than pass it on:
     # recall pastes the reply into the being's context verbatim, so the being would read a
     # line of JSON; and it is the first reply shape that says "didn't look" as a field instead
     # of a sentence we have to recognise (9-08: an unnoticed mount failure lost 223 memories).
     # A reply without the line (an older membot) is returned unchanged.
     _MEMBOT_META = "MEMBOT-META"
+    #: looked:true statuses that mean the whole mounted cartridge was searched as it is on disk.
+    _MEMBOT_CLEAN = frozenset({"ok", "no_match", "no_visible_match"})
 
     @classmethod
     def _split_membot_meta(cls, reply: str):
@@ -2827,6 +2829,20 @@ class HestiaF1aDispatcher:
                 head = ("From long-term memory "
                         f"({searched} memories searched):" if isinstance(searched, int)
                         and not isinstance(searched, bool) else "From long-term memory:")
+                # LOOKED IS NECESSARY, NOT SUFFICIENT (Waving Cat, 12-06). `stale_mount` carries
+                # looked:true: it searched, but the mounted view is behind the file on disk
+                # (another process, a sync, a second seat wrote it), so the answer may be
+                # incomplete. Only the statuses that mean "a full search" read as clean; any
+                # other looked:true status, including ones added after this was written, is
+                # shown with a caveat rather than as the whole of what is remembered. Not
+                # remounted here: a remount reloads from disk and would drop unsaved stores.
+                if meta is not None and status not in self._MEMBOT_CLEAN:
+                    if status == "stale_mount":
+                        why = ("searched, but this view of long-term memory is behind what is on "
+                               "disk, so newer memories may be missing")
+                    else:
+                        why = f"membot answered {status or 'without a status'}, so this may be incomplete"
+                    head = head[:-1] + f" ({why}):"
                 lt = head + "\n" + lt
             else:
                 lt = ""

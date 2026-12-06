@@ -1030,6 +1030,29 @@ def test_recall_that_membot_did_not_look_for_says_why_and_busy_says_retry():
         assert "not an empty past" in env.result and "From long-term memory" not in env.result
 
 
+def test_recall_from_a_stale_mount_is_shown_with_a_caveat_not_as_a_clean_search():
+    """stale_mount carries looked:true (Waving Cat, 12-06): searched, but the mounted view is
+    behind the file on disk. Looked is necessary, not sufficient."""
+    meta = {"v": 1, "status": "stale_mount", "looked": True, "searched": 120,
+            "stale": {"behind": 3, "current": 123, "loaded": 120, "updated_by": "other"}}
+    env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert env.ok and "1. something remembered" in env.result, env.result
+    assert "behind what is on disk" in env.result and "(120 memories searched)" in env.result
+    assert "NOT searched" not in env.result and "MEMBOT-META" not in env.result
+
+
+def test_recall_with_a_looked_status_this_code_does_not_know_is_not_read_as_clean():
+    """A tenth status added later must not slip through as a full search."""
+    meta = {"v": 1, "status": "partial_shard", "looked": True, "searched": 50}
+    env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert "membot answered partial_shard, so this may be incomplete" in env.result, env.result
+    assert "1. something remembered" in env.result
+    for clean in ("ok", "no_visible_match"):
+        meta = {"v": 1, "status": clean, "looked": True, "searched": 50}
+        env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+        assert "From long-term memory (50 memories searched):\n1." in env.result, (clean, env.result)
+
+
 def test_recall_strips_a_coverage_line_whose_json_is_broken():
     """That line is never memory content: stripped even when it cannot be read."""
     env = _meta_disp(None, raw="MEMBOT-META {not json\n1. something remembered")(
