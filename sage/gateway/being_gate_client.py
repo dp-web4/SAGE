@@ -653,6 +653,9 @@ def game_command(args: dict, ctx: Optional[dict] = None) -> str:
     if len(probes) > GAME_BATCH_CAP:
         raise ValueError(f"game: at most {GAME_BATCH_CAP} probes per call (you gave {len(probes)}); "
                          f"the cap is the operator's, so split the rest into the next call after reading these")
+    first = probes[0]
+    if isinstance(first, (list, tuple)) and first and str(first[0]).strip().upper() == "CHECK":
+        return f"{sys.executable} {stepper} --batch {game} {_check_spec(probes, stepper)} --instance {memory_root}"
     norm = []
     for i, pr in enumerate(probes):
         if isinstance(pr, dict):
@@ -705,6 +708,43 @@ def game_command(args: dict, ctx: Optional[dict] = None) -> str:
             norm.append([act])
     spec = "+".join(":".join(str(v) for v in pr) for pr in norm)
     return f"{sys.executable} {stepper} --batch {game} {spec} --instance {memory_root}"
+
+
+GAME_CHECK_CELLS_MAX = 64     # real cell values shown per divergence, at most
+GAME_CHECK_SCALARS_MAX = 4    # the four player-visible scalars
+
+
+def _check_spec(probes, stepper: str) -> str:
+    """`["CHECK", cells?, scalars?]`: the two-model check thor-being specified (Thor conversation seq 46-49,
+    2026-12-06). The seat's checker replays the being's OWN action log for this game through the real engine and
+    through the being's scratch/world_model.py (run in its own process, with no engine), and reports MATCH / DIFF /
+    RAISED per step: counts only at reset, values only at the first divergence after a match, cells and scalars
+    each budgeted. Not a move: nothing steps the being's game and nothing is recorded in its log.
+
+    CHECK stands alone in its call (it reads the log; a move in the same batch would race it), and is offered only
+    where the seat installed a checker beside the stepper (`wm_check.py` in the stepper's directory). A stepper
+    without one never receives the probe, so a seat that has not built the check is not sent a spec it cannot
+    parse. The model path is fixed (scratch/world_model.py): the being names budgets, never a file."""
+    import os as _os
+    if len(probes) != 1:
+        raise ValueError("game: [\"CHECK\"] stands alone in its call (it replays your log; a move in the same "
+                         "batch would change what it replays). Send moves in a separate call")
+    pr = list(probes[0])
+    if not _os.path.exists(_os.path.join(_os.path.dirname(stepper), "wm_check.py")):
+        raise ValueError("game: this seat has no world-model checker installed beside its stepper, so CHECK is "
+                         "not available here; ask the seat")
+    if any(isinstance(v, bool) for v in pr[1:]) or len(pr) > 3:
+        raise ValueError("game: CHECK takes [\"CHECK\"] or [\"CHECK\", cells, scalars] (whole numbers: how many "
+                         "real values to show at a divergence)")
+    try:
+        cells = int(pr[1]) if len(pr) > 1 else 3
+        scalars = int(pr[2]) if len(pr) > 2 else 1
+    except (TypeError, ValueError):
+        raise ValueError("game: CHECK budgets must be whole numbers")
+    if not (0 <= cells <= GAME_CHECK_CELLS_MAX and 0 <= scalars <= GAME_CHECK_SCALARS_MAX):
+        raise ValueError(f"game: CHECK budgets are cells 0-{GAME_CHECK_CELLS_MAX}, scalars "
+                         f"0-{GAME_CHECK_SCALARS_MAX}, got {cells}, {scalars}")
+    return f"CHECK:{cells}:{scalars}"
 
 
 PR_REPO = "dp-web4/SAGE"
@@ -3772,7 +3812,9 @@ _TOOL_SCHEMAS = {
              "you looked at and the region your last move changed come back as images with every "
              "cell's value drawn in it. This is the GAME's synthetic feed, not your camera. "
              "Full boards ride your next beat; current.md and board.txt are rewritten. "
-             "Predict before you read.",
+             "Predict before you read. Where the seat installed a checker, [[\"CHECK\"]] alone (or "
+             "[[\"CHECK\", cells, scalars]]) is NOT a move: it replays your own log for this game through "
+             "the real game and through your scratch/world_model.py and reports MATCH / DIFF / RAISED per step.",
              {"probes": "list of probes, at most 8, e.g. [[\"ACTION6\",36,36],[\"LOOK\",30,30,45,45],[\"RESET\"]]",
               "game": ("optional: which game (default ft09). Yours to choose: " + ", ".join(GAME_PLAYABLE)
                        + ". Each keeps its own move log; switching loses nothing."),
