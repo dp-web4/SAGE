@@ -1254,6 +1254,7 @@ def receipts_this_beat(*turns) -> list:
     runs: dict = {}
     order: dict = {}
     verdicts: dict = {}
+    answered: set = set()
     for intent, env in items:
         if not getattr(env, "ok", False) or getattr(env, "refused", False):
             continue
@@ -1268,6 +1269,12 @@ def receipts_this_beat(*turns) -> list:
             order.setdefault(("run", script), None)
         elif eff == "request_run" and target:
             order.setdefault(("request_run", target), None)
+            # AN ANSWERED ASK IS NOT A PENDING ONE (#968). Measured 2026-12-07 on nomad-being: the seat
+            # answered at seq 1105, every later receipt carried that answer under "unchanged", and this
+            # line still told reflect "the seat has not run it, so no result of it exists yet". The
+            # journal wrote "still pending" from it, and the next beat asked again.
+            if isinstance(res, dict) and res.get("unchanged"):
+                answered.add(target)
         elif eff in _LANDED_VERBS and target:
             key = (eff, target)
             order[key] = (order.get(key) or 0) + 1
@@ -1280,6 +1287,9 @@ def receipts_this_beat(*turns) -> list:
             codes = runs[target]
             out.append(f"run {target} exited {codes[0]}" if len(codes) == 1 else
                        f"run {target} ran {len(codes)} times, exits " + ", ".join(str(c) for c in codes))
+        elif eff == "request_run" and target in answered:
+            out.append(f"request_run {target}: the seat had already answered these exact bytes, and that"
+                       " answer is in the receipt. Asking again ran nothing new")
         elif eff == "request_run":
             out.append(f"request_run {target} was only asked for: the seat has not run it, so no result"
                        " of it exists yet")
