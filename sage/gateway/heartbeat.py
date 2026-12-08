@@ -1273,8 +1273,11 @@ def receipts_this_beat(*turns) -> list:
             # answered at seq 1105, every later receipt carried that answer under "unchanged", and this
             # line still told reflect "the seat has not run it, so no result of it exists yet". The
             # journal wrote "still pending" from it, and the next beat asked again.
+            # The LAST ask on a target decides: an answered ask followed by an ask for new bytes is pending.
             if isinstance(res, dict) and res.get("unchanged"):
                 answered.add(target)
+            else:
+                answered.discard(target)
         elif eff in _LANDED_VERBS and target:
             key = (eff, target)
             order[key] = (order.get(key) or 0) + 1
