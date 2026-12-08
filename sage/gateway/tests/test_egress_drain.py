@@ -355,6 +355,35 @@ def test_a_mesh_send_failure_is_row_shaped_too():
     assert f["carrier_lct"] == "seat-lct" and f["signed_as"] == "seat" and "unknown peer" in f["detail"]
 
 
+class _FailAnswer(FakeMcp):
+    """The daemon's answer to mark_failed, as handler.rs returns it: a retry under the bound, a retirement at it."""
+    def __init__(self, answer, **kw):
+        super().__init__(**kw); self.answer = answer
+    def call(self, name, args):
+        if name == "hestia_egress_pending" and "mark_failed" in args:
+            self.calls.append((name, dict(args)))
+            return _sc(self.answer)
+        return super().call(name, args)
+
+
+def test_the_retiring_attempt_says_retired_in_the_record():
+    """Thor 2026-12-07: seven rows retired at the bound on 12-06 and the next beat's record read as an empty
+    queue, because the daemon's `retired: true, reported_to` answer was discarded."""
+    m = _FailAnswer({"row_id": 7, "retired": True, "attempts": 5, "reported_to": "thor-being"}, pending=[ROW])
+    r = drain_once(mcp=m, sender=lambda *a: (False, "failed to lookup address information"), log=lambda *_: None)
+    f = r["transport_faults"][0]
+    assert f["fault"] == "send-failed" and f["retired"] is True and f["attempts"] == 5
+    assert f["reported_to"] == "thor-being"
+
+
+def test_a_failure_under_the_bound_carries_its_attempt_count_and_is_not_retired():
+    m = _FailAnswer({"row_id": 7, "recorded": True, "attempts": 2, "max_attempts": 5, "disposition": "retry"},
+                    pending=[ROW])
+    r = drain_once(mcp=m, sender=lambda *a: (False, "failed to lookup address information"), log=lambda *_: None)
+    f = r["transport_faults"][0]
+    assert "retired" not in f and f["attempts"] == 2 and f["max_attempts"] == 5
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):

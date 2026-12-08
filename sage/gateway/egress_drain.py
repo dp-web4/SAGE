@@ -314,10 +314,22 @@ def drain_once(plugin_id: str = "sprout-being", host_agent: str = "sage-egress-d
             # available, the peer is unknown — left no {row_id, from_plugin, carrier_lct,
             # signed_as} record for the beat to keep. It does now, with the same identity
             # fields as a forward.
-            c.call("hestia_egress_pending", {"session_id": sid, "mark_failed": rid, "reason": detail[:200]})
+            res = _unwrap(c.call("hestia_egress_pending", {"session_id": sid, "mark_failed": rid,
+                                                           "reason": detail[:200]}))
             failed += 1
-            faults.append(dict(who, fault="send-failed", detail=detail[-200:]))
-            log(f"[egress] FAILED {rid}: {detail[-160:]}")
+            fault = dict(who, fault="send-failed", detail=detail[-200:])
+            # THE LAST ATTEMPT RETIRES THE ROW, AND THE RECORD MUST SAY SO (Thor, 2026-12-07). hestia answers
+            # the attempt that reaches its bound with `retired: true` and `reported_to` (it queues an
+            # `unreachable` notice to the author). This answer was discarded, so in the beat's own record a
+            # retirement read as an empty queue on the next pass: seven retired rows on Thor on 12-06 looked
+            # like "sent" for hours to the reader of heartbeats.jsonl, though the author's inbox had the notices.
+            if isinstance(res, dict):
+                if res.get("retired"):
+                    fault.update(retired=True, attempts=res.get("attempts"), reported_to=res.get("reported_to"))
+                elif res.get("attempts") is not None:
+                    fault.update(attempts=res.get("attempts"), max_attempts=res.get("max_attempts"))
+            faults.append(fault)
+            log(f"[egress] FAILED {rid}{' and RETIRED' if fault.get('retired') else ''}: {detail[-160:]}")
     return {"forwarded": fwd, "failed": failed, "unsettled": unsettled, "empty": False, "error": None,
             "forwarded_rows": forwarded_rows, "transport_faults": faults,
             "drainer_default_identity": default_identity}
