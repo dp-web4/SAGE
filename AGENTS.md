@@ -7,6 +7,8 @@
 
 ## Read this first
 
+For installation, review [governed installation](sage/docs/GOVERNED_INSTALLATION.md) before proposing or executing commands. Inspect host identities, Hestia reachability and action-boundary coverage; never assume a standalone SAGE Python dependency install yields a governed being. Do not enable daemons, wakes, effectors, network services or broaden permissions without operator authorization.
+
 SAGE is a research environment for **persistent local AI under identity, memory, learned state, tools, and explicit governance**. It is not a new foundation model and it is not accurately summarized by the 2025 "cognition kernel" documents alone.
 
 If your question is whether persistent identity/governance infrastructure is useful **to an autonomous participant itself**, evaluate that proposition in Web4's [participant self-assessment](https://github.com/dp-web4/web4/blob/main/docs/ENTITY_START_HERE.md). SAGE is evidence/research about persistence, memory, learned state, embodiment and governed action; it is not the canonical statement of the social/governance bargain.
