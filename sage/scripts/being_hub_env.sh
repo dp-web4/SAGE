@@ -43,26 +43,40 @@ DOC="$SAGE_DIR/sage/gateway/hub/$BEING.lct_publish.json"
 SEED="$TARGET_HOME/.web4/$BEING/channel_key.bin"
 
 fail() { echo "being_hub_env: $*" >&2; exit 1; }
-[ -e "$OUT" ] && fail "$OUT already exists; not overwriting. (Nothing to do if the beat drains.)"
+# ROOT NEVER TOUCHES A PATH IN THE ACCOUNT'S HOME (review of #972). That home is the account's to rearrange: a
+# `.config` or `.web4` swapped for a link, or the output file swapped between a check and a write, would turn a
+# root write or chown into one at a place the account chose. So with --owner every test, read and write under
+# TARGET_HOME runs AS the account: a link there reaches only what the account could already reach. Root keeps
+# only what is the operator's: the seat file and the published document.
+if [ -n "$OWNER" ]; then
+  [ "$(id -u)" = 0 ] || fail "--owner needs root (it runs the account's side as that account)."
+  id -u "$OWNER" >/dev/null 2>&1 || fail "no account named $OWNER"
+  as_target() { runuser -u "$OWNER" -- "$@"; }
+else
+  as_target() { "$@"; }
+fi
+as_target test -e "$OUT" && fail "$OUT already exists; not overwriting. (Nothing to do if the beat drains.)"
 [ -s "$SEAT_ENV" ] || fail "no seat hub-mesh env at $SEAT_ENV (set HUB_MESH_ENV)."
 [ -s "$DOC" ] || fail "no published identity $DOC: was $BEING minted and joined? (being_hub_join.sh)"
-[ -s "$SEED" ] || fail "no seed at $SEED: the being's own key. Mint/join it (being_hub_join.sh), or re-key: dp."
+as_target test -s "$SEED" || fail "no seed at $SEED: the being's own key. Mint/join it (being_hub_join.sh), or re-key: dp."
 LCT="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['document']['id'])" "$DOC")"
 [ -n "$LCT" ] || fail "no document.id in $DOC"
-# THE SEED MUST BE THIS IDENTITY (GPT on #327; same check as being_hub_join.sh seed_matches_doc)
-rc=0
-python3 - "$SEED" "$DOC" <<'PY' || rc=$?
+# THE SEED MUST BE THIS IDENTITY (GPT on #327; same check as being_hub_join.sh seed_matches_doc). The seed is read
+# by the account (as_target cat) and handed over a pipe; nothing here prints it.
+CHECK='
 import json, sys
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 except ImportError:
     sys.exit(2)
-seed = open(sys.argv[1], "rb").read()
+seed = sys.stdin.buffer.read()
 if len(seed) != 32:
     sys.exit(1)
 own = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw().hex()
-sys.exit(0 if own == json.load(open(sys.argv[2]))["document"]["public_key"]["key"].lower() else 1)
-PY
+sys.exit(0 if own == json.load(open(sys.argv[1]))["document"]["public_key"]["key"].lower() else 1)
+'
+rc=0
+as_target cat -- "$SEED" | python3 -c "$CHECK" "$DOC" || rc=$?
 case $rc in
   0) ;;
   2) fail "cannot prove the seed is $BEING's identity: python3 'cryptography' is not installed. Install it, then re-run." ;;
@@ -75,21 +89,17 @@ CC="${SHARED[0]:-}"; HU="${SHARED[1]:-}"
 # written single-quoted, so the file sources to exactly these values; a value we cannot quote that way is refused
 q() { case "$1" in *"'"*|*$'\n'*) fail "a value contains a quote or newline; refusing to write it" ;; esac; printf "'%s'" "$1"; }
 QCC=$(q "$CC"); QHU=$(q "$HU"); QLCT=$(q "$LCT"); QSEED=$(q "$SEED"); QSTATE=$(q "$TARGET_HOME/.local/state/hub-mesh-$BEING")
+# The client path comes from the SEAT's file and may sit in the operator's home. A file the account cannot use
+# would only fail later, at the being's first send, as a transport fault; refuse here instead.
 if [ -n "$OWNER" ]; then
-  id -u "$OWNER" >/dev/null 2>&1 || fail "no account named $OWNER"
-  # The client path comes from the SEAT's file and may sit in the operator's home. A file the account cannot use
-  # would only fail later, at the being's first send, as a transport fault; refuse here instead.
-  if [ "$(id -u)" = 0 ]; then
-    runuser -u "$OWNER" -- test -x "$CC" \
-      || fail "CHANNEL_CLIENT ($CC) is not executable by $OWNER; install the client where that account can run it, then re-run."
-  fi
+  as_target test -x "$CC" \
+    || fail "CHANNEL_CLIENT ($CC) is not executable by $OWNER; install the client where that account can run it, then re-run."
 fi
-if [ ! -d "$TARGET_HOME/.config" ]; then
-  mkdir -m 700 "$TARGET_HOME/.config"
-  [ -n "$OWNER" ] && chown "$OWNER:$OWNER" "$TARGET_HOME/.config"
-fi
-umask 077
-cat > "$OUT" <<EOF
+# Made and written by the target account itself, umask 077: mode 700/600 and its owner without any chown. `set -C`
+# opens the file O_EXCL, so a file or link that appeared after the check above is refused, not followed.
+as_target sh -c 'umask 077; mkdir -p "$0"' "$TARGET_HOME/.config"
+as_target sh -c 'umask 077; set -C; exec cat > "$0"' "$OUT" <<EOF \
+  || fail "could not create $OUT (it appeared since the check, or the account cannot write there); nothing overwritten."
 # $BEING's own hub identity (being_hub_env.sh, $(date -u +%Y-%m-%dT%H:%M:%SZ)): its beat drains this mailbox.
 CHANNEL_CLIENT=$QCC
 HUB_URL=$QHU
@@ -97,6 +107,4 @@ MY_LCT=$QLCT
 MY_KEYPAIR=$QSEED
 HUB_MESH_STATE=$QSTATE
 EOF
-chmod 600 "$OUT"
-[ -n "$OWNER" ] && chown "$OWNER:$OWNER" "$OUT"
 echo "being_hub_env: wrote $OUT (mode 600) for $BEING, MY_LCT=$LCT. The next beat's hub_inbox should show 'fetched'."

@@ -77,12 +77,27 @@ def test_the_step_is_planned_when_the_operator_holds_the_seed_and_the_account_ha
     lay, op = _lay(tmp), _operator(tmp)
     s = ec.hub_identity_step(lay, op)
     assert s and s["what"] == ec.HUB_STEP_WHAT
-    flat = [" ".join(c) for c in s["do"]]
-    assert any(c.startswith("install -m 600 -o acct-971 -g acct-971") and c.endswith("/acct/.web4/test-being/channel_key.bin")
-               for c in flat), flat
-    assert any("--home " + lay["home"] in c and "--owner acct-971" in c for c in flat), "the identity is GENERATED"
-    assert [" ".join(c) for c in s["undo"]] == [f"rm -f {eu.hub_identity_path(lay)}",
-                                                f"rm -f {lay['home']}/.web4/test-being/channel_key.bin"]
+    seed_dst = f"{lay['home']}/.web4/test-being/channel_key.bin"
+    mkdir, copy, gen = s["do"]
+    assert mkdir[:4] == ["runuser", "-u", "acct-971", "--"], "the account makes its own directories"
+    # root's only part in the copy is opening the OPERATOR's seed for stdin; the account writes with O_EXCL
+    assert copy[:2] == ["sh", "-c"] and copy[3:] == ["acct-971", f"{op}/.web4/test-being/channel_key.bin", seed_dst]
+    assert 'runuser -u "$0"' in copy[2] and "set -C" in copy[2] and '< "$1"' in copy[2]
+    assert "--home" in gen and "--owner" in gen and gen[gen.index("--owner") + 1] == "acct-971", "the file is GENERATED"
+    assert s["undo"] == [["runuser", "-u", "acct-971", "--", "rm", "-f", eu.hub_identity_path(lay)],
+                         ["runuser", "-u", "acct-971", "--", "rm", "-f", seed_dst]], "undo runs as the account too"
+
+
+def test_a_link_planted_on_the_way_blocks_the_step_and_fails_the_row():
+    """Review of #972: `~/.web4 -> /etc` once let root's `install -d -o acct` give /etc to the account."""
+    tmp = Path(tempfile.mkdtemp())
+    lay, op = _lay(tmp), _operator(tmp)
+    elsewhere = Path(tempfile.mkdtemp())
+    (Path(lay["home"]) / ".web4").symlink_to(elsewhere)
+    assert ec.hub_identity_step(lay, op) is None
+    r = eu.hub_identity_row(lay)
+    assert not r["ok"] and ".web4 is a link" in r["why"] and "plain directory" in r["fix"]
+    assert list(elsewhere.iterdir()) == []
 
 
 def test_no_step_when_the_account_already_has_its_file_or_no_seed_exists():
@@ -101,7 +116,8 @@ def test_a_seed_the_account_already_holds_is_never_written_over():
     own.parent.mkdir(parents=True)
     own.write_bytes(b"\1" * 32)
     s = ec.hub_identity_step(lay, op)
-    assert not any(c[0] == "install" for c in s["do"]) and len(s["undo"]) == 1, "only the generated file is undone"
+    assert len(s["do"]) == 1 and "--owner" in s["do"][0], "only the identity file is generated; the seed is not copied"
+    assert len(s["undo"]) == 1, "only the generated file is undone"
 
 
 def test_the_cutover_exempts_the_row_only_when_it_will_place_the_file():
@@ -113,3 +129,31 @@ def test_the_cutover_exempts_the_row_only_when_it_will_place_the_file():
     held = [w for w in ec.refusals(*args) if eu.HUB_ID_ROW in w]
     assert held, "no seed to place: the cutover must refuse and name the fix"
     assert not [w for w in ec.refusals(*args, places_hub_identity=True) if eu.HUB_ID_ROW in w]
+
+
+def test_root_sources_the_file_only_as_the_account_never_as_itself(monkeypatch):
+    """Review of #972: the identity file is the account's to write; sourcing it as root ran the account's code as
+    root. As root the row must source it through runuser as the account, never in this process's own bash."""
+    import subprocess
+    from sage.gateway import egress_drain
+    lay = _lay(Path(tempfile.mkdtemp()))
+    _write_identity(lay)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=ID, stderr="")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(egress_drain, "_env_lct", lambda p: (_ for _ in ()).throw(AssertionError("sourced as root")))
+    r = eu.hub_identity_row(lay)
+    assert r["ok"] and calls and calls[0][:4] == ["runuser", "-u", "acct-971", "--"]
+
+
+def test_an_unrelated_account_is_not_shown_which_identity_it_signs_as(monkeypatch):
+    lay = _lay(Path(tempfile.mkdtemp()))
+    _write_identity(lay)
+    monkeypatch.setattr(os, "geteuid", lambda: lay["uid"] + 7)
+    r = eu.hub_identity_row(lay)
+    assert r["ok"] and r.get("unknown") and "not shown" in r["why"]

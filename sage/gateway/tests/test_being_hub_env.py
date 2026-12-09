@@ -108,12 +108,26 @@ def test_home_writes_into_the_account_home_and_points_at_its_own_seed():
     assert sourced == f"{acct}/.web4/test-being/channel_key.bin|{acct}/.local/state/hub-mesh-test-being"
 
 
+def test_a_link_planted_at_the_output_is_refused_not_followed():
+    """Review of #972: the output path is in a home its owner can rearrange. A dangling link there reads as absent to
+    the check, so only the write can catch it: it opens O_EXCL (set -C) and must refuse, creating nothing."""
+    home, run = _world()
+    target = Path(tempfile.mkdtemp(prefix="hubenv-elsewhere-")) / "planted"
+    (home / ".config" / "hub-mesh-test-being.env").symlink_to(target)
+    r = run()
+    assert r.returncode == 1 and "could not create" in r.stderr, r.stderr
+    assert not target.exists(), "the write followed the link"
+
+
 def test_an_unknown_account_or_argument_writes_nothing():
     home, _ = _world()
     sage = _newest_sage()
     r = subprocess.run([str(SCRIPT), "test-being", "--sage", str(sage), "--owner", "no-such-account-971"],
                        capture_output=True, text=True, env=_env(home))
-    assert r.returncode == 1 and "no account named" in r.stderr
+    if os.geteuid() == 0:
+        assert r.returncode == 1 and "no account named" in r.stderr
+    else:   # review of #972: --owner without root used to write the file and then fail at chown
+        assert r.returncode == 1 and "--owner needs root" in r.stderr
     assert not (home / ".config" / "hub-mesh-test-being.env").exists()
     r = subprocess.run([str(SCRIPT), "test-being", "--frobnicate"], capture_output=True, text=True, env=_env(home))
     assert r.returncode == 2 and "unknown argument" in r.stderr

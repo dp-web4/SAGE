@@ -26,9 +26,10 @@ import os
 import re
 import socket
 import stat
+import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -635,6 +636,43 @@ def hub_identity_path(lay: dict) -> str:
     return os.path.join(lay["home"], ".config", f"hub-mesh-{lay['member']}" + ".env")
 
 
+def hub_identity_blockers(lay: dict) -> List[str]:
+    """Directories on the way to the identity file and the seed that exist but are not plain directories (a link,
+    a file). The account can make those; the cutover refuses to write through them, as anyone (review of #972)."""
+    home = lay["home"]
+    out = []
+    for d in (os.path.join(home, ".config"), os.path.join(home, ".web4"), os.path.join(home, ".web4", lay["member"])):
+        try:
+            st = os.lstat(d)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            out.append(f"{d} cannot be examined ({e})")
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            out.append(f"{d} is {'a link' if stat.S_ISLNK(st.st_mode) else 'not a directory'}")
+    return out
+
+
+def _lct_as_owner(p: str, lay: dict) -> Tuple[Optional[str], str]:
+    """(MY_LCT, "") by SOURCING the file the way hub-notify does, but never as root (review of #972: the file is the
+    account's to write, so sourcing it as root runs the account's code as root). Root sources it as the account;
+    the account's own uid sources it directly; anyone else is not shown (None, why)."""
+    from sage.gateway import egress_drain
+    if os.geteuid() == lay["uid"]:
+        return egress_drain._env_lct(p), ""
+    if os.geteuid() != 0:
+        return None, "which identity it signs as is not shown to this account"
+    try:
+        r = subprocess.run(["runuser", "-u", lay["name"], "--", "bash", "-c",
+                            'source "$1" >/dev/null 2>&1 || exit 3; printf %s "${MY_LCT-}"', "_", p],
+                           capture_output=True, text=True, timeout=10, env=egress_drain._clean_env())
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"could not source it as {lay['name']} ({type(e).__name__})"
+    lct = r.stdout.strip()
+    return (lct if r.returncode == 0 and lct else None), ""
+
+
 def hub_identity_row(lay: dict) -> dict:
     p = hub_identity_path(lay)
     doc = os.path.join(lay["code"], "sage", "gateway", "hub", f"{lay['member']}.lct_publish.json")
@@ -642,6 +680,11 @@ def hub_identity_row(lay: dict) -> dict:
            f"otherwise mint and join it (being_hub_join.sh), then, as root: being_hub_env.sh {lay['member']} "
            f"--home {lay['home']} --owner {lay['name']}")
     row = {"what": HUB_ID_ROW, "where": p, "ok": False, "why": "", "fix": fix}
+    blocked = hub_identity_blockers(lay)
+    if blocked:
+        row.update(why="; ".join(blocked) + ": nothing is written through it",
+                   fix="make each a plain directory owned by the account (or remove it), then run this again")
+        return row
     try:
         st = os.lstat(p)
     except FileNotFoundError:
@@ -662,12 +705,10 @@ def hub_identity_row(lay: dict) -> dict:
         row.update(why=f"mode {stat.S_IMODE(st.st_mode):o}: other accounts can read the path to its key",
                    fix=f"chmod 600 {p}")
         return row
-    if not os.access(p, os.R_OK):
-        row.update(ok=True, unknown=True, fix="",
-                   why="present, the account's, mode 600; which identity it signs as is not shown to this account")
+    lct, hidden = _lct_as_owner(p, lay)
+    if hidden:
+        row.update(ok=True, unknown=True, fix="", why=f"present, the account's, mode 600; {hidden}")
         return row
-    from sage.gateway import egress_drain
-    lct = egress_drain._env_lct(p)           # sourced the way hub-notify.sh sources it
     try:
         want = json.load(open(doc))["document"]["id"]
     except (OSError, ValueError, KeyError, TypeError):

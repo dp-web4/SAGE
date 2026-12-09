@@ -41,6 +41,9 @@ failed. The old path stays as a link to the new one, so every tool that names th
 WHAT UNDO DOES NOT RESTORE. Undo gives every file back to the operator's uid and primary group. A file that
 had some other owner before the cutover comes back as the operator's, and the group-write bit the cutover
 added stays. The unit files written into the being's home stay too; they are inert once its units are disabled.
+So do the hub identity file and the copy of its seed that the cutover placed there (#971): the being's own key in
+its own home, unused once its drain runs as the operator again. A later cutover finds the file, places nothing, and
+its readiness row checks it as the account (never by sourcing it as root).
 """
 from __future__ import annotations
 
@@ -293,13 +296,21 @@ def hub_identity_step(lay: dict, operator_home: str) -> Optional[dict]:
     seed_src = os.path.join(operator_home, ".web4", member, "channel_key.bin")
     if not operator_home or not os.path.isfile(seed_src):
         return None
+    if eu.hub_identity_blockers(lay):                # a link or non-directory on the way: the row says which
+        return None
     web4 = os.path.join(lay["home"], ".web4")
     seed_dst = os.path.join(web4, member, "channel_key.bin")
-    do, undo = [], [["rm", "-f", out]]
+    as_acct = ["runuser", "-u", name, "--"]
+    # ROOT OPENS ONLY THE OPERATOR'S SEED (review of #972). Everything under the account's home is made, written and
+    # removed AS the account: that home is the account's to rearrange, so a link planted in it must reach no further
+    # than the account already can. Root opens the seed (the operator's path) and hands it over stdin; the account
+    # writes it with umask 077 and O_EXCL (set -C), so a file or link already at the destination is refused.
+    do, undo = [], [as_acct + ["rm", "-f", out]]
     if not os.path.lexists(seed_dst):                # never write over a seed the account already holds
-        do += [["install", "-d", "-m", "700", "-o", name, "-g", name, web4, os.path.dirname(seed_dst)],
-               ["install", "-m", "600", "-o", name, "-g", name, seed_src, seed_dst]]
-        undo.append(["rm", "-f", seed_dst])
+        do += [as_acct + ["sh", "-c", 'umask 077; mkdir -p "$0"', os.path.dirname(seed_dst)],
+               ["sh", "-c", 'exec runuser -u "$0" -- sh -c \'umask 077; set -C; exec cat > "$0"\' "$2" < "$1"',
+                name, seed_src, seed_dst]]
+        undo.append(as_acct + ["rm", "-f", seed_dst])
     do.append(["env", f"HUB_MESH_ENV={os.path.join(operator_home, '.config', 'hub-mesh' + '.env')}", "bash",
                os.path.join(lay["code"], HUB_ENV_SCRIPT), member, "--sage", lay["code"], "--home", lay["home"],
                "--owner", name])
