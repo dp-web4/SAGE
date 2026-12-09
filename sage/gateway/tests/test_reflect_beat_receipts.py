@@ -109,3 +109,29 @@ def test_a_receipt_without_a_verdict_stays_landed():
 def test_nothing_to_say_leaves_the_prompt_unchanged():
     assert receipts_this_beat() == [] and receipts_this_beat(None, SimpleNamespace(trace=None)) == []
     assert reflect_prompt(refused=False, receipts=[], **KW) == reflect_prompt(refused=False, **KW)
+
+
+def test_an_answered_request_run_is_not_said_to_be_pending():
+    """#968: nomad-being 2026-12-07. The seat answered at seq 1105; every later receipt carried that answer
+    under "unchanged", and reflect was still told no result existed, so the journal said "still pending"."""
+    p = "scratch/fix_textstats.retired-2026-11-26.py"
+    answered = (BeingIntent("request_run", {"path": p}),
+                ResultEnvelope(ok=True, result={"unchanged": "This file is byte-for-byte the one you asked about"
+                                                " at seq 1104, and the seat answered that at seq 1105."}))
+    r = receipts_this_beat(SimpleNamespace(trace=[answered, answered]), None)
+    assert r == [f"request_run {p}: the seat had already answered these exact bytes, and that answer is in the"
+                 " receipt. Asking again ran nothing new"], r
+    assert not any("no result of it exists yet" in line for line in r)
+
+
+def test_a_later_unanswered_ask_on_the_same_target_is_pending():
+    """HUB review of #969: "answered" must not be sticky within a beat. An answered ask, an edit, then an ask
+    for the new bytes (no "unchanged", queued) is pending, and the line has to say so."""
+    p = "scratch/x.py"
+    answered = (BeingIntent("request_run", {"path": p}),
+                ResultEnvelope(ok=True, result={"unchanged": "already answered at seq 1105"}))
+    edit = (BeingIntent("memory_edit", {"path": p}), ResultEnvelope(ok=True, result={}))
+    queued = (BeingIntent("request_run", {"path": p}), ResultEnvelope(ok=True, result={"queued": True}))
+    r = receipts_this_beat(SimpleNamespace(trace=[answered, edit, queued]), None)
+    assert f"request_run {p} was only asked for: the seat has not run it, so no result of it exists yet" in r, r
+    assert not any("already answered" in line for line in r), r

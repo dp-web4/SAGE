@@ -217,7 +217,19 @@ def _forward(row: Dict[str, Any], sender=None, plugin_id: str = "sprout-being",
         return False, "no hub identity file to sign with on this host"
     env = _clean_env()
     env["HUB_MESH_ENV"] = env_file
-    p = subprocess.run([HUB_NOTIFY, str(to), str(kind), str(ptr)], capture_output=True, text=True, timeout=60, env=env)
+    # A HUNG SEND IS A FAILED ROW, NOT A FAILED PASS (cbp 2026-12-06). An uncaught
+    # TimeoutExpired left drain_once by exception: no mark_failed, so `attempts` never rose and
+    # max_attempts never fired, the beat recorded only `egress: {error: TimeoutExpired}`, and
+    # every row behind it in the pass went unsent. One cbp-being escalation row was re-sent
+    # (and timed out, 60 s each) on 105 consecutive beats from 05:25Z. Reporting it as a send
+    # failure lets the daemon count it, bound it and tell the author. If the hub did accept the
+    # row before the timeout, the retry can duplicate it, which the old loop did every beat.
+    try:
+        p = subprocess.run([HUB_NOTIFY, str(to), str(kind), str(ptr)], capture_output=True, text=True, timeout=60, env=env)
+    except subprocess.TimeoutExpired:
+        return False, f"signed_as={signed_as} hub-notify did not finish within 60 s (no hub answer; the hub may or may not have taken it)"
+    except OSError as e:
+        return False, f"signed_as={signed_as} hub-notify could not be started: {type(e).__name__}: {e}"
     # stderr FIRST, stdout LAST: only the tail is kept, and the receipt is hub-notify's stdout
     # success line ("[hub-notify] -> peer (lct) kind=… ledger=N …"). With stdout first, its stderr
     # notes ("resolved 'legion-being' via hub roster …") pushed that line out of the tail, and every
@@ -314,10 +326,22 @@ def drain_once(plugin_id: str = "sprout-being", host_agent: str = "sage-egress-d
             # available, the peer is unknown — left no {row_id, from_plugin, carrier_lct,
             # signed_as} record for the beat to keep. It does now, with the same identity
             # fields as a forward.
-            c.call("hestia_egress_pending", {"session_id": sid, "mark_failed": rid, "reason": detail[:200]})
+            res = _unwrap(c.call("hestia_egress_pending", {"session_id": sid, "mark_failed": rid,
+                                                           "reason": detail[:200]}))
             failed += 1
-            faults.append(dict(who, fault="send-failed", detail=detail[-200:]))
-            log(f"[egress] FAILED {rid}: {detail[-160:]}")
+            fault = dict(who, fault="send-failed", detail=detail[-200:])
+            # THE LAST ATTEMPT RETIRES THE ROW, AND THE RECORD MUST SAY SO (Thor, 2026-12-07). hestia answers
+            # the attempt that reaches its bound with `retired: true` and `reported_to` (it queues an
+            # `unreachable` notice to the author). This answer was discarded, so in the beat's own record a
+            # retirement read as an empty queue on the next pass: seven retired rows on Thor on 12-06 looked
+            # like "sent" for hours to the reader of heartbeats.jsonl, though the author's inbox had the notices.
+            if isinstance(res, dict):
+                if res.get("retired"):
+                    fault.update(retired=True, attempts=res.get("attempts"), reported_to=res.get("reported_to"))
+                elif res.get("attempts") is not None:
+                    fault.update(attempts=res.get("attempts"), max_attempts=res.get("max_attempts"))
+            faults.append(fault)
+            log(f"[egress] FAILED {rid}{' and RETIRED' if fault.get('retired') else ''}: {detail[-160:]}")
     return {"forwarded": fwd, "failed": failed, "unsettled": unsettled, "empty": False, "error": None,
             "forwarded_rows": forwarded_rows, "transport_faults": faults,
             "drainer_default_identity": default_identity}

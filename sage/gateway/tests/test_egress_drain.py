@@ -355,6 +355,35 @@ def test_a_mesh_send_failure_is_row_shaped_too():
     assert f["carrier_lct"] == "seat-lct" and f["signed_as"] == "seat" and "unknown peer" in f["detail"]
 
 
+class _FailAnswer(FakeMcp):
+    """The daemon's answer to mark_failed, as handler.rs returns it: a retry under the bound, a retirement at it."""
+    def __init__(self, answer, **kw):
+        super().__init__(**kw); self.answer = answer
+    def call(self, name, args):
+        if name == "hestia_egress_pending" and "mark_failed" in args:
+            self.calls.append((name, dict(args)))
+            return _sc(self.answer)
+        return super().call(name, args)
+
+
+def test_the_retiring_attempt_says_retired_in_the_record():
+    """Thor 2026-12-07: seven rows retired at the bound on 12-06 and the next beat's record read as an empty
+    queue, because the daemon's `retired: true, reported_to` answer was discarded."""
+    m = _FailAnswer({"row_id": 7, "retired": True, "attempts": 5, "reported_to": "thor-being"}, pending=[ROW])
+    r = drain_once(mcp=m, sender=lambda *a: (False, "failed to lookup address information"), log=lambda *_: None)
+    f = r["transport_faults"][0]
+    assert f["fault"] == "send-failed" and f["retired"] is True and f["attempts"] == 5
+    assert f["reported_to"] == "thor-being"
+
+
+def test_a_failure_under_the_bound_carries_its_attempt_count_and_is_not_retired():
+    m = _FailAnswer({"row_id": 7, "recorded": True, "attempts": 2, "max_attempts": 5, "disposition": "retry"},
+                    pending=[ROW])
+    r = drain_once(mcp=m, sender=lambda *a: (False, "failed to lookup address information"), log=lambda *_: None)
+    f = r["transport_faults"][0]
+    assert "retired" not in f and f["attempts"] == 2 and f["max_attempts"] == 5
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):
@@ -441,3 +470,45 @@ def test_a_routed_review_request_is_forwarded_in_the_hub_vocabulary():
     for k in ("review_request", "coordination", "review_done", "reply"):
         ed._forward({"forward_on": "peer", "kind": k, "pointer_uri": "https://x/1"}, sender=sender)
     assert sent == ["pr_review_request", "coordination", "review_done", "reply"], sent
+
+
+def test_a_hung_send_is_a_failed_row_and_the_rows_behind_it_still_go():
+    """cbp 2026-12-06: hub-notify hung past its 60 s timeout and TimeoutExpired escaped
+    drain_once. No mark_failed was sent, so `attempts` never rose, max_attempts never fired, the
+    author was never told, and the same row was re-sent (and hung) on 105 consecutive beats.
+    Through the real _forward path, a hung send must be reported as that row's failure, and the
+    next row in the same pass must still be sent."""
+    import subprocess, tempfile
+    from sage.gateway import egress_drain as ed
+    home = _home_with({SEAT_ENV: "seat-lct", BEING_ENV: "being-lct"})
+    fake_notify = os.path.join(tempfile.mkdtemp(prefix="notify-"), "hub-notify.sh")
+    with open(fake_notify, "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(fake_notify, 0o755)
+    sent = []
+    class P:
+        returncode = 0; stdout = "[hub-notify] -> peer kind=coordination ledger=43 hash=h"; stderr = ""
+    real_run = ed.subprocess.run
+    def fake_run(argv, **kw):
+        if argv and argv[0] == fake_notify:
+            sent.append(argv[3])
+            if argv[3].endswith("hung.md"):
+                raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return P()
+        return real_run(argv, **kw)
+    old_notify = ed.HUB_NOTIFY
+    ed.HUB_NOTIFY = fake_notify; ed.subprocess.run = fake_run
+    try:
+        with _SwapHome(home):
+            hung = dict(ROW, id=8, from_plugin="cbp-being", transport=None, pointer_uri="shared-context/escalations/hung.md")
+            fine = dict(ROW, id=9, from_plugin="cbp-being", transport=None, pointer_uri="shared-context/forum/fine.md")
+            m = FakeMcp(pending=[hung, fine])
+            r = drain_once(plugin_id="cbp-being", mcp=m, log=lambda *_: None)
+    finally:
+        ed.HUB_NOTIFY = old_notify; ed.subprocess.run = real_run
+    assert r["error"] is None, r
+    assert r["failed"] == 1 and r["forwarded"] == 1, r
+    assert sent == ["shared-context/escalations/hung.md", "shared-context/forum/fine.md"], sent
+    failed = [a for n, a in m.calls if "mark_failed" in a]
+    assert failed and failed[0]["mark_failed"] == 8 and "60 s" in failed[0]["reason"], failed
+    assert [a["mark_forwarded"] for n, a in m.calls if "mark_forwarded" in a] == [9]
