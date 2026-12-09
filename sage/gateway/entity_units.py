@@ -664,9 +664,13 @@ def _lct_as_owner(p: str, lay: dict) -> Tuple[Optional[str], str]:
     if os.geteuid() != 0:
         return None, "which identity it signs as is not shown to this account"
     try:
-        r = subprocess.run(["runuser", "-u", lay["name"], "--", "bash", "-c",
+        # The file is the account's code. setsid: a new session with no controlling terminal, and stdin closed, so
+        # it cannot push keystrokes into the operator's sudo terminal (TIOCSTI; the runuser/su class, CVE-2016-2779;
+        # second review of #972).
+        r = subprocess.run(["setsid", "-w", "runuser", "-u", lay["name"], "--", "bash", "-c",
                             'source "$1" >/dev/null 2>&1 || exit 3; printf %s "${MY_LCT-}"', "_", p],
-                           capture_output=True, text=True, timeout=10, env=egress_drain._clean_env())
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                           env=egress_drain._clean_env())
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"could not source it as {lay['name']} ({type(e).__name__})"
     lct = r.stdout.strip()

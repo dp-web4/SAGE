@@ -147,8 +147,11 @@ def test_root_sources_the_file_only_as_the_account_never_as_itself(monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(egress_drain, "_env_lct", lambda p: (_ for _ in ()).throw(AssertionError("sourced as root")))
+    kws = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: (kws.append(kw), fake_run(argv, **kw))[1])
     r = eu.hub_identity_row(lay)
-    assert r["ok"] and calls and calls[0][:4] == ["runuser", "-u", "acct-971", "--"]
+    assert r["ok"] and calls and calls[0][:6] == ["setsid", "-w", "runuser", "-u", "acct-971", "--"]
+    assert kws[0].get("stdin") is subprocess.DEVNULL, "no terminal reaches the account's code (second review)"
 
 
 def test_an_unrelated_account_is_not_shown_which_identity_it_signs_as(monkeypatch):

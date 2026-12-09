@@ -59,7 +59,7 @@ as_target test -e "$OUT" && fail "$OUT already exists; not overwriting. (Nothing
 [ -s "$SEAT_ENV" ] || fail "no seat hub-mesh env at $SEAT_ENV (set HUB_MESH_ENV)."
 [ -s "$DOC" ] || fail "no published identity $DOC: was $BEING minted and joined? (being_hub_join.sh)"
 as_target test -s "$SEED" || fail "no seed at $SEED: the being's own key. Mint/join it (being_hub_join.sh), or re-key: dp."
-LCT="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['document']['id'])" "$DOC")"
+LCT="$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['document']['id'])" "$DOC")"
 [ -n "$LCT" ] || fail "no document.id in $DOC"
 # THE SEED MUST BE THIS IDENTITY (GPT on #327; same check as being_hub_join.sh seed_matches_doc). The seed is read
 # by the account (as_target cat) and handed over a pipe; nothing here prints it.
@@ -76,7 +76,7 @@ own = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
 sys.exit(0 if own == json.load(open(sys.argv[1]))["document"]["public_key"]["key"].lower() else 1)
 '
 rc=0
-as_target cat -- "$SEED" | python3 -c "$CHECK" "$DOC" || rc=$?
+as_target cat -- "$SEED" | python3 -I -c "$CHECK" "$DOC" || rc=$?
 case $rc in
   0) ;;
   2) fail "cannot prove the seed is $BEING's identity: python3 'cryptography' is not installed. Install it, then re-run." ;;
