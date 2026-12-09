@@ -21,6 +21,7 @@ edited here: `--no-body` (no cortex and no voice), `--python`, `--beat-arg=` and
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import socket
@@ -385,6 +386,7 @@ def readiness(lay: dict) -> List[dict]:
                      "ok": ok, "why": why,
                      "fix": "" if ok else "install makes it; if a parent already exists closed, open it to the group"})
     rows.extend(seat_run_rows(lay))
+    rows.append(hub_identity_row(lay))
     if lay["no_body"]:
         # Without a body directory nothing else names a set both sides share: the beat's default is under the
         # being's own home, the waker's under its account's, and events written to one are lost without an
@@ -619,6 +621,64 @@ def runner_listens(sock: str, timeout: float = 2.0) -> Tuple[bool, str]:
     finally:
         c.close()
     return True, ""
+
+
+# ITS HUB IDENTITY, WHERE ITS OWN DRAIN LOOKS (SAGE #971). Once the being runs as its account, its egress drain runs
+# as that account and signs each row with the author's own identity file in the ACCOUNT's home
+# (egress_drain._member_env_path). The join scripts put the seed and that file in the operator's home, and nothing
+# moved them: on Thor the being's first day on its account sent 44 rows signed by nothing it could use, all failed,
+# until the file was made by hand. The cutover now places it (entity_cutover.hub_identity_step); this row checks it.
+HUB_ID_ROW = "its hub identity, in its own home (its drain signs every send with it)"
+
+
+def hub_identity_path(lay: dict) -> str:
+    return os.path.join(lay["home"], ".config", f"hub-mesh-{lay['member']}" + ".env")
+
+
+def hub_identity_row(lay: dict) -> dict:
+    p = hub_identity_path(lay)
+    doc = os.path.join(lay["code"], "sage", "gateway", "hub", f"{lay['member']}.lct_publish.json")
+    fix = (f"the cutover places it when the operator holds the being's seed (~/.web4/{lay['member']}/channel_key.bin); "
+           f"otherwise mint and join it (being_hub_join.sh), then, as root: being_hub_env.sh {lay['member']} "
+           f"--home {lay['home']} --owner {lay['name']}")
+    row = {"what": HUB_ID_ROW, "where": p, "ok": False, "why": "", "fix": fix}
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        row["why"] = ("absent: its drain has no identity to sign with, so every send fails ('no hub identity file "
+                      "to sign with on this host')")
+        return row
+    except PermissionError as e:
+        row.update(ok=True, unknown=True, fix="",
+                   why=f"not shown by this check: its home cannot be read from this account ({e})")
+        return row
+    if not stat.S_ISREG(st.st_mode):
+        row["why"] = "it is not a regular file (a link or something else): the drain would source whatever it names"
+        return row
+    if st.st_uid != lay["uid"]:
+        row["why"] = f"it belongs to uid {st.st_uid}, not to the account: the account cannot keep it closed"
+        return row
+    if st.st_mode & 0o077:
+        row.update(why=f"mode {stat.S_IMODE(st.st_mode):o}: other accounts can read the path to its key",
+                   fix=f"chmod 600 {p}")
+        return row
+    if not os.access(p, os.R_OK):
+        row.update(ok=True, unknown=True, fix="",
+                   why="present, the account's, mode 600; which identity it signs as is not shown to this account")
+        return row
+    from sage.gateway import egress_drain
+    lct = egress_drain._env_lct(p)           # sourced the way hub-notify.sh sources it
+    try:
+        want = json.load(open(doc))["document"]["id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        row.update(ok=True, why=f"present and signs as {lct}; no published document at {doc} to compare it with",
+                   fix="")
+        return row
+    if lct != want:
+        row["why"] = f"it signs as {lct}, but the being's published identity is {want}"
+        return row
+    row.update(ok=True, why="", fix="")
+    return row
 
 
 def seat_run_rows(lay: dict) -> List[dict]:

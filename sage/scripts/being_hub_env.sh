@@ -15,15 +15,32 @@
 # It REFUSES unless the seed provably derives the published document's key (the same invariant being_hub_join.sh
 # enforces at mint): a stale or moved seed would drain one member's mailbox while signing as another key.
 #
-# usage: being_hub_env.sh <machine>-being [--sage <SAGE checkout>]     e.g.  being_hub_env.sh cbp-being
+# A BEING WITH ITS OWN ACCOUNT (SAGE #971). After entity_cutover.py the being's egress drain runs as its account
+# and looks for this file in THAT home, not the operator's. `--home <dir>` writes it there, with the seed read
+# from <dir>/.web4/<being>/ and the state dir under <dir>; `--owner <account>` gives the file to that account (as
+# root). The seat's CHANNEL_CLIENT/HUB_URL still come from the caller's own seat file. Without --home: as before.
+#
+# usage: being_hub_env.sh <machine>-being [--sage <SAGE checkout>] [--home <dir>] [--owner <account>]
+#        e.g.  being_hub_env.sh cbp-being;   sudo being_hub_env.sh thor-being --home /home/thor-being --owner thor-being
 set -euo pipefail
-BEING="${1:?usage: being_hub_env.sh <machine>-being [--sage <SAGE checkout>]}"
+USAGE="usage: being_hub_env.sh <machine>-being [--sage <SAGE checkout>] [--home <dir>] [--owner <account>]"
+BEING="${1:?$USAGE}"
+shift
 SAGE_DIR="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
-[ "${2:-}" = "--sage" ] && SAGE_DIR="${3:?--sage needs a path}"
+TARGET_HOME="$HOME"
+OWNER=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sage)  SAGE_DIR="${2:?--sage needs a path}"; shift 2 ;;
+    --home)  TARGET_HOME="${2:?--home needs a directory}"; shift 2 ;;
+    --owner) OWNER="${2:?--owner needs an account}"; shift 2 ;;
+    *) echo "being_hub_env: unknown argument $1. $USAGE" >&2; exit 2 ;;
+  esac
+done
 SEAT_ENV="${HUB_MESH_ENV:-$HOME/.config/hub-mesh.env}"
-OUT="$HOME/.config/hub-mesh-$BEING.env"
+OUT="$TARGET_HOME/.config/hub-mesh-$BEING.env"
 DOC="$SAGE_DIR/sage/gateway/hub/$BEING.lct_publish.json"
-SEED="$HOME/.web4/$BEING/channel_key.bin"
+SEED="$TARGET_HOME/.web4/$BEING/channel_key.bin"
 
 fail() { echo "being_hub_env: $*" >&2; exit 1; }
 [ -e "$OUT" ] && fail "$OUT already exists; not overwriting. (Nothing to do if the beat drains.)"
@@ -57,7 +74,20 @@ CC="${SHARED[0]:-}"; HU="${SHARED[1]:-}"
 [ -n "$CC" ] && [ -n "$HU" ] || fail "the seat file has no CHANNEL_CLIENT/HUB_URL"
 # written single-quoted, so the file sources to exactly these values; a value we cannot quote that way is refused
 q() { case "$1" in *"'"*|*$'\n'*) fail "a value contains a quote or newline; refusing to write it" ;; esac; printf "'%s'" "$1"; }
-QCC=$(q "$CC"); QHU=$(q "$HU"); QLCT=$(q "$LCT"); QSEED=$(q "$SEED"); QSTATE=$(q "$HOME/.local/state/hub-mesh-$BEING")
+QCC=$(q "$CC"); QHU=$(q "$HU"); QLCT=$(q "$LCT"); QSEED=$(q "$SEED"); QSTATE=$(q "$TARGET_HOME/.local/state/hub-mesh-$BEING")
+if [ -n "$OWNER" ]; then
+  id -u "$OWNER" >/dev/null 2>&1 || fail "no account named $OWNER"
+  # The client path comes from the SEAT's file and may sit in the operator's home. A file the account cannot use
+  # would only fail later, at the being's first send, as a transport fault; refuse here instead.
+  if [ "$(id -u)" = 0 ]; then
+    runuser -u "$OWNER" -- test -x "$CC" \
+      || fail "CHANNEL_CLIENT ($CC) is not executable by $OWNER; install the client where that account can run it, then re-run."
+  fi
+fi
+if [ ! -d "$TARGET_HOME/.config" ]; then
+  mkdir -m 700 "$TARGET_HOME/.config"
+  [ -n "$OWNER" ] && chown "$OWNER:$OWNER" "$TARGET_HOME/.config"
+fi
 umask 077
 cat > "$OUT" <<EOF
 # $BEING's own hub identity (being_hub_env.sh, $(date -u +%Y-%m-%dT%H:%M:%SZ)): its beat drains this mailbox.
@@ -68,4 +98,5 @@ MY_KEYPAIR=$QSEED
 HUB_MESH_STATE=$QSTATE
 EOF
 chmod 600 "$OUT"
+[ -n "$OWNER" ] && chown "$OWNER:$OWNER" "$OUT"
 echo "being_hub_env: wrote $OUT (mode 600) for $BEING, MY_LCT=$LCT. The next beat's hub_inbox should show 'fetched'."
