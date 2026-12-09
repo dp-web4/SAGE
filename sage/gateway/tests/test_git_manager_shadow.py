@@ -1,0 +1,176 @@
+"""git-manager M2: the being's pushes are asked about, in shadow, BEFORE they happen.
+
+The manager (hestia tools/git_manager.py) answers what it would do with a push; in M2 it publishes
+nothing, and the being's verbs push as they always have. What is pinned here:
+
+  * the ask comes BEFORE the push (afterwards every commit is on the remote and the manager can only
+    ever answer nothing_to_publish), with a bundle the manager can actually read;
+  * the answer reaches the verb's result as one line the being can read, and the local journal in full;
+  * the shadow is never in the way: unconfigured it does nothing, and an absent or silent manager
+    still lets the verb succeed, saying it was not asked.
+"""
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+
+import pytest
+
+from sage.gateway import git_manager_shadow as gms
+from sage.gateway.being_gate_client import BeingIntent
+from sage.gateway.tests.test_a_being_can_propose import _disp, _fake_gh, _repo
+
+
+class FakeManager:
+    """Reads one request per connection (header line + bundle) and answers `answer`. Records the header,
+    the bundle's bytes, and whether the branch was already on origin when the question arrived."""
+
+    def __init__(self, path, origin, answer=None, hang=False):
+        self.path, self.origin, self.hang = str(path), str(origin), hang
+        self.answer = answer or {"ok": False, "code": "unattributed", "predicate": "attributed",
+                                 "reason": "commit abc has no Seat: or Being: trailer naming legion-being",
+                                 "to_satisfy": "a trailer naming the caller"}
+        self.asked = []
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(self.path)
+        self.srv.listen(4)
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with conn, conn.makefile("rb") as f:   # the file holds the fd open too: close both
+                header = json.loads(f.readline())
+                bundle = f.read(header["bundle_bytes"])
+                branches = subprocess.run(["git", "-C", self.origin, "branch", "--list", header["branch"]],
+                                          capture_output=True, text=True).stdout.strip()
+                self.asked.append({"header": header, "bundle": bundle, "on_origin_when_asked": bool(branches)})
+                if self.hang:
+                    time.sleep(30)
+                    continue
+                conn.sendall((json.dumps(self.answer) + "\n").encode())
+
+    def close(self):
+        self.srv.close()
+
+
+def _open(tmp_path, monkeypatch, socket_path=None):
+    monkeypatch.setenv("SAGE_PR_BASE", "main")
+    origin, wt, g = _repo(tmp_path)
+    g("push", "-q", "origin", "HEAD:main")
+    _fake_gh(tmp_path, monkeypatch)
+    if socket_path:
+        monkeypatch.setenv(gms.SOCKET_ENV, str(socket_path))
+    (wt / "change.py").write_text("x = 1\n")
+    d = _disp(tmp_path, wt)
+    env = d._do_pr_open(BeingIntent("pr_open", {"slug": "shadowed", "title": "a change to ask about",
+                                                "body": "VERIFIED: nothing yet."}))
+    return origin, wt, g, d, env
+
+
+def test_pr_open_asks_before_it_pushes_and_the_answer_reaches_the_being(tmp_path, monkeypatch):
+    sock = tmp_path / "gm.sock"
+    origin = tmp_path / "origin.git"
+    mgr = FakeManager(sock, origin)
+    try:
+        origin, wt, g, d, env = _open(tmp_path, monkeypatch, sock)
+    finally:
+        mgr.close()
+    assert env.ok, env.error
+    assert len(mgr.asked) == 1, mgr.asked
+    q = mgr.asked[0]
+    assert q["header"]["verb"] == "push" and q["header"]["repo"] == "SAGE", q["header"]
+    assert q["header"]["branch"] == "legion-being/shadowed" and q["header"]["force"] is False
+    assert q["on_origin_when_asked"] is False, "asked after the push: the answer would be nothing_to_publish"
+    # the bundle is real: a copy of the base can verify it and sees the being's commit as its head
+    probe = tmp_path / "probe.bundle"
+    probe.write_bytes(q["bundle"])
+    v = subprocess.run(["git", "-C", str(wt), "bundle", "verify", str(probe)], capture_output=True, text=True)
+    assert v.returncode == 0, v.stderr
+    head = g("rev-parse", "HEAD").stdout.strip()
+    assert head in subprocess.run(["git", "bundle", "list-heads", str(probe)],
+                                  capture_output=True, text=True).stdout
+    line = env.result["git_manager"]
+    assert line.startswith("would refuse: unattributed [attributed]"), line
+    assert "to satisfy: a trailer naming the caller" in line and len(line) < 400, line
+    rec = [json.loads(x) for x in (tmp_path / "home" / gms.JOURNAL).read_text().splitlines()]
+    assert rec[-1]["answer"]["code"] == "unattributed" and rec[-1]["verb"] == "pr_open", rec
+    assert rec[-1]["base"] == "origin/main", rec
+
+
+def test_a_would_publish_answer_says_nothing_was_published(tmp_path, monkeypatch):
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", answer={"ok": True, "published": False})
+    try:
+        _, _, _, _, env = _open(tmp_path, monkeypatch, sock)
+    finally:
+        mgr.close()
+    assert env.ok and env.result["git_manager"] == "would publish (advisory: the manager published nothing)"
+
+
+def test_unconfigured_the_shadow_does_nothing(tmp_path, monkeypatch):
+    monkeypatch.delenv(gms.SOCKET_ENV, raising=False)
+    _, _, _, _, env = _open(tmp_path, monkeypatch)
+    assert env.ok, env.error
+    assert "git_manager" not in env.result
+    assert not (tmp_path / "home" / gms.JOURNAL).exists()
+
+
+def test_an_absent_manager_never_fails_the_verb(tmp_path, monkeypatch):
+    origin, _, _, _, env = _open(tmp_path, monkeypatch, tmp_path / "nobody-home.sock")
+    assert env.ok, env.error
+    assert env.result["git_manager"].startswith("not asked:"), env.result
+    assert "legion-being/shadowed" in subprocess.run(["git", "-C", str(origin), "branch"],
+                                                      capture_output=True, text=True).stdout, "it still pushed"
+
+
+def test_a_silent_manager_is_bounded_by_the_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv(gms.TIMEOUT_ENV, "5")
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", hang=True)
+    started = time.monotonic()
+    try:
+        _, _, _, _, env = _open(tmp_path, monkeypatch, sock)
+    finally:
+        mgr.close()
+    assert env.ok, env.error
+    assert time.monotonic() - started < 25, "the shadow held the verb past its timeout"
+    assert env.result["git_manager"].startswith("not asked: TimeoutError") or \
+        env.result["git_manager"].startswith("not asked: timeout"), env.result
+
+
+def test_pr_amend_asks_about_the_new_commit_against_the_branch_already_pushed(tmp_path, monkeypatch):
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", answer={"ok": True})
+    try:
+        origin, wt, g, d, env = _open(tmp_path, monkeypatch, sock)
+        assert env.ok, env.error
+        first = g("rev-parse", "HEAD").stdout.strip()
+        (wt / "change.py").write_text("x = 2\n")
+        env2 = d._do_pr_amend(BeingIntent("pr_amend", {"title": "the review asked for two",
+                                                       "message": "x is 2 now"}))
+    finally:
+        mgr.close()
+    assert env2.ok, env2.error
+    assert env2.result["git_manager"].startswith("would publish"), env2.result
+    q = mgr.asked[-1]
+    assert q["header"]["branch"] == "legion-being/shadowed" and q["on_origin_when_asked"] is True
+    probe = tmp_path / "amend.bundle"
+    probe.write_bytes(q["bundle"])
+    v = subprocess.run(["git", "bundle", "verify", str(probe)], cwd=str(wt), capture_output=True, text=True)
+    assert v.returncode == 0 and first in (v.stdout + v.stderr), "the bundle carries only the new commit"
+    rec = [json.loads(x) for x in (tmp_path / "home" / gms.JOURNAL).read_text().splitlines()]
+    assert rec[-1]["verb"] == "pr_amend" and rec[-1]["base"] == "origin/legion-being/shadowed", rec
+
+
+@pytest.mark.parametrize("answer,expect", [
+    ({"asked": False, "why": "no socket"}, "not asked: no socket"),
+    ({"asked": True, "answer": {"ok": False, "code": "law.unavailable"}}, "would refuse: law.unavailable"),
+])
+def test_summary_reads_in_one_line(answer, expect):
+    assert gms.summarize(answer) == expect
