@@ -323,15 +323,16 @@ _REV = (r"(?:[0-9a-fA-F]{7,40}|HEAD|[A-Za-z][A-Za-z0-9._/-]{0,60})"
 NO_WORKTREE_REFUSAL = {
     # #357 correctly avoided promising find before the tool could do it. #390 adds literal
     # per-file find; name its parameter explicitly, without suggesting worktree setup.
-    # Reached only with no path given (a path takes search to a grant outside the home, see
-    # _reach_search_command). It names where search DOES read here, so the next call can work.
+    # Reached only with no path given (a path takes search to the home or to a grant outside it,
+    # see _reach_search_command). It names where search DOES read here, so the next call can
+    # work. Since 2026-12-10 that includes the home (dp: "let's fix the tool").
     "search": (
-        "search reads code, not your home: a code-repository checkout (a worktree) when you have "
-        "one, and otherwise a folder or file OUTSIDE your home that you hold a grant for. Give "
-        "that folder's absolute path as path (your grants are listed under 'Reach you hold' in "
-        "your state), and search lists file:line:text for each match inside it. To find a line in "
-        "your own files (notes/, scratch/, todo.md, journal.md), use memory_read with the "
-        "file's path and find: it lists matching line numbers in that file. "
+        "search reads a code-repository checkout (a worktree) when you have one; here it needs a "
+        "path. Give a file or folder in your home as you name it, relative to your home (e.g. "
+        "'scratch' or 'notes/plan.md'), or the absolute path of a folder or file outside your "
+        "home that you hold a grant for (your grants are listed under 'Reach you hold' in your "
+        "state); search lists file:line:text for each match inside it. For one file, memory_read "
+        "with the file's path and find lists the line numbers that hold a literal text. "
         "Then memory_read with start_line and end_line reads the range you need."),
     "git_read": (
         "git_read reads the git history of a code-repository checkout (a worktree): its "
@@ -399,10 +400,18 @@ NO_WORKTREE_REFUSAL = {
         "you can take. No other tool captures a frame."),
 }
 
-# What a reach search says when pointed at the home: the home's own finder, by its real call.
+# Where search reads in the home, said in every reach-search refusal so the next call can work.
+# Until 2026-12-10 this pointed AWAY from search ("use memory_read with find"): the home was
+# memory_read find's alone (#505). cbp-being, 2026-12-10 05:23 UTC, needed one line of its own
+# scratch/test_bceloss.py and was refused twice in one beat (relative path, then absolute path
+# inside the home) before taking the detour; dp ruled (12-09) "let's fix the tool". search now
+# reads the home, so the pointer names the call that works, and keeps memory_read find as the
+# one-file alternative it still is.
 _SEARCH_HOME_POINTER = (
-    "To find a line in your own files (notes/, scratch/, todo.md, journal.md), use memory_read "
-    "with the file's path and find: it lists matching line numbers in that file.")
+    "To search your own files (notes/, scratch/, todo.md, journal.md), give path as you name "
+    "them, relative to your home, e.g. 'scratch' or 'scratch/x.py'. With a code-repository "
+    "checkout (a worktree) a relative path means the worktree, so name a home file by its "
+    "absolute path there.")
 
 GIT_OPS =("log", "show", "diff", "status", "blame", "cat")
 #: Ops a being reaches for that the grammar already serves under another name. `ls` on a
@@ -1290,11 +1299,13 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
         raise ValueError(f"search 'n' must be a number, got {args.get('n')!r}")
     n = max(1, min(n, SEARCH_MAX_N))
     context, _, names = search_page(args)
-    if not worktree:
-        return _reach_search_command(pattern, n, str(args.get("path", "")).strip(), ctx or {},
-                                     context, names)
-
     path = str(args.get("path", "")).strip()
+    # HOME VERSUS WORKTREE, when both exist (2026-12-10): a RELATIVE path means the worktree, as
+    # it always has; an ABSOLUTE path inside the home searches the home. With no worktree, every
+    # path goes to _reach_search_command, where a relative one means the home.
+    if not worktree or (path and _names_the_home(path, (ctx or {}).get("memory_root"))):
+        return _reach_search_command(pattern, n, path, ctx or {}, context, names)
+
     target = os.path.realpath(worktree)
     if path:
         if any(ch.isspace() for ch in path):
@@ -1339,37 +1350,89 @@ def reach_search_target(cmd: str) -> Optional[str]:
     return rest[0] if len(rest) == 1 else None
 
 
+def _inside(p: str, root: str) -> bool:
+    return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _home_roots(home) -> tuple:
+    """The home as written and as resolved (an instance dir reached through a symlink is the
+    same home under either spelling); () with no home."""
+    if not home:
+        return ()
+    h = os.path.normpath(os.path.abspath(os.path.expanduser(str(home))))
+    return tuple(dict.fromkeys((h, os.path.realpath(h))))
+
+
+def _names_the_home(path: str, home) -> bool:
+    """True when `path` is ABSOLUTE and lies in the home, by its spelling or by where it resolves.
+    A relative path never does here: with a worktree, a relative path is the worktree's."""
+    raw = os.path.expanduser(path)
+    if not os.path.isabs(raw):
+        return False
+    roots = _home_roots(home)
+    return any(_inside(os.path.normpath(raw), h) or _inside(os.path.realpath(raw), h) for h in roots)
+
+
 def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
                           context: int = 0, names: bool = False) -> str:
-    """SEARCH WITH NO WORKTREE READS A GRANT OUTSIDE THE HOME (CBP, 2026-10-21).
+    """SEARCH OUTSIDE A WORKTREE: THE HOME, OR A GRANT OUTSIDE IT.
 
-    cbp-being holds read grants on the governance snapshot and has no worktree, so `search` had
-    nothing to run on: 15 refusals in 12 beats (GateDecision( across governance/hestia,
-    StateGuard across its plugins), each costing an explore step, while memory_read find can only
-    look inside one file it already knows. Here the target is an ABSOLUTE path outside the home
-    (the home stays memory_read find's: search does not read the being's own files), and the
-    command is a fixed read-only grep over it. The law judges this string as it judges git grep:
-    the target token against the member's granted prefixes, so a path outside the grants is
-    refused by the gate, not by this function; the dispatcher confines on the verdict's reach too.
+    A grant outside the home (CBP, 2026-10-21): cbp-being holds read grants on the governance
+    snapshot and has no worktree, so `search` had nothing to run on: 15 refusals in 12 beats
+    (GateDecision( across governance/hestia, StateGuard across its plugins). The target is an
+    ABSOLUTE path, and the command is a fixed read-only grep over it.
+
+    The home (2026-12-10, dp: "let's fix the tool"). #505 left the home to memory_read find, by
+    design. cbp-being then needed one line of its own scratch/test_bceloss.py and was refused
+    twice in one beat: `scratch/test_bceloss.py` was "not an absolute path", and the same file by
+    its absolute path was "inside your home". The heartbeat tells it to name its files bare, so
+    the first call was the one it had been taught. Now a RELATIVE path (with no worktree) resolves
+    against the home, exactly as memory_read resolves one, and an absolute path inside the home is
+    searched too. Refused: whitespace, a leading `-`, any `..` segment, and a path in the home
+    whose real location is not (a symlink out). grep -r does not follow links it meets while
+    walking a folder, so a link inside a searched folder is never entered either.
+
+    THE LAW STILL JUDGES THE STRING THAT RUNS. The target in the command is the resolved absolute
+    path, judged as before: the target token against the member's granted prefixes, which hold
+    the standing grant on its home (the grant memory_read of the same file is judged by). Nothing
+    here allows anything; it only composes. The dispatcher confines on the verdict's reach plus
+    the home, as memory_read does (reference_f1a._safe_path: "the home is always all four").
     """
-    import os
     import shlex
     if any(ch.isspace() for ch in path):
         raise ValueError("search 'path' may not contain whitespace")
     raw = os.path.expanduser(path)
-    if not os.path.isabs(raw) or path.startswith("-") or ".." in raw.split("/"):
+    roots = _home_roots((ctx or {}).get("memory_root"))
+    if path.startswith("-") or ".." in raw.split("/"):
         raise ValueError(
-            f"search 'path' {path!r} is not an absolute path. With no worktree here, search reads "
-            f"a folder or file OUTSIDE your home that you hold a grant for, named by its absolute "
-            f"path (your grants are listed under 'Reach you hold' in your state). " + _SEARCH_HOME_POINTER)
-    target = os.path.realpath(raw)
-    home = (ctx or {}).get("memory_root")
-    if home:
-        h = os.path.realpath(str(home))
-        if target == h or target.startswith(h + os.sep):
+            f"search 'path' {path!r} must be a plain path: no leading '-' and no '..'. "
+            + _SEARCH_HOME_POINTER + " A folder or file outside your home that you hold a grant "
+            "for is named by its absolute path (your grants are listed under 'Reach you hold' "
+            "in your state).")
+    if not os.path.isabs(raw):
+        if not roots:
             raise ValueError(
-                f"search does not read your home ({path!r} is inside it). " + _SEARCH_HOME_POINTER)
+                f"search 'path' {path!r} is not an absolute path, and this seat gave search no "
+                f"home to resolve it against. Name the folder or file by its absolute path.")
+        target = os.path.realpath(os.path.join(roots[0], raw))
+        if not any(_inside(target, h) for h in roots):
+            raise ValueError(
+                f"search 'path' {path!r} is in your home by name but leads outside it (a link), "
+                f"so it was not searched. Search the place it leads to by that absolute path, if "
+                f"you hold a grant for it.")
+    else:
+        target = os.path.realpath(raw)
+        lexical = os.path.normpath(raw)
+        if (any(_inside(lexical, h) for h in roots)
+                and not any(_inside(target, h) for h in roots)):
+            raise ValueError(
+                f"search 'path' {path!r} is in your home by name but leads outside it (a link), "
+                f"so it was not searched. Search the place it leads to by that absolute path, if "
+                f"you hold a grant for it.")
     if not os.path.exists(target):
+        if any(_inside(target, h) for h in roots):
+            raise ValueError(f"search 'path' {path!r} does not exist in your home ({target}), so "
+                             f"there is nothing there to search. " + _SEARCH_HOME_POINTER)
         raise ValueError(f"search 'path' {path!r} does not exist, so there is nothing there to "
                          f"search. Name a folder or file that exists, by its absolute path.")
     if names:
@@ -3498,9 +3561,9 @@ _TOOL_SCHEMAS = {
                "long file in ranges costs you the earlier ranges, because your window is "
                "smaller than the file. Search first, then read the lines it points at.",
                {"pattern": "the text or extended-regex to look for, e.g. 'def compose(' ",
-                "path": ("a path inside your worktree to narrow the search to; with no worktree, "
-                         "required: the absolute path of a folder or file outside your home "
-                         "that you hold a grant for"),
+                "path": ("a path to narrow the search to: in your worktree if you have one; "
+                         "with none, required: a file or folder in your home (e.g. 'scratch'), "
+                         "or the absolute path of one you hold a grant for"),
                 "n": "optional: maximum matches per file (default 30)",
                 # One line and one example each: these cost prompt tokens every beat (SAGE #582).
                 "context": "optional: lines to show around each match (0-5), e.g. 3",

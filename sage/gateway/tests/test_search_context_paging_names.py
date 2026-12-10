@@ -107,15 +107,31 @@ def test_the_reach_target_is_read_from_a_names_command_and_from_no_other_find(tm
     assert B.reach_search_target(f"find {tmp_path} -name .git -prune -o -type f -exec cat") is None
 
 
-def test_names_does_not_read_the_home_or_a_relative_path_without_a_worktree(tmp_path):
+def test_names_lists_the_home_by_a_relative_or_an_absolute_path_without_a_worktree(tmp_path):
+    # 2026-12-10 (dp: "let's fix the tool"): the home is searched, a relative path is the home's
     home = tmp_path / "home"
     (home / "scratch").mkdir(parents=True)
-    for path, says in ((str(home / "scratch"), "does not read your home"),
-                       ("scratch", "not an absolute path")):
-        with pytest.raises(ValueError) as e:
-            B.search_command({"pattern": "*", "names": True, "path": path},
-                             {"worktree": None, "memory_root": str(home)})
-        assert says in str(e.value)
+    for path in (str(home / "scratch"), "scratch"):
+        cmd = B.search_command({"pattern": "*", "names": True, "path": path},
+                               {"worktree": None, "memory_root": str(home)})
+        assert B.reach_search_target(cmd) == os.path.realpath(home / "scratch"), path
+    with pytest.raises(ValueError) as e:
+        B.search_command({"pattern": "*", "names": True, "path": "../scratch"},
+                         {"worktree": None, "memory_root": str(home)})
+    assert "plain path" in str(e.value)
+
+
+def test_with_a_worktree_a_relative_path_is_the_worktrees_and_an_absolute_home_path_the_homes(tmp_path):
+    home = tmp_path / "home"
+    (home / "scratch").mkdir(parents=True)
+    ctx = {"worktree": "/wt", "memory_root": str(home)}
+    rel = B.search_command({"pattern": "x", "path": "scratch"}, ctx)
+    assert rel.startswith("git --no-pager -C /wt grep ") and rel.endswith(" -- /wt/scratch")
+    ab = B.search_command({"pattern": "x", "path": str(home / "scratch")}, ctx)
+    assert ab.startswith("grep -r ") and B.reach_search_target(ab) == os.path.realpath(home / "scratch")
+    with pytest.raises(ValueError) as e:   # outside both: the worktree's refusal, as before
+        B.search_command({"pattern": "x", "path": str(tmp_path)}, ctx)
+    assert "escapes your worktree" in str(e.value)
 
 
 # ---- the dispatcher, on a worktree ---------------------------------------------------------
@@ -272,6 +288,23 @@ def test_names_on_a_path_that_is_not_in_the_worktree_is_not_an_empty_folder(tmp_
     d._verdict.command = None
     r = d._do_search(BeingIntent("search", {"pattern": "*", "names": True, "path": "scratch"}))
     assert not r.ok and "no file or folder at scratch" in r.error and "instance home" in r.error
+    assert "by absolute path" in r.error
+
+
+def test_with_a_worktree_the_dispatcher_searches_the_home_by_absolute_path(tmp_path):
+    d, _ = _worktree(tmp_path, {"a.py": "needle in the worktree\n"})
+    (tmp_path / "home" / "scratch").mkdir(parents=True)
+    (tmp_path / "home" / "scratch" / "s.py").write_text("needle in the home\n")
+    args = {"pattern": "needle", "path": str(tmp_path / "home" / "scratch")}
+    d._verdict = types.SimpleNamespace(
+        command=B.search_command(args, {"worktree": d.worktree, "memory_root": d.memory_root}),
+        granted_reach=(), granted=())
+    r = d._do_search(BeingIntent("search", args))
+    assert r.ok, r.error
+    assert r.result["matches"] == 1 and r.result["lines"][0].endswith("s.py:1:needle in the home")
+    d._verdict.command = B.search_command({"pattern": "needle"}, {"worktree": d.worktree})
+    wt = d._do_search(BeingIntent("search", {"pattern": "needle"}))
+    assert wt.ok and wt.result["lines"] == ["a.py:1:needle in the worktree"], "the worktree, as before"
 
 
 # ---- the dispatcher, with no worktree (a grant outside the home) -------------------------------

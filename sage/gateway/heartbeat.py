@@ -664,13 +664,13 @@ def act_after_answer_on(instance) -> bool:
 # and in ITS terms: no verb names, no "tool", no "say" (SMALL_MODEL_LEGIBILITY 1.14: harness words in the answer
 # prompt became the being's MESSAGE, "I'm sorry I didn't call a tool"; test_the_prompt_is_only_the_pending_turn_
 # and_the_ask pins it). Derived from the canonical verbs, so it changes when they do.
-# search's fact says what it searches: the code repository checked out on this seat, not the being's
-# home. It said "search your own files" until the #354 follow-up, the phrasing that sent cbp-being asking
-# dp for a worktree so search could find a line in its own scratch file (see NO_WORKTREE_REFUSAL). Pinned
-# by test_no_worktree_ability_claims_the_home.
+# search's fact says what it searches. It said "search your own files" until the #354 follow-up, when
+# search could not read the home, and that phrasing sent cbp-being asking dp for a worktree. Since
+# 2026-12-10 search does read the home (dp: "let's fix the tool"), so the fact says so again, and names
+# the code repository and the grants beside it. Pinned by test_no_worktree_ability_claims_the_home.
 _ABILITIES = [("camera", "look through your eyes"),
-              ("search", "search the code repository checked out on this seat, or with none a "
-                         "folder you hold a grant for outside your home (not your home)"),
+              ("search", "search your home, folders you hold a grant for, and the code repository "
+                         "checked out on this seat if there is one"),
               ("pr_read", "read the fleet's pull requests"), ("recall", "recall memories"),
               ("peer_ask", "ask a sibling a question"), ("speak", "speak aloud"),
               ("web_search", "search the web a few times an hour (what comes back is other people's words)")]

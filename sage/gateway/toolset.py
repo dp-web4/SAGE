@@ -42,12 +42,13 @@ WORKTREE_VERBS = ("git_read", "search", "check", "patch_apply", "git_restore", "
 # full refusal the verb itself returns is being_gate_client.NO_WORKTREE_REFUSAL.
 #: Worktree verbs that still work with no worktree, on another target, so they are NOT marked
 #: unavailable there. search reads a grant outside the home by absolute path (CBP, 2026-10-21:
-#: 15 refused searches in 12 beats on the governance snapshot it holds read grants for).
+#: 15 refused searches in 12 beats on the governance snapshot it holds read grants for), and
+#: the home itself by a path relative to it (2026-12-10, dp: "let's fix the tool").
 REACH_VERBS = ("search",)
 NO_WORKTREE_HERE = {
-    "search": ("it searches a code-repository checkout (a worktree), or with none a folder outside "
-               "your home that you hold a grant for, by absolute path; not your home: to find a "
-               "line in your own files use memory_read with path and find"),
+    "search": ("it searches a code-repository checkout (a worktree), or with none your home by a "
+               "path relative to it, or a folder you hold a grant for by absolute path; for one "
+               "file, memory_read with path and find lists the lines that hold a literal text"),
     "git_read": ("it reads the git history of a code-repository checkout (a worktree), not "
                  "your home, and this seat has none; to read your own files use memory_read"),
     "check": ("it runs the test suites of a code-repository checkout (a worktree), not your "

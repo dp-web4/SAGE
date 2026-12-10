@@ -71,8 +71,10 @@ def test_a_dispatcher_that_would_run_a_different_command_refuses(tmp_path, monke
     monkeypatch.setattr(bgc, "_CONSEQUENTIAL", frozenset())
     c, d, seen = _wired(tmp_path)
     real = bgc.search_command
+    # the dispatcher's ctx is the one without the gate's game_stepper key (both carry memory_root
+    # since search reads the home, 2026-12-10)
     monkeypatch.setattr(bgc, "search_command",
                         lambda args, ctx=None: real(args, ctx) + " --and -e smuggled"
-                        if ctx is not None and "memory_root" not in ctx else real(args, ctx))
+                        if ctx is not None and "game_stepper" not in ctx else real(args, ctx))
     env = c.dispatch(BeingIntent("search", {"pattern": "needle"}))
     assert not env.ok and "not the command this dispatcher would execute" in (env.error or ""), env

@@ -258,7 +258,9 @@ def test_worktree_verbs_are_offered_to_every_being_and_said_unavailable_without_
     # Its line is no longer shown without a worktree (a REACH verb), so its text is held directly.
     assert all("this seat has none" in u[v] for v in toolset.WORKTREE_VERBS if v != "search")
     s = toolset.NO_WORKTREE_HERE["search"]
-    assert "memory_read" in s and "not your home" in s and "this seat has none" not in s and "find" in s
+    # since 2026-12-10 search reads the home: its line says how, and keeps memory_read find beside it
+    assert "memory_read" in s and "your home by a path relative to it" in s
+    assert "this seat has none" not in s and "find" in s
     assert not any(v in toolset.unavailable(None, "/some/worktree", {}) for v in toolset.WORKTREE_VERBS)
 
 
