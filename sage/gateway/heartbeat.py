@@ -5589,8 +5589,55 @@ def _clean_run_verdict(i, e):
     err = [ln.strip() for ln in str(res.get("stderr") or "").splitlines() if ln.strip()]
     if err:
         shown += f" (stderr ends: {err[-1][:120]})"
+    shown += _pytest_errors_clause(out)
     script = res.get("script")
     return f"ok: ran{' ' + str(script) if script else ''}, exit 0. {shown}"
+
+
+# A PYTEST FAILURE'S MESSAGE IS CUT BY PYTEST ITSELF BEFORE THE TAIL ABOVE CAN KEEP IT.
+# cbp-being 2026-12-11 16:49Z (beat heartbeat-acc868d0723d): scratch/test_bceloss.py calls
+# pytest.main() with no sys.exit, so the run exited 0 over 6 failures. The tail above kept
+# "...all_zeros - RuntimeError: all ... | FAILED ...all_ones - RuntimeError: all e... | 6 failed,
+# 3 passed": pytest's short summary cuts each message to the terminal width. The full line,
+# "E   RuntimeError: all elements of input should be between 0 and 1" (5 tests) and a ValueError
+# on target size [1, 0] vs input [0, 1] (1 test), sat mid-stdout, outside the cut. The reflect turn
+# wrote "6 failing tests (BCELoss edge cases with all-zero/one targets raising RuntimeError: all
+# values are NaN)" to its journal, its long-term memory and its say: the two test names it could
+# see, generalised to all six, and "all ..." completed from the docstrings it had just edited
+# ("produces NaN"). Over the last 1,500 cbp-being beats, a reflect-written error message matched
+# the run's own when the run exited non-zero (stderr's last line rides here) 885 of 972 times;
+# for exit-0 pytest runs, 0 of 47. So each distinct pytest error line rides here, uncut, once. No
+# counts: the run box had already cut 21,981 bytes from that stdout, so only 1 of the 6 E lines
+# survived, and "1x" would have been a false number. Where stdout was cut, the clause says so.
+PYTEST_ERROR_LINE = re.compile(r"^E\s+([A-Za-z_][\w.]*(?:Error|Exception|Failed|Exit|Interrupted)): (.+)$")
+PYTEST_ERRORS_MAX = 3          # distinct messages shown
+PYTEST_ERROR_CHARS = 140       # per message
+
+
+def _pytest_errors_clause(out: str) -> str:
+    """' (pytest's error lines, uncut: RuntimeError: ...; ValueError: ...)' from the first typed 'E '
+    line of each failure block in stdout, distinct, first-seen order; '' when there are none."""
+    msgs: list = []
+    in_block = False
+    for ln in out.splitlines():
+        if not ln.startswith("E "):
+            in_block = False
+            continue
+        if in_block:
+            continue                          # a failure's later E lines continue its first one
+        m = PYTEST_ERROR_LINE.match(ln)
+        if m:
+            in_block = True
+            msg = f"{m.group(1)}: {m.group(2).strip()}"[:PYTEST_ERROR_CHARS]
+            if msg not in msgs:
+                msgs.append(msg)
+    if not msgs:
+        return ""
+    shown = "; ".join(msgs[:PYTEST_ERRORS_MAX])
+    more = f"; and {len(msgs) - PYTEST_ERRORS_MAX} other messages" if len(msgs) > PYTEST_ERRORS_MAX else ""
+    cut = (", from the part of stdout the run kept; other failures' messages may differ"
+           if "more bytes not shown" in out else "")
+    return f" (pytest's error lines, uncut{cut}: {shown}{more})"
 
 
 def _record_line(i, e) -> str:
