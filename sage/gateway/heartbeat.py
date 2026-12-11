@@ -1240,6 +1240,25 @@ _LANDED_VERBS = ("memory_edit", "memory_write", "retire_note")
 # on a broken file; after, at the same rate either way, so it does not track the verdict. The last verdict on a target is the
 # file's state at reflect time: failed and refused writes change nothing on disk.
 _PARSE_VERDICT = re.compile(r"Python (?:cannot parse \S+ now: \w+ at line \d+|can parse \S+ now)")
+# A RUN'S EXIT CODE IS NOT ITS TESTS' VERDICT. A test file that ends `pytest.main([__file__])` without
+# sys.exit() exits 0 whatever its tests do, and this receipt said only "exits 0, 0". Measured on
+# cbp-being over 15,573 beats: 141 beats had an exit-0 run whose stdout ended with pytest's "N failed"
+# line, and in 22 of them the journal/todo/remember said the tests passed with no failure named
+# (7 on 2026-12-11 alone, scratch/test_bceloss.py: "exit code 0 (all 26 tests passed)" over "19 failed",
+# "all three runs exited with code 0 (all tests passed)" over "4 failed"). The journals copy this line's
+# exit wording. pytest's own summary line rides beside the exit codes, from the run's last such line.
+_PYTEST_SUMMARY = re.compile(
+    r"^=+ ((?:\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected|rerun)(?:, )?)+"
+    r"|no tests ran)(?: in [\d.]+s)?(?: \([^)]*\))? =+\s*$", re.M)
+
+
+def _pytest_summary(res) -> str:
+    """The last pytest summary line in a run result's stdout/stderr ('4 failed, 1 passed'), else ''."""
+    for stream in ("stdout", "stderr"):
+        found = _PYTEST_SUMMARY.findall(str(res.get(stream) or ""))
+        if found:
+            return found[-1].rstrip(", ")
+    return ""
 
 
 def receipts_this_beat(*turns) -> list:
@@ -1252,6 +1271,7 @@ def receipts_this_beat(*turns) -> list:
         if isinstance(tr, list):
             items.extend(i for i in tr if isinstance(i, tuple) and len(i) == 2)
     runs: dict = {}
+    summaries: dict = {}
     order: dict = {}
     verdicts: dict = {}
     answered: set = set()
@@ -1267,6 +1287,7 @@ def receipts_this_beat(*turns) -> list:
             script = str(res.get("script") or target or "?")
             runs.setdefault(script, []).append(res.get("exit"))
             order.setdefault(("run", script), None)
+            summaries[script] = (_pytest_summary(res), res.get("exit"))   # the LAST run's decides
         elif eff == "request_run" and target:
             order.setdefault(("request_run", target), None)
             # AN ANSWERED ASK IS NOT A PENDING ONE (#968). Measured 2026-12-07 on nomad-being: the seat
@@ -1288,8 +1309,15 @@ def receipts_this_beat(*turns) -> list:
     for (eff, target), n in order.items():
         if eff == "run":
             codes = runs[target]
-            out.append(f"run {target} exited {codes[0]}" if len(codes) == 1 else
-                       f"run {target} ran {len(codes)} times, exits " + ", ".join(str(c) for c in codes))
+            line = (f"run {target} exited {codes[0]}" if len(codes) == 1 else
+                    f"run {target} ran {len(codes)} times, exits " + ", ".join(str(c) for c in codes))
+            summary, last_exit = summaries.get(target, ("", None))
+            if summary:
+                line += (f", and pytest's own summary on the {'last ' if len(codes) > 1 else ''}run said:"
+                         f" {summary}")
+                if last_exit == 0 and re.search(r"\d+ (?:failed|errors?)\b", summary):
+                    line += " (exit 0 only means the script ended; it is not a pass)"
+            out.append(line)
         elif eff == "request_run" and target in answered:
             out.append(f"request_run {target}: the seat had already answered these exact bytes, and that"
                        " answer is in the receipt. Asking again ran nothing new")
