@@ -168,9 +168,71 @@ def test_pr_amend_asks_about_the_new_commit_against_the_branch_already_pushed(tm
     assert rec[-1]["verb"] == "pr_amend" and rec[-1]["base"] == "origin/legion-being/shadowed", rec
 
 
+def _slow_git(tmp_path, seconds):
+    """A `git` on PATH that sleeps before `git bundle` (packaging that is slow) and is the real git otherwise."""
+    import shutil
+    real = shutil.which("git")
+    bindir = tmp_path / "slowbin"
+    bindir.mkdir()
+    (bindir / "git").write_text(f'#!/bin/sh\n[ "$1" = bundle ] && sleep {seconds}\nexec {real} "$@"\n')
+    (bindir / "git").chmod(0o755)
+    return {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+
+
+def _committed(tmp_path):
+    _, wt, g = _repo(tmp_path)
+    (wt / "change.py").write_text("x = 1\n")
+    g("add", "-A")
+    g("commit", "-q", "-m", "a change")
+    return wt
+
+
+def test_slow_packaging_spends_the_one_budget_and_stops_the_shadow(tmp_path, monkeypatch):
+    """NOVA, SAGE #973 @74dea3f4: packaging had its own fixed 120 s, so a 5 s budget could hold the verb for two
+    minutes before the manager wait even began. Packaging now draws on the same deadline, and its whole process
+    group is killed when it runs out."""
+    monkeypatch.setenv(gms.TIMEOUT_ENV, "5")
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", answer={"ok": True})
+    monkeypatch.setenv(gms.SOCKET_ENV, str(sock))
+    try:
+        wt = _committed(tmp_path)
+        started = time.monotonic()
+        out = gms.ask(str(wt), "legion-being/work", "origin/legion/some-integration-target", "pr_open",
+                      memory_root=str(tmp_path), env=_slow_git(tmp_path, 60))
+        spent = time.monotonic() - started
+    finally:
+        mgr.close()
+    assert spent < 8, f"the shadow held the verb {spent:.1f} s on a 5 s budget"
+    assert out["asked"] is False and mgr.asked == [], out
+    assert out["summary"].startswith("not asked: timeout") and "packaging" in out["summary"], out["summary"]
+
+
+def test_packaging_and_the_manager_wait_share_one_deadline(tmp_path, monkeypatch):
+    """3 s of packaging then a silent manager, on a 5 s budget: the ask ends near 5 s, not 3 + 5."""
+    monkeypatch.setenv(gms.TIMEOUT_ENV, "5")
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", hang=True)
+    monkeypatch.setenv(gms.SOCKET_ENV, str(sock))
+    try:
+        wt = _committed(tmp_path)
+        started = time.monotonic()
+        out = gms.ask(str(wt), "legion-being/work", "origin/legion/some-integration-target", "pr_open",
+                      memory_root=str(tmp_path), env=_slow_git(tmp_path, 3))
+        spent = time.monotonic() - started
+    finally:
+        mgr.close()
+    assert len(mgr.asked) == 1, "packaging fit in the budget, so the manager was asked"
+    assert spent < 6.5, f"packaging and the wait each got a budget of their own: {spent:.1f} s"
+    assert out["summary"].startswith("not asked: timeout") and "waiting" in out["summary"], out["summary"]
+
+
 @pytest.mark.parametrize("answer,expect", [
     ({"asked": False, "why": "no socket"}, "not asked: no socket"),
-    ({"asked": True, "answer": {"ok": False, "code": "law.unavailable"}}, "would refuse: law.unavailable"),
+    ({"asked": True, "answer": {"ok": False, "code": "law.unavailable"}},
+     "no decision: law.unavailable (the manager could not consult the law)"),
+    ({"asked": True, "answer": {"ok": False, "code": "law_denied", "predicate": "law"}},
+     "would refuse: law_denied [law]"),
 ])
 def test_summary_reads_in_one_line(answer, expect):
     assert gms.summarize(answer) == expect
