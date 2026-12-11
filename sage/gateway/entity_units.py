@@ -95,7 +95,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
            seat_uids: Iterable[int] = (), speak_socket: str = "", no_body: bool = False, python: str = "",
            beat_args: Iterable[str] = (), caps: Dict[str, Tuple[int, int]] = None, pending_events: str = "",
            beat_timeout: str = "", hestia_shared: str = "", hestia_endpoint: str = "", seat: str = "",
-           membot_embed: str = "") -> dict:
+           membot_embed: str = "", git_manager_socket: str = "") -> dict:
     """Every path and name the units use, derived from the account. `acct` is a passwd entry.
 
     `no_body` is a statement about the machine: no cortex writes a body directory here and nothing speaks for
@@ -115,7 +115,7 @@ def layout(acct, member: str, model: str, body_dir: str, code: str = "", hestia_
             "beat_timeout": beat_timeout or str(BEAT_TIMEOUT_S),
             "instance": os.path.join(home, "instance"), "body_dir": body_dir, "hestia_socket": hestia_socket,
             "hestia_shared": hestia_shared, "hestia_endpoint": hestia_endpoint,
-            "seat": seat, "membot_embed": membot_embed or "auto",
+            "seat": seat, "membot_embed": membot_embed or "auto", "git_manager_socket": git_manager_socket,
             "model_url": model_url, "membot_dir": membot_dir or os.path.join(os.path.dirname(code.rstrip("/")), "membot", "current"),
             "env_file": os.path.join(home, ".config", "sage", "entity.conf"),
             "runner_socket": er.socket_path(home), "seat_uids": sorted(set(seat_uids)),
@@ -160,7 +160,11 @@ def render(lay: dict) -> Dict[str, str]:
         # The seat that composes the being's outward acts (being_gate_client.seat_name: pr_attribution and the
         # seed's "From the seat" header). Unset, both say they do not know (legion on #931).
         env.append(f"SAGE_SEAT={L['seat']}")
-    head = (f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
+    if L.get("git_manager_socket"):
+        # git-manager M2 (SAGE #973): pr_open / pr_amend / pr_sync ask the manager, in shadow, what it would do with
+        # each push. Unset, they do not ask (git_manager_shadow.configured).
+        env.append(f"SAGE_GIT_MANAGER_SOCKET={L['git_manager_socket']}")
+    head =(f"# {L['member']} as its own account, {L['name']} (uid {L['uid']}). Rendered by sage/gateway/entity_units.py\n"
             f"# (SAGE #834): edit the command's arguments and render again, not this file.\n")
     u = L["unit_dir"]
     out = {L["env_file"]: head + "\n".join(env) + "\n"}
@@ -280,6 +284,9 @@ def _tcp(url: str) -> Tuple[bool, str]:
             return True, ""
     except OSError as e:
         return False, str(e)
+
+
+GIT_MANAGER_ROW = "the git manager's socket (its pushes are asked about in shadow; it is known there by its uid)"
 
 
 def readiness(lay: dict) -> List[dict]:
@@ -408,6 +415,12 @@ def readiness(lay: dict) -> List[dict]:
         rows.append({"what": "the body's voice (it speaks through the machine's speak service)", "where": "(none given)",
                      "ok": False, "why": "no --speak-socket: this account cannot reach the machine's audio session itself",
                      "fix": "run sage.embodiment.speak_service as the machine's account, then pass --speak-socket"})
+    if lay.get("git_manager_socket"):
+        # Asked only when named: the shadow ask is optional, and absent it never fails a verb. Named and out of
+        # reach, every ask would answer "not asked" for a week nobody meant to spend that way.
+        path(GIT_MANAGER_ROW, lay["git_manager_socket"], os.R_OK | os.W_OK,
+             fix="the git manager's system unit (hestia tools/git_manager.service.example) makes its socket for "
+                 "every local account; it knows the being by uid from its members file")
     ok, why = _tcp(lay["model_url"])
     rows.append({"what": "the model server", "where": lay["model_url"], "ok": ok, "why": why,
                  "fix": "" if ok else "start the model server"})
@@ -783,6 +796,10 @@ def add_machine_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--membot-embed", default="", choices=("", *MEMBOT_EMBED), metavar="BACKEND",
                     help=f"the memory server's embedding backend, one of {', '.join(MEMBOT_EMBED)} (default auto; a "
                          "machine that keeps the being's model pinned in VRAM names ollama, so auto cannot embed beside it)")
+    ap.add_argument("--git-manager-socket", default="", metavar="PATH",
+                    help="the git manager's unix socket (e.g. /run/git-manager/git.sock), written to entity.conf as "
+                         "SAGE_GIT_MANAGER_SOCKET: the being's PR verbs ask it, in shadow, what it would do with each "
+                         "push (git-manager M2; default: not set, nothing is asked)")
     ap.add_argument("--no-body", action="store_true",
                     help="this machine has no cortex and no voice: no body directory or speak socket is named or checked")
     ap.add_argument("--pending-events", default="", metavar="PATH",
@@ -853,7 +870,10 @@ def machine_facts(a: argparse.Namespace) -> Tuple[dict, str]:
         # and nothing downstream would notice (legion on #945).
         return {}, (f"refused: --seat {seat!r} and machine {machine!r} disagree: the seat on this machine is "
                     f"{machine}-<model>")
-    return {"no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
+    gm = getattr(a, "git_manager_socket", "")
+    if gm and (not os.path.isabs(gm) or gm.split() != [gm] or any(c in gm for c in UNIT_SPECIAL)):
+        return {}, f"refused: --git-manager-socket {gm!r} must be an absolute path with no space and none of {UNIT_SPECIAL}"
+    return {"git_manager_socket": gm, "no_body": a.no_body, "python": a.python, "beat_args": a.beat_arg, "caps": caps,
             "pending_events": a.pending_events, "beat_timeout": a.beat_timeout,
             "hestia_shared": a.hestia_shared, "hestia_endpoint": a.hestia_endpoint, "machine": machine,
             "seat": seat, "membot_embed": getattr(a, "membot_embed", "")}, ""
