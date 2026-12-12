@@ -548,15 +548,52 @@ def _old_spans_other_lines(lines: list, old: str, s0: int, s1: int) -> str:
     if "\n" not in body:
         return ""
     k = body.count("\n") + 1
-    if k == s1 - s0 + 1 or s0 - 1 + k > len(lines):
+    if k == s1 - s0 + 1:
         return ""
-    if "".join(lines[s0 - 1:s0 - 1 + k]).rstrip("\n") != body:
-        return ""
+    if s0 - 1 + k > len(lines) or "".join(lines[s0 - 1:s0 - 1 + k]).rstrip("\n") != body:
+        return _range_is_head_of_old(lines, body, s0, s1)
     end = s0 + k - 1
     n = s1 - s0 + 1
     return (f"\nYour old IS lines {s0}-{end} exactly ({k} lines), but your range is "
             f"{s0}-{s1} ({n} line{'' if n == 1 else 's'}). A multi-line old has to be the whole range. Send "
             f"the same edit with end_line {end}, or send no old at all.")
+
+
+def _range_is_head_of_old(lines: list, body: str, s0: int, s1: int) -> str:
+    """A range edit refused because a multi-line old runs past the range, AND the range's lines
+    are exactly old's first lines, names the first of old's lines that the file does not have.
+
+    Measured on cbp-being 2026-12-11 11:32Z (beat heartbeat-4c6e06f577ad): start_line 29, no
+    end_line, a 2-line old whose line 1 was line 29 exactly and whose line 2 was not line 30.
+    The refusal showed "Those lines are now:" + line 29, which is character for character the
+    first line it had sent, so nothing on screen differed; its journal put the miss down to
+    "line breaks". Census of its whole history the same hour: 103 range refusals with a
+    multi-line old longer than the range and no span note, 26 of them showing only text
+    identical to the head of old. Nothing is retargeted: this only says where old and the file
+    part."""
+    want = body.split("\n")
+    n = s1 - s0 + 1
+    if len(want) <= n:
+        return ""
+    have = [x.rstrip("\n") for x in lines[s0 - 1:]]
+    if have[:n] != want[:n]:
+        return ""
+    j = n
+    while j < len(want) and j < len(have) and have[j] == want[j]:
+        j += 1
+    if j == len(want):
+        return ""  # old IS the text from s0: _old_spans_other_lines says so
+
+    def cut(s):
+        return s if len(s) <= 160 else s[:160] + "..."
+    shown = f"line {s0}" if n == 1 else f"lines {s0}-{s1}"
+    match = (f"your line 1 matches line {s0}" if j == 1
+             else f"your lines 1-{j} match lines {s0}-{s0 + j - 1}")
+    tail = (f"the file's line {s0 + j} is {cut(have[j])!r}." if j < len(have)
+            else "the file ends there.")
+    return (f"\nThe {shown} shown above IS the start of your old, exactly; the miss is past "
+            f"{'it' if n == 1 else 'them'}. Your old is {len(want)} lines: {match}. "
+            f"Your line {j + 1} is {cut(want[j])!r}; {tail}")
 
 
 def _range_for_each_copy(text: str, old: str, at: list) -> str:
