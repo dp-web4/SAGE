@@ -64,3 +64,32 @@ jobs:
         run: >-
           python -m pytest -q
           sage/gateway/tests/test_preflight_cpt_per_model.py
+
+  search-verb:
+    # The being's `search` verb: what it composes, what the law is shown, where the dispatcher
+    # confines it, and what the being is told. Hermetic (real git/grep/find on temp dirs, a fake
+    # witness chain); tests that need the real hestia law skip with their reason.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the isolated test runner
+        run: python -m pip install 'pytest==9.0.3' 'pytest-asyncio==1.3.0'
+      - name: Check the search verb and the texts that describe it
+        env:
+          SAGE_TEST_LIVE_HESTIA: '0'
+          SAGE_ACTIVITY_REPORT: '0'
+          SAGE_NO_SYSTEMD: '1'
+        run: >-
+          python -m pytest -q
+          sage/gateway/tests/test_search_granted_reach.py
+          sage/gateway/tests/test_search_context_paging_names.py
+          sage/gateway/tests/test_search_names_home_find.py
+          sage/gateway/tests/test_search_literal_fallback.py
+          sage/gateway/tests/test_search_perl_syntax.py
+          sage/gateway/tests/test_the_judged_command_reaches_the_dispatcher.py
+          sage/gateway/tests/test_worktree_reaches_the_gate.py
+          sage/gateway/tests/test_body_and_gaze.py
+          sage/gateway/tests/test_answer_context.py

@@ -3503,15 +3503,18 @@ class HestiaF1aDispatcher:
 
     # -- search: find a symbol without reading the file it is in -----------------
     def _do_reach_search(self, intent: BeingIntent) -> ResultEnvelope:
-        """search with no worktree: a read-only grep over a grant outside the home
+        """search outside a worktree: a read-only grep over the being's home or a grant outside it
         (being_gate_client._reach_search_command). Same contract as the worktree search: the
         string the law judged is the string that runs, the act is witnessed, rc>1 with no match
-        is a failure and never an absence, and absence names what was searched."""
+        is a failure and never an absence, and absence names what was searched. Reached with no
+        worktree, and with one when the path is an absolute path in the home."""
         import shlex
         import subprocess
         from sage.gateway.being_gate_client import search_command, reach_search_target, search_page
+        wt = self.worktree if self.worktree and os.path.isdir(self.worktree) else None
         try:
-            cmd = search_command(intent.args, {"worktree": None, "memory_root": self.memory_root})
+            cmd = search_command(intent.args, {"worktree": wt,
+                                               "memory_root": getattr(self, "memory_root", None)})
             context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
@@ -3525,18 +3528,21 @@ class HestiaF1aDispatcher:
                 "dispatcher would execute." if judged else
                 "search refused: no judged command reached the dispatcher, so nothing "
                 "authorized this search."))
-        # THE DISPATCHER CONFINES TOO, on the verdict's own reach (as memory_read does): the law
-        # allowed this target, and a target no grant covers is refused here even if it did not.
+        # THE DISPATCHER CONFINES TOO, on the verdict's own reach plus the home, as memory_read
+        # does (reference_f1a._safe_path: the home is always all four): the law allowed this
+        # target, and a target neither the home nor a grant covers is refused here even if it did.
         target = reach_search_target(cmd)
         reach = _granted_reach_of(getattr(self, "_verdict", None))
-        inside = target is not None and any(
-            target == os.path.realpath(r) or (rec and target.startswith(os.path.realpath(r) + os.sep))
-            for r, rec, *md in reach if _mode_has(md, "r"))
+        home = os.path.realpath(self.memory_root) if getattr(self, "memory_root", None) else None
+        inside = target is not None and (
+            bool(home) and (target == home or target.startswith(home + os.sep))
+            or any(target == os.path.realpath(r) or (rec and target.startswith(os.path.realpath(r) + os.sep))
+                   for r, rec, *md in reach if _mode_has(md, "r")))
         if not inside:
             return ResultEnvelope(ok=False, error=(
-                f"search refused: {target or 'that path'} is outside the reach you hold. "
-                f"Your grants are listed under 'Reach you hold' in your state; search a folder "
-                f"inside one of them."))
+                f"search refused: {target or 'that path'} is outside the reach you hold, and not "
+                f"in your home. Your grants are listed under 'Reach you hold' in your state; "
+                f"search a folder inside one of them, or a file or folder in your home."))
         pattern = str(intent.args.get("pattern", ""))
         begin = self._call("hestia_begin_action", {"tool_name": "search", "target": pattern[:80]})
         err = _hestia_error(begin)
@@ -3617,16 +3623,22 @@ class HestiaF1aDispatcher:
         than universal."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, search_page, NO_WORKTREE_REFUSAL
+        from sage.gateway.being_gate_client import (search_command, search_page, NO_WORKTREE_REFUSAL,
+                                                    reach_search_target)
         if not self.worktree or not os.path.isdir(self.worktree):
             if str(intent.args.get("path", "") or "").strip():
                 return self._do_reach_search(intent)
             return ResultEnvelope(ok=False, pending=True, note=NO_WORKTREE_REFUSAL["search"])
         try:
-            cmd = search_command(intent.args, {"worktree": self.worktree})
+            cmd = search_command(intent.args, {"worktree": self.worktree,
+                                               "memory_root": getattr(self, "memory_root", None)})
             context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
+        # An absolute path in the home searches the home even with a worktree (2026-12-10): the
+        # composer returned the reach grep, which has its own confinement and result shape.
+        if reach_search_target(cmd) is not None:
+            return self._do_reach_search(intent)
         judged = getattr(getattr(self, "_verdict", None), "command", None)
         if judged is not None and judged != cmd:
             return ResultEnvelope(ok=False, error=(
@@ -3679,9 +3691,10 @@ class HestiaF1aDispatcher:
                     f"{proc.returncode}, so nothing was listed. git said: {stderr_first[:200]}"
                     if not answered else
                     f"search found no file or folder at {where} in your worktree, so nothing was "
-                    f"listed. names lists what is inside your WORKTREE, by a path relative to it; "
-                    f"your instance home (notes/, scratch/) is not there: memory_read with a "
-                    f"folder's path lists that folder."))
+                    f"listed. With a worktree, a relative path names a place inside your WORKTREE; "
+                    f"your instance home (notes/, scratch/) is not there: search it by absolute "
+                    f"path ({self._home_or_word()}/...), or memory_read a folder's path to list "
+                    f"that folder."))
             got = _shape_names(proc.stdout or "", target, pattern, skip, os.path.realpath(self.worktree))
             return ResultEnvelope(ok=True, witness_id=action_id, result={
                 "pattern": pattern, "searched": where, **got,
@@ -3742,12 +3755,13 @@ class HestiaF1aDispatcher:
             if missing:
                 return ResultEnvelope(ok=False, witness_id=action_id, error=(
                     f"search found no file at {where} in your worktree, so this is NOT an "
-                    f"absence of {pattern!r} — nothing was searched. `search` runs inside "
-                    f"your WORKTREE and sees only files git tracks there. A relative path "
-                    f"here is not the same path `memory_read` takes: memory_read resolves "
-                    f"relative paths inside your instance home (todo.md, journal.md, "
-                    f"heartbeats.jsonl, notes/, scratch/), and `search` does not reach "
-                    f"them." + self._home_find_door(str(intent.args.get("path") or ""), pattern)))
+                    f"absence of {pattern!r} — nothing was searched. With a worktree, a "
+                    f"relative path in `search` names a file git tracks in your WORKTREE. It is "
+                    f"not the same path `memory_read` takes: memory_read resolves relative "
+                    f"paths inside your instance home (todo.md, journal.md, heartbeats.jsonl, "
+                    f"notes/, scratch/), and `search` reaches those by absolute path "
+                    f"({self._home_or_word()}/{where})."
+                    + self._home_find_door(str(intent.args.get("path") or ""), pattern)))
             return ResultEnvelope(ok=True, witness_id=action_id, result={
                 "pattern": pattern, **_literal_key(pattern), "searched": where, "matches": 0,
                 "searched_a_real_file": True,
@@ -3760,6 +3774,11 @@ class HestiaF1aDispatcher:
             "pattern": pattern, **_literal_key(pattern), "searched": where,
             **_shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=True)})
 
+
+    def _home_or_word(self) -> str:
+        """The home's absolute path for a refusal to name, or the words when this seat has none."""
+        root = getattr(self, "memory_root", None)
+        return os.path.realpath(root) if root else "<your home>"
 
     def _home_find_door(self, rel: str, pattern: str) -> str:
         """The way to find text in a home file, for a search that missed the worktree (SAGE #781).
