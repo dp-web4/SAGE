@@ -41,7 +41,12 @@ What the analogy explains:
 - **Coarse before fine.** Fix the structure first and the details last. Detail work at the wrong level is wasted.
 - **Zooming out is re-noising.** When refinement stalls (the same failures under every variation), go back up a level and refine again from there.
 - **A wrong goal converges to a confident wrong result.** SAGE's own [Agent Zero discovery](../sections/agent_zero_discovery.md) is the textbook case: with a loss that rewarded blank cells, "refinement" converged to outputting all zeros and scored 71%.
-- **Every step should measurably reduce the distance to the goal.** Otherwise it's drift, not refinement.
+- **Every step needs a reason grounded in the goal, at the relevant level, and its observed outcome should inform the next step.** (Wording refined with Nova.) A step can earn its place in three ways:
+  - **improve the result;**
+  - **test an assumption that matters;**
+  - **improve the means for further work,** e.g. build an instrument or change level.
+
+  Building a renderer may not improve the board at all. Its first useful output may show the board is worse than we thought. A step that did none of the three is drift, not refinement. And some apparent noise is evidence that the goal itself was formulated badly. Attention decides whether to refine within the frame or to reconsider the frame.
 
 ## Evidence from the record
 
@@ -80,11 +85,32 @@ What the analogy explains:
 10. **Know which level you're on.** Coarse before fine; zoom out when the same failures repeat; commit, then refine.
 11. **Measurement hygiene.** Null and random controls, noise floors, replicates, and hidden-set transfer.
 12. **The self belongs in the world model.** "What will happen?" becomes "what is likely to happen if *I* do this, here, now?" The agent needs a model of its own capabilities, tools, budget, blind spots and uncertainty, so it can weigh the cost of an action before paying it. A harness should tell the agent what it can and can't perceive, and how much time and budget remain.
-13. **Retained history needs correction.** History keeps mistakes as well as lessons, and a decision never revisited hardens an error into a skill. Keep each retained decision with its source and date, and let contradicting evidence reopen it.
+13. **Retained history needs correction, and keeps the correction.** History keeps mistakes as well as lessons, and a decision never revisited hardens an error into a skill. Keep three things apart wherever practical:
+    - what was **observed;**
+    - what was **inferred** from it;
+    - what later evidence **changed.**
 
-## Growing new effectors
+    Keep each with its source and date, and let contradicting evidence reopen it. Keep the reason a belief changed, not just the new belief, so the same mistake can be recognised in another form. A false account of a cause doesn't only misdescribe the past. It points the next intervention at the wrong place. The participant's beliefs about how reliable its own instruments are belong in the same correctable record.
 
-A biological participant's effectors are its body. In this record, the decisive effectors were **made during the task**: an agent's own layout tools, model-written game solvers and world models, synthesised controllers. An artificial participant can grow new hands mid-task, and code is how. This may be where artificial participants differ most from biological ones. It's why "code is the prime effector" sits in the foundation.
+## Growing new hands
+
+Humans extend their capacities with tools too, code included. What's different for a software participant is the **speed and directness** with which it can build, exercise and revise parts of its own operating environment *during the task itself*. In this record, the decisive effectors were made mid-task:
+- an agent's own layout tools;
+- model-written game solvers and world models;
+- synthesised controllers.
+
+Code is how. That's why "code is the prime effector" sits in the foundation.
+
+Building a tool also **changes the self-model**:
+- A renderer changes what the participant can perceive.
+- A controller changes what it can do.
+- A checker changes what it can evaluate.
+
+There's a real distance between "I wrote a tool" and "I can now reliably do this, under these conditions, at this cost". The uptake sequence (called, read, acted on) measures that distance. A tool's existence is only the start of its becoming part of the process, and its effects have to come back round the loop.
+
+**New hands need new ways of seeing what they did.** Greater power to act, without a matching way to see its consequences, just makes a participant more effective at producing changes it can't evaluate.
+
+The question to carry into each task (Nova): *when a participant builds a new capability, what must change in its perception, memory and self-model for that capability to become part of how it actually acts?*
 
 ## Companion essay
 
