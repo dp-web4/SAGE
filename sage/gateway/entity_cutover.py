@@ -41,6 +41,9 @@ failed. The old path stays as a link to the new one, so every tool that names th
 WHAT UNDO DOES NOT RESTORE. Undo gives every file back to the operator's uid and primary group. A file that
 had some other owner before the cutover comes back as the operator's, and the group-write bit the cutover
 added stays. The unit files written into the being's home stay too; they are inert once its units are disabled.
+So do the hub identity file and the copy of its seed that the cutover placed there (#971): the being's own key in
+its own home, unused once its drain runs as the operator again. A later cutover finds the file, places nothing, and
+its readiness row checks it as the account (never by sourcing it as root).
 """
 from __future__ import annotations
 
@@ -261,6 +264,8 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
          "undo": [["chown", "-R", back_to, dest]]},
         {"what": "leave the old path as a link to the new one", "do": [["ln", "-s", dest, old]], "undo": [["rm", old]]},
         *([grant_step(scope_cmd, lay["member"], old, dest)] if scope_cmd else []),
+        # Before its units start, so the being's first send already signs as itself (#971).
+        *([hub] if (hub := hub_identity_step(lay, operator_home or os.path.join("/home", operator))) else []),
         {"what": f"let {name}'s user manager run without a login", "do": [["loginctl", "enable-linger", name]],
          "undo": [["loginctl", "disable-linger", name]]},
         {"what": f"start the being's own units as {name}",
@@ -273,8 +278,47 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
     return out
 
 
+HUB_STEP_WHAT = "place the being's hub identity in its own home"
+HUB_ENV_SCRIPT = os.path.join("sage", "scripts", "being_hub_env.sh")
+
+
+def hub_identity_step(lay: dict, operator_home: str) -> Optional[dict]:
+    """SAGE #971. After the cutover the being's drain runs as its account and looks for its identity file in the
+    account's home (entity_units.HUB_ID_ROW). The join scripts left the seed in the operator's home. This step
+    gives the account a copy of the seed (install: owned by it, mode 600, parents 700; no key byte is read here)
+    and generates the identity file with being_hub_env.sh --home --owner, which refuses unless the seed derives the
+    published key. None when the account already has its file, or the operator holds no seed to give it (the
+    readiness row then says how to mint one). Undo removes only what this step made in the account's home."""
+    member, name = lay["member"], lay["name"]
+    out = eu.hub_identity_path(lay)
+    if os.path.lexists(out):
+        return None
+    seed_src = os.path.join(operator_home, ".web4", member, "channel_key.bin")
+    if not operator_home or not os.path.isfile(seed_src):
+        return None
+    if eu.hub_identity_blockers(lay):                # a link or non-directory on the way: the row says which
+        return None
+    web4 = os.path.join(lay["home"], ".web4")
+    seed_dst = os.path.join(web4, member, "channel_key.bin")
+    as_acct = ["runuser", "-u", name, "--"]
+    # ROOT OPENS ONLY THE OPERATOR'S SEED (review of #972). Everything under the account's home is made, written and
+    # removed AS the account: that home is the account's to rearrange, so a link planted in it must reach no further
+    # than the account already can. Root opens the seed (the operator's path) and hands it over stdin; the account
+    # writes it with umask 077 and O_EXCL (set -C), so a file or link already at the destination is refused.
+    do, undo = [], [as_acct + ["rm", "-f", out]]
+    if not os.path.lexists(seed_dst):                # never write over a seed the account already holds
+        do += [as_acct + ["sh", "-c", 'umask 077; mkdir -p "$0"', os.path.dirname(seed_dst)],
+               ["sh", "-c", 'exec runuser -u "$0" -- sh -c \'umask 077; set -C; exec cat > "$0"\' "$2" < "$1"',
+                name, seed_src, seed_dst]]
+        undo.append(as_acct + ["rm", "-f", seed_dst])
+    do.append(["env", f"HUB_MESH_ENV={os.path.join(operator_home, '.config', 'hub-mesh' + '.env')}", "bash",
+               os.path.join(lay["code"], HUB_ENV_SCRIPT), member, "--sage", lay["code"], "--home", lay["home"],
+               "--owner", name])
+    return {"what": HUB_STEP_WHAT, "do": do, "undo": undo}
+
+
 def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict, record_ack: bool,
-             undo: bool = False) -> List[str]:
+             undo: bool = False, places_hub_identity: bool = False) -> List[str]:
     """Every reason not to start. Empty means go."""
     why = []
     dest = lay["instance"]
@@ -296,7 +340,8 @@ def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict
         why.append(f"{dest} already exists: it will not be written over")
     # With no body and no pending set named, install makes the one beside the wake door too. A set named by
     # --pending-events is the operator's to make, so its row is held like any other.
-    made = CREATED_BY_CUTOVER + ((eu.PENDING_ROW,) if lay["pending_dir"] else ())
+    made = CREATED_BY_CUTOVER + ((eu.PENDING_ROW,) if lay["pending_dir"] else ()) \
+        + ((eu.HUB_ID_ROW,) if places_hub_identity else ())
     for r in rows:
         if not r["ok"] and (r["what"] not in made or "no --seat-uid" in r["why"]):
             why.append(f"not reachable by the account: {r['what']} at {r['where']}" + (f" (needs: {r['fix']})" if r["fix"] else ""))
@@ -433,7 +478,8 @@ def main(argv=None) -> int:
         if grant.get("probe") == "":
             print(f"  not checked whether hestia can see inside {lay['home']}: no directory in it to ask about yet")
     why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
-                   grant, a.record_still_in_home, undo=a.undo)
+                   grant, a.record_still_in_home, undo=a.undo,
+                   places_hub_identity=any(s["what"] == HUB_STEP_WHAT for s in todo))
     order = list(reversed(todo)) if a.undo else todo
     key = "undo" if a.undo else "do"
     print(("Putting the being back:" if a.undo else f"Moving {a.member} onto its account {lay['name']}:"))
