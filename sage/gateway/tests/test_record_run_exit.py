@@ -90,3 +90,59 @@ def test_a_short_clean_run_shows_all_its_stdout_and_its_last_stderr_line():
     assert "not shown" not in line
     empty = _record_line(I("run", {"path": "t.py"}), E(True, {**ok, "stdout": "", "stderr": ""}))
     assert empty.endswith("exit 0. no stdout")
+
+
+# cbp-being 2026-12-11 16:49Z, scratch/test_bceloss.py: pytest.main() without sys.exit, so exit 0 over
+# 6 failures; pytest's short summary cut every message to "RuntimeError: all ..." before the tail kept it.
+def _failure(name, *e_lines):
+    return (f"________________________________ {name} ________________________________\n\n"
+            "    def test():\n>       loss = F.binary_cross_entropy(logits, targets)\n\n"
+            + "".join(f"E       {ln}\n" for ln in e_lines)
+            + "\n/tmp/.local/lib/python3.12/site-packages/torch/nn/functional.py:3569: RuntimeError\n")
+
+
+RANGE = "RuntimeError: all elements of input should be between 0 and 1"
+SIZE = ("ValueError: Using a target size (torch.Size([1, 0])) that is different to the input size "
+        "(torch.Size([0, 1])) is deprecated. Please ensure they have the same size.")
+NAMES = ["1d_targets_accepted", "2d_targets_accepted", "1d_targets_raises_error",
+         "edge_case_empty_batch", "edge_case_all_zeros", "edge_case_all_ones"]
+PYTEST_EXIT0 = {
+    "script": "test_bceloss.py", "files": ["test_bceloss.py"], "exit": 0, "stderr": "",
+    "stdout": ("============================= test session starts ==============================\n"
+               "collecting ... collected 9 items\n\n"
+               + "".join(f"test_bceloss.py::test_bceloss_{n} FAILED\n" for n in NAMES)
+               + "\n=================================== FAILURES ===================================\n"
+               + "".join(_failure(n, SIZE if "empty" in n else RANGE) for n in NAMES)
+               + "=========================== short test summary info ============================\n"
+               + "".join(f"FAILED test_bceloss.py::test_bceloss_{n} - "
+                         + ("ValueError: Usin...\n" if "empty" in n else "RuntimeError: all ...\n") for n in NAMES)
+               + "========================= 6 failed, 3 passed in 0.29s ==========================\n")}
+
+
+def test_an_exit_0_pytest_runs_cut_messages_ride_uncut_once_each():
+    from sage.gateway.heartbeat import _record_line
+    line = _record_line(I("run", {"path": "scratch/test_bceloss.py"}), E(True, PYTEST_EXIT0))
+    assert "6 failed, 3 passed" in line                               # the tail is unchanged
+    assert f"(pytest's error lines, uncut: {RANGE}; {SIZE[:140]})" in line
+    assert line.count("all elements of input should be between 0 and 1") == 1
+
+
+def test_pytest_errors_clause_bounds_and_absence():
+    from sage.gateway.heartbeat import _pytest_errors_clause, _record_line
+    # no E lines (a clean pytest run, a plain script): nothing added, the old line is byte-identical
+    assert _pytest_errors_clause("3 passed\n") == ""
+    ok = {**RUN_FAIL, "exit": 0, "stdout": "3 passed\n", "stderr": ""}
+    assert _record_line(I("run", {"path": "t.py"}), E(True, ok)).endswith("exit 0. stdout: 3 passed")
+    # a failure's continuation E lines are not counted as another failure
+    two = "E       ValueError: first line\nE       second line of the same message\nE       KeyError: 'x'\n"
+    assert _pytest_errors_clause(two) == " (pytest's error lines, uncut: ValueError: first line)"
+    # an untyped assert line is skipped; the typed line in the same block is taken
+    assert _pytest_errors_clause("E       assert 0.5 > 1.0\nE       AssertionError: boom\n") == \
+        " (pytest's error lines, uncut: AssertionError: boom)"
+    # more than three distinct messages: three shown, the rest counted
+    many = "".join(f"E   RuntimeError: m{i}\n\nx.py:1: RuntimeError\n" for i in range(5))
+    assert _pytest_errors_clause(many).endswith("RuntimeError: m1; RuntimeError: m2; and 2 other messages)")
+    # stdout the run box cut: the clause says the lines come from the kept part
+    cut = "E   RuntimeError: kept\n[… 21981 more bytes not shown. Print less, or print a summary …]\n"
+    assert _pytest_errors_clause(cut) == (" (pytest's error lines, uncut, from the part of stdout the run kept;"
+                                          " other failures' messages may differ: RuntimeError: kept)")
