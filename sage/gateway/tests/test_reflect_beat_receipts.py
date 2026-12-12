@@ -135,3 +135,44 @@ def test_a_later_unanswered_ask_on_the_same_target_is_pending():
     r = receipts_this_beat(SimpleNamespace(trace=[answered, edit, queued]), None)
     assert f"request_run {p} was only asked for: the seat has not run it, so no result of it exists yet" in r, r
     assert not any("already answered" in line for line in r), r
+
+
+# A RUN'S EXIT CODE IS NOT ITS TESTS' VERDICT. cbp-being 2026-12-11 10:09Z: scratch/test_bceloss.py ends
+# pytest.main([__file__]) with no sys.exit, so both runs exited 0 over "4 failed, 1 passed"; the receipt
+# said "exits 0, 0" and the journal/todo/remember wrote that every test passes.
+BCE = "scratch/test_bceloss.py"
+BCE_TAIL = ("FAILED test_bceloss.py::test_bceloss_wrong_shape_bceloss - Failed: DID NOT RA...\n"
+            "========================= 4 failed, 1 passed in 0.25s ==========================\n")
+
+
+def _pyrun(code, stdout, script=BCE):
+    return (BeingIntent("run", {"path": script}),
+            ResultEnvelope(ok=True, result={"script": script, "exit": code, "stdout": stdout, "stderr": ""}))
+
+
+def test_an_exit_0_run_that_printed_failures_says_the_failures_and_that_0_is_not_a_pass():
+    r = receipts_this_beat(SimpleNamespace(trace=[_pyrun(0, BCE_TAIL), _pyrun(0, BCE_TAIL)]), None)
+    assert r == [f"run {BCE} ran 2 times, exits 0, 0, and pytest's own summary on the last run said:"
+                 " 4 failed, 1 passed (exit 0 only means the script ended; it is not a pass)"], r
+
+
+def test_the_last_runs_summary_decides_and_a_clean_summary_gets_no_warning():
+    early = "=== 3 failed, 1 passed, 1 warning, 1 error in 0.31s ===\n"
+    late = "============================== 5 passed in 0.12s ===============================\n"
+    r = receipts_this_beat(SimpleNamespace(trace=[_pyrun(0, early)]), SimpleNamespace(trace=[_pyrun(0, late)]))
+    assert r == [f"run {BCE} ran 2 times, exits 0, 0, and pytest's own summary on the last run said:"
+                 " 5 passed"], r
+    one = receipts_this_beat(SimpleNamespace(trace=[_pyrun(0, early)]), None)
+    assert one == [f"run {BCE} exited 0, and pytest's own summary on the run said: 3 failed, 1 passed,"
+                   " 1 warning, 1 error (exit 0 only means the script ended; it is not a pass)"], one
+
+
+def test_a_nonzero_exit_keeps_the_summary_without_the_exit_0_note():
+    r = receipts_this_beat(SimpleNamespace(trace=[_pyrun(1, "== 2 failed in 1.02s (0:00:01) ==\n")]), None)
+    assert r == [f"run {BCE} exited 1, and pytest's own summary on the run said: 2 failed"], r
+
+
+def test_a_run_with_no_pytest_summary_is_unchanged():
+    lookalike = "=== epoch 3 ===\nloss 0.2 in 4.0s\nTest Accuracy: 4 passed checks\n"
+    r = receipts_this_beat(SimpleNamespace(trace=[_pyrun(0, lookalike, "scratch/train.py")]), None)
+    assert r == ["run scratch/train.py exited 0"], r
