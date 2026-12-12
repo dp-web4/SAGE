@@ -974,6 +974,100 @@ def test_recall_without_a_cartridge_says_so_instead_of_reporting_an_empty_past()
     assert "From long-term memory" not in env.result
 
 
+class MetaMembot(FakeMembot):
+    """A membot that opens each search reply with its MEMBOT-META coverage line (Waving Cat,
+    2026-12-05), prose unchanged beneath it. `meta` is the JSON; `prose` the text below."""
+    def __init__(self, endpoint, plugin_id, meta, prose="1. something remembered", raw=None):
+        super().__init__(endpoint, plugin_id)
+        self.meta, self.prose, self.raw = meta, prose, raw
+
+    def call(self, name, args):
+        if name != "memory_search":
+            return super().call(name, args)
+        FakeMcp.calls.append((name, args))
+        t = self.raw if self.raw is not None else f"MEMBOT-META {json.dumps(self.meta)}\n{self.prose}"
+        return {"result": {"content": [{"type": "text", "text": t}], "structuredContent": {"result": t}}}
+
+
+def _meta_disp(meta, prose="1. something remembered", raw=None):
+    FakeMcp.calls = []
+    root = tempfile.mkdtemp(prefix="hd-")
+    return HestiaF1aDispatcher("sprout-being", root,
+                               mcp_factory=lambda ep, pid: MetaMembot(ep, pid, meta, prose, raw))
+
+
+def test_recall_reads_membots_coverage_line_and_never_shows_the_being_json():
+    """The line is for the harness, not the being: stripped, its coverage count kept."""
+    meta = {"v": 1, "op": "search", "status": "ok", "looked": True, "cartridge": "sprout-being",
+            "searched": 4213, "returned": 1, "ms": 41,
+            "results": [{"id": 912, "score": 0.731, "cart": "sprout-being"}]}
+    env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert env.ok and "MEMBOT-META" not in env.result and "{" not in env.result, env.result
+    assert "From long-term memory (4213 memories searched):\n1. something remembered" in env.result
+
+
+def test_recall_with_unknown_coverage_does_not_claim_a_count():
+    """searched: null is 'looked, cannot say how many', never 0."""
+    meta = {"v": 1, "status": "ok", "looked": True, "searched": None}
+    env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert "From long-term memory:\n1. something remembered" in env.result
+    assert "searched)" not in env.result
+
+
+def test_recall_not_mounted_by_status_is_not_an_empty_past():
+    meta = {"v": 1, "status": "not_mounted", "looked": False, "searched": 0}
+    env = _meta_disp(meta, prose="(no results)")(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert "NOT searched" in env.result and "not an empty past" in env.result
+    assert "From long-term memory" not in env.result
+
+
+def test_recall_that_membot_did_not_look_for_says_why_and_busy_says_retry():
+    for status, words in (("busy", "recall again"), ("empty_cart", "nothing searchable"),
+                          ("bad_query", "refused the query"), ("error", "membot answered error")):
+        meta = {"v": 1, "status": status, "looked": False, "note": "slot held" if status == "busy" else ""}
+        env = _meta_disp(meta, prose="")(BeingIntent("recall", {"query": "q"}), _ALLOW)
+        assert "NOT searched" in env.result and words in env.result, (status, env.result)
+        assert "not an empty past" in env.result and "From long-term memory" not in env.result
+
+
+def test_recall_from_a_stale_mount_is_shown_with_a_caveat_not_as_a_clean_search():
+    """stale_mount carries looked:true (Waving Cat, 12-06): searched, but the mounted view is
+    behind the file on disk. Looked is necessary, not sufficient."""
+    meta = {"v": 1, "status": "stale_mount", "looked": True, "searched": 120,
+            "stale": {"behind": 3, "current": 123, "loaded": 120, "updated_by": "other"}}
+    env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert env.ok and "1. something remembered" in env.result, env.result
+    assert "behind what is on disk" in env.result and "(120 memories searched)" in env.result
+    assert "NOT searched" not in env.result and "MEMBOT-META" not in env.result
+
+
+def test_recall_with_a_looked_status_this_code_does_not_know_is_not_read_as_clean():
+    """A tenth status added later must not slip through as a full search."""
+    meta = {"v": 1, "status": "partial_shard", "looked": True, "searched": 50}
+    env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert "membot answered partial_shard, so this may be incomplete" in env.result, env.result
+    assert "1. something remembered" in env.result
+    for clean in ("ok", "no_visible_match"):
+        meta = {"v": 1, "status": clean, "looked": True, "searched": 50}
+        env = _meta_disp(meta)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+        assert "From long-term memory (50 memories searched):\n1." in env.result, (clean, env.result)
+
+
+def test_recall_strips_a_coverage_line_whose_json_is_broken():
+    """That line is never memory content: stripped even when it cannot be read."""
+    env = _meta_disp(None, raw="MEMBOT-META {not json\n1. something remembered")(
+        BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert "MEMBOT-META" not in env.result
+    assert "From long-term memory:\n1. something remembered" in env.result
+
+
+def test_split_membot_meta_passes_an_older_reply_through_and_reads_wrapped_json():
+    split = HestiaF1aDispatcher._split_membot_meta
+    assert split("1. a\n2. b") == (None, "1. a\n2. b")
+    meta, rest = split('MEMBOT-META {"v":1,"status":"ok",\n  "looked":true,"searched":3}\n1. a')
+    assert meta == {"v": 1, "status": "ok", "looked": True, "searched": 3} and rest == "1. a"
+
+
 def test_a_confirmed_store_still_saves():
     """The guard must not block the working path: a real store is followed by the save,
     in that order, and is witnessed."""
