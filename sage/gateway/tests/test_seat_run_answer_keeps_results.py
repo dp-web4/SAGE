@@ -104,14 +104,48 @@ def test_a_crash_keeps_its_traceback_last_and_still_lifts_what_fits():
     assert "Mean identifiability score: 0.4548" in shown
 
 
-def test_a_long_traceback_takes_priority_over_lifting():
+def test_a_long_traceback_keeps_its_verdict_line_and_the_results_follow_it():
     err = "Traceback (most recent call last):\n" + "".join(
         f"  File \"/site-packages/torch/nn/m{i}.py\", line {i}, in f{i}\n    return self.g{i}(x)\n" for i in range(12)
     ) + "RuntimeError: mat1 and mat2 shapes cannot be multiplied\n"
     text, lifted, dropped = srr.run_answer(HEADER, _ident_out(), err, ANSWERS, CAP)
-    assert lifted == 0 and dropped >= 1
-    assert "RuntimeError: mat1 and mat2" in _shown(text)
-    assert "Lines with numbers" not in text
+    shown = _shown(text)
+    assert "RuntimeError: mat1 and mat2" in shown, "the verdict line stays in view"
+    assert lifted >= 1 and "Mean identifiability score: 0.4548" in shown
+    assert shown.index("RuntimeError: mat1 and mat2") < shown.index("Lines with numbers")
+    assert err.strip() in text, "stderr itself is posted whole and in place"
+
+
+def test_the_12_03_metric_before_a_plot_crash_is_seen():
+    """cbp-being seq 19650: `Test Accuracy: 1.0000`, then a contourf crash whose stderr (a matplotlib
+    warning + library frames) outran the shown tail; 0 lines were lifted and the beat journaled that no
+    accuracy result existed."""
+    out = ("=" * 60 + "\nTone Classifier\n" + "=" * 60 + "\nGenerating dataset: 800 samples\n"
+           "Feature shape: (800, 100)\nTrain samples: 640, Test samples: 160\n"
+           + "".join(f"Epoch [{e}/300], Loss: 0.000000\n" for e in range(20, 301, 20))
+           + "\nTest Accuracy: 1.0000\n\nPlotting decision boundary...\nX shape: (160, 100)\n")
+    err = ("/site-packages/matplotlib/projections/__init__.py:63: UserWarning: Unable to import Axes3D. "
+           "This may be due to multiple versions of Matplotlib being installed.\n"
+           "Traceback (most recent call last):\n  File \"scratch/tone-classifier.py\", line 258, in main\n"
+           "    plt.contourf(xx, yy, predictions_reshaped)\n" + "".join(
+               f"  File \"/site-packages/matplotlib/contour.py\", line {700 + i}, in f{i}\n"
+               f"    x, y, z = self._step{i}(args, kwargs)\n              ^^^^^^^^^^^^^^^^^^^^\n" for i in range(8))
+           + "TypeError: Shapes of x (2, 2) and z (160, 2) do not match\n")
+    hdr = HEADER.replace("exit code 0", "exit code 1")
+    before = srr._compose(hdr, srr._block("stdout", out), [], 0, srr._block("stderr", err), ANSWERS,
+                          "That is the whole output, unedited. Nothing is owed by you on this.")
+    assert "Test Accuracy: 1.0000" not in _shown(before), "the defect: the metric is cut"
+    text, lifted, dropped = srr.run_answer(hdr, out, err, ANSWERS, CAP)
+    shown = _shown(text)
+    assert "Test Accuracy: 1.0000" in shown, shown
+    assert "TypeError: Shapes of x (2, 2) and z (160, 2) do not match" in shown
+    assert text.endswith("Nothing is owed by you on this.") and ANSWERS in shown
+
+
+def test_a_traceback_whose_last_line_alone_overflows_lifts_nothing():
+    err = "Traceback (most recent call last):\nValueError: " + "x" * 900 + "\n"
+    text, lifted, dropped = srr.run_answer(HEADER, _ident_out(), err, ANSWERS, CAP)
+    assert lifted == 0 and "Lines with numbers" not in text
 
 
 def test_an_answer_that_fits_is_unchanged():
