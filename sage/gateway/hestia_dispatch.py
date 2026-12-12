@@ -3509,7 +3509,8 @@ class HestiaF1aDispatcher:
         is a failure and never an absence, and absence names what was searched."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, reach_search_target, search_page
+        from sage.gateway.being_gate_client import (search_command, reach_search_target, search_page,
+                                                    ls_recursive_files)
         try:
             cmd = search_command(intent.args, {"worktree": None, "memory_root": self.memory_root})
             context, skip, names = search_page(intent.args)
@@ -3560,7 +3561,7 @@ class HestiaF1aDispatcher:
         # and a 2 with no match is a failure -- a bad regex must never read as an absence.
         answered = proc.returncode in (0, 1) or (proc.returncode == 2 and lines)
         if names:
-            # find: 0 listed everything; non-zero beside names skipped something unreadable;
+            # ls -R (12-05, was find): 0 listed everything; non-zero beside names skipped something unreadable;
             # non-zero with no name listed nothing, which is never an empty folder.
             answered = proc.returncode == 0 or bool(lines)
         try:
@@ -3571,10 +3572,10 @@ class HestiaF1aDispatcher:
         if names and not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
-                f"search FAILED and this is not an empty folder: find exited {proc.returncode}, "
-                f"so nothing under {target} was listed. find said: {stderr_first[:200]}"))
+                f"search FAILED and this is not an empty folder: ls exited {proc.returncode}, "
+                f"so nothing under {target} was listed. ls said: {stderr_first[:200]}"))
         if names:
-            got = _shape_names(proc.stdout or "", target, pattern, skip, None)
+            got = _shape_names(ls_recursive_files(proc.stdout or "", target), target, pattern, skip, None)
             return ResultEnvelope(ok=True, witness_id=action_id, result={
                 "pattern": pattern, "searched": target, **got,
                 "skipped_unreadable": proc.returncode != 0 or None,
