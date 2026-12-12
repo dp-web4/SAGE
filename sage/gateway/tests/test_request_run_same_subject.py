@@ -327,3 +327,29 @@ def test_what_was_settled_comes_after_nothing_has_run_and_says_it_is_not_output(
     with_ev = [ln for ln in lines.values() if "port 7" in ln]
     assert no_ev and "no evidence given" in no_ev[0], said
     assert not with_ev or "no evidence given" not in with_ev[0], said
+
+
+def test_a_success_settled_about_another_script_is_not_attached():
+    # cbp 2026-12-06 (heartbeat 10:20:31Z, seq 20043/20045): the only entry attached to a request_run of
+    # xor-2d-visualization.py was a success settled about xor-3d-visualization.py ("runs successfully ... png
+    # (140043 bytes)"); the beat wrote a "complete and running" note for the 2D file citing 140043 bytes while
+    # the real run exited 1.
+    d, home = _seat_home()
+    st.settle(home, {"question": "did the test plot (plot-3d.py) run now?",
+                     "answer": "yes, plot-3d.py runs and saves the png (999 bytes)"})
+    for k in range(8):
+        st.settle(home, {"question": f"what colour is test sky number {k}?", "answer": f"shade {k} of blue"})
+    r = _ask(d, home, "plot-2d.py", "run the test plot script after fixing it")
+    assert "999 bytes" not in r.result.get("you_settled", ""), r.result
+
+
+def test_only_an_entry_naming_scripts_none_of_them_the_requested_one_is_dropped():
+    from sage.gateway.hestia_dispatch import HestiaF1aDispatcher as H
+    other = {"question": "does plot-3d.py run?", "answer": "yes"}
+    same = {"question": "does plot-2d.py run?", "answer": "not yet", "evidence": "plot-3d.py has it right"}
+    subject = {"question": "can I reach /dev/gadget7 directly?", "answer": "no"}
+    assert H._settled_on_another_file(other, "scratch/plot-2d.py")
+    assert not H._settled_on_another_file(same, "scratch/plot-2d.py")
+    assert not H._settled_on_another_file(subject, "notes/probe_a.py")
+    assert not H._settled_on_another_file({"question": "is matplotlib.pyplot fixed?", "answer": "yes"},
+                                          "scratch/plot-2d.py")
