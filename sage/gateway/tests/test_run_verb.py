@@ -245,11 +245,11 @@ def test_run_mounts_the_worktree_read_only_on_the_import_path(tmp_path, monkeypa
     ctx = {"memory_root": str(home), "member": "legion-being", "worktree": str(wt)}
     cmd = B.run_command({"path": "scratch/p.py"}, ctx)
     real = os.path.realpath(str(wt))
-    assert f"--ro-bind {real} {real}" in cmd and f"--setenv PYTHONPATH {real}" in cmd, cmd
+    assert f"--ro-bind {real} {real}" in cmd and f"--setenv PYTHONPATH /sage-run-hook:{real}" in cmd, cmd
     assert f"--bind {real}" not in cmd.replace(f"--ro-bind {real}", "")
     assert cmd.count(" --bind ") == 1 and " --tmpfs /work" in cmd and "/work/p.py" in cmd
     no_wt = B.run_command({"path": "scratch/p.py"}, dict(ctx, worktree=None))
-    assert "PYTHONPATH" not in no_wt and real not in no_wt
+    assert "--setenv PYTHONPATH /sage-run-hook --" in no_wt and real not in no_wt
 
 
 def test_run_never_mounts_a_worktree_that_overlaps_the_home(tmp_path, monkeypatch):
@@ -261,7 +261,7 @@ def test_run_never_mounts_a_worktree_that_overlaps_the_home(tmp_path, monkeypatc
     for wt in (home, home / "sub", outer):
         cmd = B.run_command({"path": "scratch/p.py"},
                             {"memory_root": str(home), "member": "m", "worktree": str(wt)})
-        assert "PYTHONPATH" not in cmd and str(home) not in cmd.replace("/work", ""), (wt, cmd)
+        assert "--setenv PYTHONPATH /sage-run-hook --" in cmd and str(home) not in cmd.replace("/work", ""), (wt, cmd)
 
 
 def test_run_is_offered_to_every_being_composed_and_consequential():
