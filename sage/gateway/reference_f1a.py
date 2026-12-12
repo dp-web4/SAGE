@@ -1258,6 +1258,23 @@ def dated_lines_note(text: str, now: Optional[datetime] = None) -> str:
             f"current. For what is up now, the measured lines in your state are from this beat.]\n")
 
 
+def _line_route_note(old: str, p: Path) -> str:
+    """NAME THE DOOR THAT NEEDS NO COPY on a multi-line not-found miss. The hits>1 refusal already
+    names start_line; this one only said "copy the line exactly", and the line route exists because
+    the being cannot reproduce indented blocks (see BY LINE NUMBER, TOO). Measured on cbp-being
+    2026-12-01..12-12 03:3xZ: memory_edit with start_line/end_line + new and no old changed the file
+    80 of 88 times; old of 5+ lines changed it 347 of 1211 times, old of 2-4 lines 495 of 1104. On
+    scratch/test_bceloss.py after 03:12Z, 7 old-text edits in a row matched only their first line
+    (the rest was rewritten from memory, one only re-indented) and none landed while the being's
+    stated fix was right. A one-line old is left alone: copying one line is usually the fix, and
+    todo.md has its own no-edit door."""
+    if "\n" not in old.strip("\n") or p.name == "todo.md":
+        return ""
+    return (" Or skip the copying: memory_edit with start_line and end_line (the numbers memory_read "
+            "shows) and new, with no old, replaces exactly those lines, and the receipt quotes what "
+            "it removed.")
+
+
 def _todo_close_door(p: Path) -> str:
     """On a missed memory_edit of todo.md, the door that needs no exact text. Measured over
     cbp-being's whole history to 2026-10-17: 523 memory_edits ticking a todo item done, 367 of
@@ -2543,7 +2560,8 @@ class ReferenceF1aDispatcher:
                 f"that text is not in '{path}', so nothing was changed. The file is as it "
                 f"was. Read it first and copy the line exactly, including its indentation — "
                 f"what you remember writing and what is on disk can differ."
-                + _where_it_diverged(text, old) + _todo_close_door(p)))
+                + _where_it_diverged(text, old) + _line_route_note(old, p)
+                + _todo_close_door(p)))
         if hits > 1:
             # NAME BOTH DOORS. Measured 2026-10-06 05:48Z: this refusal fired on cbp-being's
             # line-63 edit ('return self.output_proj(x)' is on 63 and 88) and named only
