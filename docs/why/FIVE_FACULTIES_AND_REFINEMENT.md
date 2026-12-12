@@ -79,6 +79,23 @@ What the analogy explains:
 9. **Flow is a property of the whole.** Latency, false statements in the harness, vocabulary ceilings and ordering all block. Review the interactions.
 10. **Know which level you're on.** Coarse before fine; zoom out when the same failures repeat; commit, then refine.
 11. **Measurement hygiene.** Null and random controls, noise floors, replicates, and hidden-set transfer.
+12. **The self belongs in the world model.** "What will happen?" becomes "what is likely to happen if *I* do this, here, now?" The agent needs a model of its own capabilities, tools, budget, blind spots and uncertainty, so it can weigh the cost of an action before paying it. A harness should tell the agent what it can and can't perceive, and how much time and budget remain.
+13. **Retained history needs correction.** History keeps mistakes as well as lessons, and a decision never revisited hardens an error into a skill. Keep each retained decision with its source and date, and let contradicting evidence reopen it.
+
+## Growing new effectors
+
+A biological participant's effectors are its body. In this record, the decisive effectors were **made during the task**: an agent's own layout tools, model-written game solvers and world models, synthesised controllers. An artificial participant can grow new hands mid-task, and code is how. This may be where artificial participants differ most from biological ones. It's why "code is the prime effector" sits in the foundation.
+
+## Companion essay
+
+*Consciousness Is a Process* (Dennis Palatov with NOVA, 2026) describes the same loop from the side of lived experience:
+- senses and effectors in continuing exchange with the world;
+- attention selected by condition, history and purpose;
+- experience as change that persists;
+- world models that include the self and the cost of action;
+- "the 'I' is something happening."
+
+This document is the engineering account of that process.
 
 ## What this means for SAGE
 
