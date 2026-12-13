@@ -1622,7 +1622,8 @@ def sandbox_prefix(worktree: str) -> str:
         # ungranted path called "UTF-8" and the whole check dies. PYTHONUTF8=1 buys the
         # same UTF-8 filesystem and IO encoding with no dot in it. Third time today that
         # defect has shaped a command; the issue carries the evidence.
-        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        # CI=1: check runs pytest -q with no terminal; see run_command for why its cut lines matter.
+        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1 --setenv CI 1"
         f" --setenv PATH {interp}/bin:/usr/bin:/bin"
         f" --chdir {shlex.quote(worktree)} "
     )
@@ -2254,7 +2255,8 @@ def _run_command_seatbelt(interp: str, stage: str, script: str, worktree: Option
     # NEVER THE HOME, as in the bwrap form: a worktree that is, holds or sits in the home is not readable
     if _wt and (_wt == _home or _wt.startswith(_home + os.sep) or _home.startswith(_wt + os.sep)):
         _wt = ""
-    env = [f"HOME={home}", f"TMPDIR={home}", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"]
+    # CI=1 as in run_command's bwrap form: no terminal, so pytest would cut its summary lines.
+    env = [f"HOME={home}", f"TMPDIR={home}", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "CI=1"]
     if _wt:
         env.append(f"PYTHONPATH={_wt}")
     env.append(f"PATH={interp}/bin:/usr/bin:/bin")
@@ -2480,7 +2482,15 @@ def run_command(args: dict, ctx: Optional[dict] = None) -> str:
         " --remount-ro /"
         " --unshare-pid --unshare-net --unshare-ipc --unshare-uts"
         " --new-session --die-with-parent"
-        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        # CI=1: THE BOX HAS NO TERMINAL, so pytest sizes its output to 80 columns and cuts every
+        # "FAILED ... - <message>" summary line to fit, ending it in "...". cbp-being read a line cut
+        # as "torc..." as a typo in its own file and "fixed" `torc` -> `torch` on lines that were
+        # already right (journal 2026-12-12 17:48..18:35Z; at 01:56Z 12-13 the edit spliced
+        # `import torchh`). "torc...\nFAILED" matches 300+ times in its heartbeats. Pytest prints it whole
+        # when CI is set. COLUMNS=200 does too, but it widens every ===== rule: +530..1000 chars of
+        # output per run against +300 for CI=1 (the being's own test file, -q and -v). Also read by
+        # hypothesis (its "ci" profile: derandomized, no deadline), which suits a one-shot run.
+        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1 --setenv CI 1"
         f"{wt_env}"
         f" --setenv PATH {interp}/bin:/usr/bin:/bin"
         f" --chdir /work {interp}/bin/python3 /work/{script}"

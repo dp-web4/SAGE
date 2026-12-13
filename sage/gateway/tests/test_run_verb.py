@@ -1581,3 +1581,28 @@ def test_the_count_refusal_lists_what_it_counted():
         run_command({"path": "e.py", "data": ["d%d.md" % i for i in range(RUN_MAX_DATA + 3)]}, ctx)
     msg = str(e.value)
     assert "you gave 11: d0.md | d1.md" in msg and "d9.md | …" in msg and "d10.md" not in msg
+
+
+@needs_sandbox
+def test_a_pytest_failure_line_reaches_the_being_whole_not_cut_at_80_columns(tmp_path):
+    """The box has no terminal, so pytest fitted each 'FAILED ... - <message>' line to 80 columns and
+    ended it in '...'. cbp-being read a line cut as 'torc...' as a typo in its own file and 'fixed'
+    torc -> torch on lines that were already right (2026-12-12/13; one edit spliced `import torchh`).
+    The run sets CI=1, under which pytest prints the summary line whole."""
+    d, home = _run_dispatcher(tmp_path)
+    (home / "scratch" / "test_long.py").write_text(
+        "def test_long_message():\n"
+        "    assert False, 'BCELoss=0.8888520002365112, BCEWithLogitsLoss=0.737869381904602 via torch.nn'\n")
+    (home / "scratch" / "go.py").write_text(
+        "import subprocess, sys\n"
+        "r = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'test_long.py'],\n"
+        "                   capture_output=True, text=True)\n"
+        "print(r.stdout)\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/go.py", "data": ["scratch/test_long.py"]}))
+    assert r.ok, r.error
+    out = r.result["stdout"]
+    if "No module named pytest" in out + r.result.get("stderr", ""):
+        pytest.skip("pytest is not importable inside this box")
+    failed = [l for l in out.splitlines() if l.startswith("FAILED")]
+    assert failed, out
+    assert "via torch.nn" in failed[0] and not failed[0].endswith("..."), failed[0]

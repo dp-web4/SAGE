@@ -149,7 +149,7 @@ def box_command(stage: str) -> List[str]:
         f" --ro-bind {shlex.quote(stage)} /work"
         " --unshare-pid --unshare-net --unshare-ipc --unshare-uts"
         " --new-session --die-with-parent"
-        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1 --setenv CI 1"
         f" --setenv PATH {shlex.quote(interp)}/bin:/usr/bin:/bin"
         # No -I: it disables the user site, and run's own interpreter line has no -I, so a probe
         # under -I measured a box `run` is not (SAGE #701). /work holds only probe.py.
