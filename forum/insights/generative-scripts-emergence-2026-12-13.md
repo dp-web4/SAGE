@@ -16,6 +16,15 @@ The research proposal separates three capabilities often collapsed into one:
 2. **Script adaptation:** change local processes, memory selection, or strategies in response to evidence while retaining relevant continuity.
 3. **Evaluative authorship:** reconsider which outcomes are desirable under its own bounded, revisable criteria. The third is distinct from good simulation or externally optimized success, and it never overrides authorized role and gate boundaries.
 
+## Continuity is not replay (July 2023 source; December 2026 clarification)
+
+Dennis's **July 11, 2023** discussion with Aric held that a full achieved slice already carries the consequences of past slices, so subsequent evolution does not require reconstructing them. In **December 2026** he sharpened it with a deliberately physical analogy: **“recovery of previous states is no more desirable than my recovery of yesterday's breakfast :)”**.
+
+For SAGE, distinguish **historical recall/replay** from **the durable effects of experience**. A being may use selected memories, dispositions, revised criteria, calibrated predictions, or persistent commitments without archiving and restoring every intermediate mental state. Conversely, a detailed conversation archive is not evidence of meaningful learning.
+
+**Proposed controlled test:** give persistent beings a matched experience sequence; compare (A) full transcript replay with no durable derived-state update, (B) compact derived-state updates (preferences/criteria, skills, prediction calibration) with sparse episodic recall, (C) combined replay and derived state, and (D) stateless control. After a session boundary, measure generalization to novel but related tasks, stable justified value revisions, failure recovery, and provenance of retained consequences. Fix compute/token budgets and record all context interventions. This tests an engineering distinction; it cannot establish that human or physical memory is unnecessary.
+
+The source does not establish that *any* compressed state is sufficient: which consequences must remain available depends on the being's task, MRH, decision boundaries, and the chosen temporal model.
 ## Proposed experiment: scripted emergence without overfitting
 
 Use matched, reversible sandbox tasks with a common substrate and several variants:
