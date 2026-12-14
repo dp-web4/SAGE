@@ -1314,7 +1314,7 @@ def receipts_this_beat(*turns) -> list:
             if summary:
                 line += (f", and pytest's own summary on the {'last ' if len(codes) > 1 else ''}run said:"
                          f" {summary}")
-                if last_exit == 0 and _pytest_verdict.not_a_pass(summary):
+                if last_exit == 0 and re.search(r"\d+ (?:failed|errors?)\b", summary):
                     line += " (exit 0 only means the script ended; it is not a pass)"
             out.append(line)
         elif eff == "request_run" and target in answered:
@@ -5639,13 +5639,17 @@ def _record_line(i, e) -> str:
             if out:
                 verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
     elif clean is not None:
-        # AN EXIT-0 RUN THAT PYTEST SAYS FAILED IS NOT "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
+        # AN EXIT-0 RUN WHOSE TESTS FAILED IS NOT JUST "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
         # last run printed "N failed" recorded it as a pass: this line led with "ok: ran ..., exit 0" and the
-        # counts sat at the end of a cut tail. The verdict, the counts and the failing names lead instead;
-        # the rest of the line (stdout head and tail) follows unchanged.
-        res = e.result
-        failed = _pytest_verdict.exit0_verdict(0, res.get("stdout"), res.get("stderr"))
-        verdict = f"{failed} {clean[len('ok: '):]}" if failed else clean
+        # counts sat at the end of a cut tail. Both facts lead now, side by side (Nova on #989): the process
+        # result, then pytest's report of this run as the run verb read it (`test_report`, only when the
+        # script imports or invokes pytest). The rest of the line (stdout head and tail) follows unchanged.
+        said = _pytest_verdict.report_sentence(e.result.get("test_report"))
+        if said:
+            ran, _, shown = clean[len("ok: "):].partition(", exit 0. ")
+            verdict = f"{ran}, exit 0: the process succeeded. {said} {shown}"
+        else:
+            verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
