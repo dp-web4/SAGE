@@ -441,7 +441,7 @@ def last_seen(instance: Path, me: str, conv_id: str) -> int:
         return 0
 
 
-def awaiting(instance: Path, conv_id: str, me: str) -> list[dict]:
+def awaiting(instance: Path, conv_id: str, me: str, drop_superseded: bool = False) -> list[dict]:
     """Turns `me` has NOT YET BEEN SHOWN — not merely turns since it last spoke.
 
     The first cut used "since I last spoke", and it missed a real case within a day
@@ -451,14 +451,22 @@ def awaiting(instance: Path, conv_id: str, me: str) -> list[dict]:
     shown no marker. Addressed-and-unread is the fact that matters; "spoke after" is only
     a proxy for it, and the proxy fails exactly when a conversation is active. Falls back to
     the proxy for a being with no seen-record yet, so a fresh instance is not told it has
-    read everything."""
+    read everything.
+
+    `drop_superseded=True` leaves out what `superseded_seqs` names (a run result whose speaker has
+    since sent a turn `me` answered), as `unanswered` does; any other unseen turn stays (#988)."""
     turns = recent(instance, conv_id, limit=200)
     turns = [t for t in turns if isinstance(t, dict)]
     seen = last_seen(instance, me, conv_id)
     if seen:
-        return [t for t in turns if int(t.get("seq", 0)) > seen and t.get("from") != me]
-    last_mine = max((i for i, t in enumerate(turns) if t.get("from") == me), default=-1)
-    return turns[last_mine + 1:]
+        out = [t for t in turns if int(t.get("seq", 0)) > seen and t.get("from") != me]
+    else:
+        last_mine = max((i for i, t in enumerate(turns) if t.get("from") == me), default=-1)
+        out = turns[last_mine + 1:]
+    if drop_superseded and out:
+        gone = superseded_seqs(turns, me, out)
+        out = [t for t in out if t.get("seq") not in gone]
+    return out
 
 
 def open_turns(turns: list, me: str) -> list[dict]:
@@ -744,9 +752,31 @@ def render_directory(entries: list, me: str, conv_id: str, arm: Optional[str],
     return "\n".join(lines)
 
 
+RUN_RESULT_PREFIX = "[request_run]"   # the seat writes this prefix only on a run result (seat_run_requests.py)
+
+
+def is_run_result(turn: dict) -> bool:
+    """A `[request_run]` result: the seat's reply to the being's own run request. It owes the being
+    nothing and asks it nothing by construction (heartbeat.answers_the_being reads it the same way)."""
+    return isinstance(turn, dict) and str(turn.get("text") or "").startswith(RUN_RESULT_PREFIX)
+
+
 def superseded_seqs(turns: list, me: str, open_: list) -> set:
-    """Seqs in `open_` (other speakers' unanswered turns) that are SUPERSEDED: the same speaker has a
-    later turn here that a turn of `me` names in its `answers`.
+    """Seqs in `open_` (other speakers' turns not yet answered or not yet shown) that are SUPERSEDED:
+    the turn is a RUN RESULT (`is_run_result`), and the same speaker has a later turn here that a turn
+    of `me` names in its `answers`.
+
+    ONLY RUN RESULTS (NOVA's hold on #988). Same-speaker chronology is not evidence that an earlier
+    turn was resolved: seat seq 1 "please rotate the logs", seat seq 2 a report, `answers: [2]` says
+    nothing about seq 1, and hiding it would silently drop an independent request (#675's rule). No
+    turn carries a reply-to or supersedes link, and the ask detector (`heartbeat.turn_expects_reply`)
+    misses bare imperatives ("Make that one edit, then run the file" reads as asking nothing), so a
+    free-text turn's content cannot be judged safe to hide either. A run result is the one turn kind
+    whose content is known by construction: it reports a run the being asked for and requests
+    nothing. Every other turn stays pending until `me` names it. Measured on cbp-being 2026-12-14:
+    of the 66 answer links in the stale class below, 25 named a run result (dropped by this rule);
+    the 41 that named free-text turns stay pending, 28 of them read as "no ask" by the detector,
+    among them five seat instructions to make an edit and run the file.
 
     WHY (#866). `open_turns` keeps a turn open until `me` names it, and the 24 h window is measured
     from the NEWEST open turn, so while a speaker keeps talking, every turn the being never named
@@ -758,8 +788,9 @@ def superseded_seqs(turns: list, me: str, open_: list) -> set:
     "the run failed with a RuntimeError" (no run that beat; the file had run clean since); 20394
     answered a 43 min old one as "Thanks for the run". Each became a false journal line and a todo.
 
-    Only an EXPLICIT answer to a later turn of the same speaker supersedes (NOVA's hold on #675 still
-    stands: `me` speaking about something else closes nothing, and `answers: []` names nothing)."""
+    Only an EXPLICIT answer to a later turn of the same speaker supersedes a run result (NOVA's hold on
+    #675 still stands: `me` speaking about something else closes nothing, and `answers: []` names
+    nothing)."""
     by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
     latest: dict = {}
     for t in turns:
@@ -772,6 +803,8 @@ def superseded_seqs(turns: list, me: str, open_: list) -> set:
                 latest[spk] = max(latest.get(spk, -1), int(s))
     out = set()
     for o in open_:
+        if not is_run_result(o) or o.get("from") == me:
+            continue
         try:
             if latest.get(o.get("from"), -1) > int(o.get("seq")):
                 out.add(o.get("seq"))
@@ -806,9 +839,9 @@ def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
     `answers` field (every turn written before the field existed, and turns from paths that do
     not set it) keeps the old reading: speaking closes everything said before it.
 
-    `drop_superseded=True` leaves out what `superseded_seqs` names: a turn whose speaker has spoken
-    again, and whose later turn `me` has answered. It stays in the channel and stays a valid
-    `answers` seq; it is just not offered as waiting (#866).
+    `drop_superseded=True` leaves out what `superseded_seqs` names: a RUN RESULT whose speaker has
+    spoken again, and whose later turn `me` has answered. It stays in the channel and stays a valid
+    `answers` seq; it is just not offered as waiting (#866). Any other turn stays until named (#988).
     """
     from datetime import datetime, timezone, timedelta
     turns = recent(instance, conv_id, limit=200)
