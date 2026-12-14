@@ -225,8 +225,24 @@ def test_an_id_cannot_take_a_question_another_entry_holds(tmp_path):
     _s(tmp_path, question="Is the camera mine?", answer="yes")
     _s(tmp_path, question="what is the sky?", answer="blue")
     ok, msg, _ = _s(tmp_path, id="s2", question="is the camera mine", answer="no")
-    assert not ok and "s1 already holds that question" in msg
+    assert not ok and "s1 holds" in msg
+    # cbp-being 2026-12-14: the refusal named only the other entry, and was read as "already settled"
+    assert "you named s2" in msg and "what is the sky?" in msg and "reopen s2" in msg
     assert [e["question"] for e in st.read(tmp_path)[0]] == ["Is the camera mine?", "what is the sky?"]
+    # the routes it names both work
+    ok, msg, _ = _s(tmp_path, id="s2", question="what is the sky?", answer="grey")
+    assert ok, msg
+    ok, msg, _ = _s(tmp_path, id="s2", reopen="yes")
+    assert ok, msg
+    assert [e["id"] for e in st.read(tmp_path)[0]] == ["s1"]
+
+
+def test_a_question_without_id_that_another_entry_holds_keeps_its_old_refusal(tmp_path):
+    _s(tmp_path, question="Is the camera mine?", answer="yes")
+    _s(tmp_path, question="what is the sky?", answer="blue")
+    # a question-only settle reaches the entry that holds it, so only a collision with a named id is refused
+    ok, msg, _ = _s(tmp_path, question="what is the sky?", answer="grey")
+    assert ok, msg
 
 
 def test_a_case_variant_of_a_verb_owned_file_is_refused_too():
