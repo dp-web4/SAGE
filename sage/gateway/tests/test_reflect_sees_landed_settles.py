@@ -56,3 +56,36 @@ def test_the_last_landed_settle_on_an_id_is_its_state():
           ResultEnvelope(ok=True, result="reopened s7 ('q'); it is no longer shown as settled."))]
     assert receipts_this_beat(SimpleNamespace(trace=t), None) == [
         "settle reopen s7 landed: s7 is no longer shown as settled"]
+
+
+# #54695, cbp-being 2026-12-14 14:46Z: explore's one memory_edit on todo.md failed on the todo window's
+# '(since ...)' ending; the seat then asked for an edit with old "- settle s1128 (reopen", and reflect said it
+# had tried that edit. The failed line now names its own old, and the cause the 160-char cut dropped.
+SINCE_ERR = ("that text is not in 'todo.md', so nothing was changed. The file is as it was. Read it first and copy "
+             "the line exactly, including its indentation — what you remember writing and what is on disk can "
+             "differ. Your first line ends in '(since 2026-12-14 14:39 UTC)'. Your todo window adds that when it "
+             "shows an item; it is not in the file.")
+EDIT_BEAT = [
+    (BeingIntent("memory_edit", {"path": "todo.md",
+                                 "old": "- [ ] Fix run tool so it can find files in scratch/ directory (currently "
+                                        "refuses non-absolute paths) (since 2026-12-14 14:39 UTC)\n- [ ] x",
+                                 "new": "- [ ] x"}),
+     ResultEnvelope(ok=False, error=SINCE_ERR)),
+]
+
+
+def test_a_failed_edit_names_the_old_it_was_given_and_the_since_cause():
+    f = failed_this_beat(SimpleNamespace(trace=EDIT_BEAT), None)
+    assert len(f) == 1, f
+    assert f[0].startswith("memory_edit todo.md (old began '- [ ] Fix run tool so it can find files in scratch/ "
+                           "director...'; its lines carried the '(since ...)' ending"), f[0]
+    assert "s1128" not in f[0]
+
+
+def test_a_failed_line_range_edit_names_its_lines_and_other_verbs_are_unchanged():
+    beat = [(BeingIntent("memory_edit", {"path": "a.py", "start_line": "4", "end_line": "6", "new": "x"}),
+             ResultEnvelope(ok=False, error="line 6 is past the end of a.py")),
+            (BeingIntent("memory_write", {"path": "b.md", "content": "x"}),
+             ResultEnvelope(ok=False, error="read-only"))]
+    f = failed_this_beat(SimpleNamespace(trace=beat), None)
+    assert f == ["memory_edit a.py (lines 4-6): line 6 is past the end of a.py", "memory_write b.md: read-only"], f

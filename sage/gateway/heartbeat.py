@@ -1211,8 +1211,34 @@ def failed_this_beat(*turns) -> list:
         if len(first) > 160:
             first = first[:157] + "..."
         pending.pop(key, None)                    # the latest failure on a target is the one named
-        pending[key] = f"{eff} {target}".strip() + f": {first}"
+        pending[key] = f"{eff} {target}".strip() + _which_edit(eff, args, str(err)) + f": {first}"
     return list(pending.values())
+
+
+# A FAILED EDIT NAMES WHICH EDIT IT WAS (#54695). "memory_edit todo.md: that text is not in ..." is the
+# same line for every failed edit of todo.md, so reflect cannot tell it from an edit the seat asked about.
+# cbp-being 2026-12-14 14:46Z: explore's one memory_edit on todo.md (old "- [ ] Fix run tool so it can find
+# files ... (since 2026-12-14 14:39 UTC)") failed; the seat's turn then asked for an edit with old "- settle
+# s1128 (reopen", and reflect said "I attempted memory_edit on todo.md with the old text '- settle s1128
+# (reopen' but the text was not found": an act that never ran, given the seat's own words as its args.
+# The cause was cut too: the refusal said the '(since ...)' ending is the todo window's, past the 160 chars.
+_SINCE_HINT = "Your todo window adds that"
+
+
+def _which_edit(eff: str, args, err: str) -> str:
+    if eff != "memory_edit" or not isinstance(args, dict):
+        return ""
+    old = str(args.get("old") or "").strip()
+    if old:
+        head = old.splitlines()[0].strip()
+        what = f" (old began {head[:60] + ('...' if len(head) > 60 else '')!r}"
+    elif args.get("start_line"):
+        what = f" (lines {args.get('start_line')}-{args.get('end_line') or args.get('start_line')}"
+    else:
+        return ""
+    if _SINCE_HINT in err:
+        what += "; its lines carried the '(since ...)' ending your todo window adds, which the file does not hold"
+    return what + ")"
 
 
 def _failed_sentence(failed) -> str:
