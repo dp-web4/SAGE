@@ -926,14 +926,75 @@ async fn conversation_say(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SayRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if let Some(refused) = loopback_only(peer, "/conversations/:id/say") {
+    speak(state, peer, id, req, Spoken::Say).await
+}
+
+/// Post the OUTPUT OF A RUN the being asked for (`seat_run_requests.py run`), stamped `via`
+/// "run-result" by this route (SAGE #988). That stamp is the only provenance the Python side
+/// reads to treat a turn as a run result (one that reports a run and asks nothing, so a later
+/// answered turn of the same speaker supersedes it). Text cannot carry it: the `[request_run]`
+/// prefix is free text any say can start with (NOVA on #988). `/say` never writes this value
+/// and ignores any `via` a caller sends. Same access rule as `/say`: loopback only.
+async fn conversation_run_result(
+    State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<SayRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    speak(state, peer, id, req, Spoken::RunResult).await
+}
+
+/// Which route recorded a turn. The DAEMON stamps it as the turn's `via`; no caller sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spoken {
+    Say,
+    RunResult,
+}
+
+const VIA_SAY: &str = "daemon-loopback";
+const VIA_RUN_RESULT: &str = "run-result";
+
+impl Spoken {
+    fn via(self) -> &'static str {
+        match self {
+            Spoken::Say => VIA_SAY,
+            Spoken::RunResult => VIA_RUN_RESULT,
+        }
+    }
+    fn route(self) -> &'static str {
+        match self {
+            Spoken::Say => "/conversations/:id/say",
+            Spoken::RunResult => "/conversations/:id/run_result",
+        }
+    }
+}
+
+/// The speaker and the stored turn for one request on `how`'s route. A run result must name its
+/// speaker (it is the seat's reply, never dp's by default); `via` comes from `how` alone.
+fn append_spoken(instance: &std::path::Path, id: &str, req: &SayRequest, how: Spoken)
+    -> Result<(String, conversations::Turn), String> {
+    let speaker = match (&req.from, how) {
+        (Some(f), _) => f.clone(),
+        (None, Spoken::Say) => "dp".to_string(),
+        (None, Spoken::RunResult) => return Err("a run result names its speaker in `from`".to_string()),
+    };
+    let turn = conversations::append_via(instance, id, &speaker, &req.message, Some(how.via()))?;
+    Ok((speaker, turn))
+}
+
+async fn speak(
+    state: Arc<AppState>,
+    peer: std::net::SocketAddr,
+    id: String,
+    req: SayRequest,
+    how: Spoken,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(refused) = loopback_only(peer, how.route()) {
         return refused;
     }
-    let speaker = req.from.unwrap_or_else(|| "dp".to_string());
     let spoken = req.message.clone();
-    match conversations::append_via(&state.being_instance, &id, &speaker, &req.message,
-                                    Some("daemon-loopback")) {
-        Ok(turn) => {
+    match append_spoken(&state.being_instance, &id, &req, how) {
+        Ok((speaker, turn)) => {
             // Felt under the speaker's own name: each source carries its own SNARC history,
             // so the seat's routine relay and dp's first words in a week are not measured
             // against one another's rhythm.
@@ -1267,6 +1328,7 @@ async fn main() {
         .route("/conversations", get(conversations_list))
         .route("/conversations/:id", get(conversation_get))
         .route("/conversations/:id/say", post(conversation_say))
+        .route("/conversations/:id/run_result", post(conversation_run_result))
         .route("/being/output", get(being_output))
         .route("/peers", get(peers))
         .merge(local_routes())
@@ -1431,5 +1493,60 @@ mod speaker_route_tests {
         assert!(line.contains(r#""via":"daemon-loopback""#), "{line}");
         let bare = conversations::append(inst, "dp", "b", "hi").unwrap();
         assert!(bare.via.is_none());
+    }
+
+    fn seat_conv() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("conversations")).unwrap();
+        std::fs::write(dir.path().join("conversations/seat.meta.json"),
+            r#"{"id":"seat","title":"seat","participants":["seat","b"],"writable_by":["seat","b"]}"#).unwrap();
+        dir
+    }
+
+    /// SAGE #988: the route, not the caller, decides `via`. Only `/run_result` writes "run-result".
+    #[test]
+    fn only_the_run_result_route_stamps_run_result() {
+        let dir = seat_conv();
+        let req: SayRequest = serde_json::from_str(r#"{"from":"seat","message":"[request_run] I ran t.py. exit 0."}"#).unwrap();
+        let (who, t) = append_spoken(dir.path(), "seat", &req, Spoken::RunResult).unwrap();
+        assert_eq!((who.as_str(), t.via.as_deref()), ("seat", Some("run-result")));
+        let (_, t) = append_spoken(dir.path(), "seat", &req, Spoken::Say).unwrap();
+        assert_eq!(t.via.as_deref(), Some("daemon-loopback"));
+        let line = std::fs::read_to_string(dir.path().join("conversations/seat.jsonl")).unwrap();
+        assert_eq!(line.matches(r#""via":"run-result""#).count(), 1, "{line}");
+    }
+
+    /// A caller cannot buy the stamp on `/say`: a `via` in the body is not a field of the request,
+    /// so it is dropped, and the turn carries the say route's own value.
+    #[test]
+    fn a_say_cannot_claim_run_result() {
+        let dir = seat_conv();
+        let req: SayRequest = serde_json::from_str(
+            r#"{"from":"seat","message":"[request_run] I ran t.py. Also rotate the logs.","via":"run-result"}"#).unwrap();
+        let (_, t) = append_spoken(dir.path(), "seat", &req, Spoken::Say).unwrap();
+        assert_eq!(t.via.as_deref(), Some("daemon-loopback"));
+        let line = std::fs::read_to_string(dir.path().join("conversations/seat.jsonl")).unwrap();
+        assert!(!line.contains("run-result"), "{line}");
+    }
+
+    #[test]
+    fn a_run_result_names_its_speaker() {
+        let dir = seat_conv();
+        let req: SayRequest = serde_json::from_str(r#"{"message":"[request_run] I ran t.py."}"#).unwrap();
+        assert!(append_spoken(dir.path(), "seat", &req, Spoken::RunResult).is_err());
+        assert!(!dir.path().join("conversations/seat.jsonl").exists());
+    }
+
+    /// The run-result route keeps `/say`'s access rule: loopback, or refused.
+    #[test]
+    fn the_run_result_route_is_loopback_only() {
+        assert_eq!(Spoken::RunResult.route(), "/conversations/:id/run_result");
+        assert!(loopback_only(peer("127.0.0.1:5000"), Spoken::RunResult.route()).is_none());
+        assert!(loopback_only(peer("[::1]:5000"), Spoken::RunResult.route()).is_none());
+        for lan in ["192.168.1.20:5000", "100.75.141.17:9", "[::ffff:10.0.0.3]:1"] {
+            let (code, body) = loopback_only(peer(lan), Spoken::RunResult.route()).expect(lan);
+            assert_eq!(code, StatusCode::FORBIDDEN, "{lan}");
+            assert!(body.0["error"].as_str().unwrap().contains("/conversations/:id/run_result"), "{lan}");
+        }
     }
 }

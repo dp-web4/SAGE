@@ -752,13 +752,18 @@ def render_directory(entries: list, me: str, conv_id: str, arm: Optional[str],
     return "\n".join(lines)
 
 
-RUN_RESULT_PREFIX = "[request_run]"   # the seat writes this prefix only on a run result (seat_run_requests.py)
+VIA_RUN_RESULT = "run-result"   # stamped by sage-daemon's /conversations/:id/run_result route ONLY
 
 
 def is_run_result(turn: dict) -> bool:
-    """A `[request_run]` result: the seat's reply to the being's own run request. It owes the being
-    nothing and asks it nothing by construction (heartbeat.answers_the_being reads it the same way)."""
-    return isinstance(turn, dict) and str(turn.get("text") or "").startswith(RUN_RESULT_PREFIX)
+    """A run's output as the harness posted it (`seat_run_requests.py run`): a turn whose `via` is
+    "run-result". The daemon stamps that value on its run-result route alone; its `/say` stamps
+    "daemon-loopback" and ignores any `via` a caller sends, and every Python writer sets its own
+    `via`. So the field is provenance a speaker cannot type (NOVA on #988: the `[request_run]` text
+    prefix is free text any say can begin with). Such a turn reports a run the being asked for and
+    asks nothing. Turns written before the route existed carry "daemon-loopback" and are not run
+    results here: no compatibility reading of the prefix."""
+    return isinstance(turn, dict) and turn.get("via") == VIA_RUN_RESULT
 
 
 def superseded_seqs(turns: list, me: str, open_: list) -> set:
@@ -867,7 +872,7 @@ def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
 # Channels whose speaker names are ASSERTED at this machine's loopback rather than signed.
 # A turn through any of these is shown to the being with the tag below, once per turn, so
 # that "dp said X" and "someone at the console typed X as dp" are never the same sentence.
-UNSIGNED_VIA = ("dp-console", "daemon-loopback")
+UNSIGNED_VIA = ("dp-console", "daemon-loopback", "run-result")   # run-result: SAGE #988, also loopback-asserted
 UNSIGNED_TAG = " _(unsigned: asserted at this machine's console)_"
 
 
