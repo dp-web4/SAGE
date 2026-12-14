@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope, camera_command,
                                             copy_alternative, same_path_in_reach)
 from sage.gateway.hestia_witness import _ENDPOINT, _Mcp, _unwrap, make_hestia_witness_fn
+from sage.gateway.pytest_verdict import exit0_verdict
 from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
 
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
@@ -4107,8 +4108,11 @@ class HestiaF1aDispatcher:
             ran, rc, out, errtxt = False, -1, "", f"{type(e).__name__}: {e}"
         finally:
             _clean()
+        # A TEST RUN'S VERDICT IS PYTEST'S, NOT ITS EXIT CODE (dp 2026-12-14; pytest_verdict).
+        tests_failed = exit0_verdict(rc, out, errtxt) if ran else ""
         try:
-            self._call("hestia_record_outcome", {"action_id": action_id, "success": ran and rc == 0,
+            self._call("hestia_record_outcome", {"action_id": action_id,
+                                                 "success": ran and rc == 0 and not tests_failed,
                                                  "magnitude": 0.0})
         except Exception:
             pass
@@ -4144,7 +4148,7 @@ class HestiaF1aDispatcher:
             if said:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
-        headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage) or tests_failed
         result = {"headline": headline} if headline else {}
         result.update({"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc})
         if outside:

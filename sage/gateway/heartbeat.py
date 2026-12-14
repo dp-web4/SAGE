@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from sage.gateway.fleet_paths import forum_dir as _fleet_forum_dir
+from sage.gateway import pytest_verdict as _pytest_verdict
 import argparse
 import json
 import os
@@ -1247,9 +1248,7 @@ _PARSE_VERDICT = re.compile(r"Python (?:cannot parse \S+ now: \w+ at line \d+|ca
 # (7 on 2026-12-11 alone, scratch/test_bceloss.py: "exit code 0 (all 26 tests passed)" over "19 failed",
 # "all three runs exited with code 0 (all tests passed)" over "4 failed"). The journals copy this line's
 # exit wording. pytest's own summary line rides beside the exit codes, from the run's last such line.
-_PYTEST_SUMMARY = re.compile(
-    r"^=+ ((?:\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected|rerun)(?:, )?)+"
-    r"|no tests ran)(?: in [\d.]+s)?(?: \([^)]*\))? =+\s*$", re.M)
+_PYTEST_SUMMARY = _pytest_verdict.SUMMARY   # one definition, shared with the run verb's headline
 
 
 def _pytest_summary(res) -> str:
@@ -1315,7 +1314,7 @@ def receipts_this_beat(*turns) -> list:
             if summary:
                 line += (f", and pytest's own summary on the {'last ' if len(codes) > 1 else ''}run said:"
                          f" {summary}")
-                if last_exit == 0 and re.search(r"\d+ (?:failed|errors?)\b", summary):
+                if last_exit == 0 and _pytest_verdict.not_a_pass(summary):
                     line += " (exit 0 only means the script ended; it is not a pass)"
             out.append(line)
         elif eff == "request_run" and target in answered:
@@ -5640,7 +5639,13 @@ def _record_line(i, e) -> str:
             if out:
                 verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
     elif clean is not None:
-        verdict = clean
+        # AN EXIT-0 RUN THAT PYTEST SAYS FAILED IS NOT "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
+        # last run printed "N failed" recorded it as a pass: this line led with "ok: ran ..., exit 0" and the
+        # counts sat at the end of a cut tail. The verdict, the counts and the failing names lead instead;
+        # the rest of the line (stdout head and tail) follows unchanged.
+        res = e.result
+        failed = _pytest_verdict.exit0_verdict(0, res.get("stdout"), res.get("stderr"))
+        verdict = f"{failed} {clean[len('ok: '):]}" if failed else clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
