@@ -883,6 +883,35 @@ def test_a_rewording_that_keeps_every_sentence_quotes_nothing(tmp_path):
     assert "No longer in the answer" not in msg, msg     # short sentences are not judged, added ones are not losses
 
 
+def test_a_flipped_negation_is_quoted_as_no_longer_said(tmp_path):
+    # cbp-being 2026-12-14, s1128: "applies no sigmoid" became "applies sigmoid"; every long word stayed.
+    q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
+    _s(tmp_path, question=q, answer="BCEWithLogitsLoss expects raw logits and applies sigmoid internally. BCELoss "
+                                    "expects probability inputs in [0,1] and applies no sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="BCEWithLogitsLoss accepts raw logits and applies sigmoid "
+                    "internally. BCELoss expects probability inputs in [0,1] and applies sigmoid internally.")
+    assert ok and ('No longer in the answer: "BCELoss expects probability inputs in [0,1] and applies no sigmoid '
+                   'internally."') in msg, msg
+    assert "BCEWithLogitsLoss expects raw logits" not in msg.split("No longer")[1], msg   # the kept one is not quoted
+
+
+def test_a_negation_kept_in_other_words_is_not_a_flip(tmp_path):
+    q = "Does BCELoss apply the sigmoid?"
+    _s(tmp_path, question=q, answer="BCELoss does not apply the sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="BCELoss doesn't apply the sigmoid internally, ever.")
+    assert ok and "No longer in the answer" not in msg, msg
+
+
+def test_a_long_answer_cut_in_the_receipt_says_it_was_stored_whole(tmp_path):
+    q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
+    long = "BCELoss expects probabilities in [0,1]. " * 8
+    _s(tmp_path, question=q, answer="short first answer here.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer=long.strip())
+    assert ok and f"all {len(long.strip())} characters of your answer were stored" in msg, msg
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="A short answer stays whole.")
+    assert ok and "shortened in this receipt" not in msg and "'A short answer stays whole.'" in msg, msg
+
+
 # An account a settled entry names is read from this machine, beside it, every beat.
 
 def _being_home(tmp_path):
