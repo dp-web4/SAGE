@@ -744,8 +744,44 @@ def render_directory(entries: list, me: str, conv_id: str, arm: Optional[str],
     return "\n".join(lines)
 
 
+def superseded_seqs(turns: list, me: str, open_: list) -> set:
+    """Seqs in `open_` (other speakers' unanswered turns) that are SUPERSEDED: the same speaker has a
+    later turn here that a turn of `me` names in its `answers`.
+
+    WHY (#866). `open_turns` keeps a turn open until `me` names it, and the 24 h window is measured
+    from the NEWEST open turn, so while a speaker keeps talking, every turn the being never named
+    stays "waiting" indefinitely. The ask then shows the newest of those, which is an OLD turn the
+    moment the current one is answered. Measured on cbp-being 2026-12-14 (cbp-claude channel): 50
+    of the being's 348 answer links named a turn from a speaker whose LATER turn it had already
+    answered. The answers restate the old turn as fresh news: say 20347 answered a 4 h old run report
+    as "the test run is done: 30 failed" (no run that beat); 20391 answered a 28 min old run turn as
+    "the run failed with a RuntimeError" (no run that beat; the file had run clean since); 20394
+    answered a 43 min old one as "Thanks for the run". Each became a false journal line and a todo.
+
+    Only an EXPLICIT answer to a later turn of the same speaker supersedes (NOVA's hold on #675 still
+    stands: `me` speaking about something else closes nothing, and `answers: []` names nothing)."""
+    by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
+    latest: dict = {}
+    for t in turns:
+        if not isinstance(t, dict) or t.get("from") != me or not isinstance(t.get("answers"), list):
+            continue
+        for s in t["answers"]:
+            o = by_seq.get(s) if is_seq(s) else None
+            if o is not None and o.get("from") != me:
+                spk = o.get("from")
+                latest[spk] = max(latest.get(spk, -1), int(s))
+    out = set()
+    for o in open_:
+        try:
+            if latest.get(o.get("from"), -1) > int(o.get("seq")):
+                out.add(o.get("seq"))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
-               dead_s_of=None) -> list[dict]:
+               dead_s_of=None, drop_superseded: bool = False) -> list[dict]:
     """Turns after `me` last spoke, when the last word is someone else's and RECENT.
 
     `awaiting` answers "what has it not been SHOWN". This answers "what has it not ANSWERED",
@@ -769,9 +805,17 @@ def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
     `say`) closes exactly those turns; `answers: []`, a status update, closes none. A turn with no
     `answers` field (every turn written before the field existed, and turns from paths that do
     not set it) keeps the old reading: speaking closes everything said before it.
+
+    `drop_superseded=True` leaves out what `superseded_seqs` names: a turn whose speaker has spoken
+    again, and whose later turn `me` has answered. It stays in the channel and stays a valid
+    `answers` seq; it is just not offered as waiting (#866).
     """
     from datetime import datetime, timezone, timedelta
-    tail = open_turns(recent(instance, conv_id, limit=200), me)
+    turns = recent(instance, conv_id, limit=200)
+    tail = open_turns(turns, me)
+    if drop_superseded and tail:
+        gone = superseded_seqs(turns, me, tail)
+        tail = [t for t in tail if t.get("seq") not in gone]
     if not tail:
         return []
     try:
