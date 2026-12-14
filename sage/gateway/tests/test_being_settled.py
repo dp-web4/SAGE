@@ -902,6 +902,14 @@ def test_a_negation_kept_in_other_words_is_not_a_flip(tmp_path):
     assert ok and "No longer in the answer" not in msg, msg
 
 
+def test_a_different_question_refusal_spells_the_take_back(tmp_path):
+    _s(tmp_path, question="What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?",
+       answer="BCELoss applies sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question="Does BCELoss apply the sigmoid internally in PyTorch?",
+                    answer="No.")
+    assert not ok and "a new one leaves s1 as it is" in msg and "settle id=s1 reopen='true'" in msg, msg
+
+
 def test_a_long_answer_cut_in_the_receipt_says_it_was_stored_whole(tmp_path):
     q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
     long = "BCELoss expects probabilities in [0,1]. " * 8

@@ -950,8 +950,12 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
             return False, (f"{target['id']} holds the question {_copyable(target['question'])}; yours, "
                            f"{given[:160]!r}, reads as a different question. If it IS the same question, settle "
                            f"id={target['id']} with its question exactly as above. If not, settle yours as a new "
-                           f"one (question and answer, without id), or reopen {target['id']} first if it no longer "
-                           "holds. Nothing was changed.")
+                           f"one (question and answer, without id); a new one leaves {target['id']} as it is. If "
+                           f"{target['id']}'s answer no longer holds, take it back: settle id={target['id']} "
+                           "reopen='true'. Nothing was changed.")
+            # A NEW ONE IS NOT A TAKE-BACK (cbp-being 2026-12-14): told "settle yours as a new one, or reopen s1128
+            # first", it settled s1197 right and left s1128 shown every beat with the refuted answer. The reopen
+            # route named no call, and nothing said a new entry leaves the old one standing.
     answer = a.get("answer", "")
     if not answer:
         return False, ("give the answer too: what you have concluded, in your own words (what works, what does "
