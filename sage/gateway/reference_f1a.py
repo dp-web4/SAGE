@@ -2739,6 +2739,25 @@ class ReferenceF1aDispatcher:
 
         An EMPTY replacement is the deletion path and is always allowed -- that is how lines
         are removed, and refusing it would take away the repair along with the mistake."""
+        # AN IDENTICAL REPLACEMENT IS NOT AN EDIT. 2026-09-24 10:42 cbp-being replaced line 2686
+        # with the exact text already there, and the receipt said "This changed the file on
+        # disk"; its closing note then listed line 2686 as fixed. Again 2026-09-28 10:08Z: line
+        # 113 of latent-weights-holdout-test-fixed.py, `new` == `old` byte for byte, receipt
+        # "replaced lines 113-113", then a request_run at the unchanged sha (seq 4301). Nothing
+        # is written, so the receipt must say nothing changed and what that means about the
+        # fix it intended.
+        # IT RUNS BEFORE THE NOT-PYTHON CHECK. 2026-12-14 04:43Z cbp-being sent old == new, an
+        # indented test body whose old began after the line's indentation, in a file that
+        # already did not parse. With nothing changed, _changed_lines is empty, so the check
+        # judged the raw fragment (column 0 then column 4) and refused it as "not code" with
+        # "to DELETE these lines, give an empty replacement". Its next call was exactly that:
+        # the same old with new="", which landed and deleted the test.
+        if new_text == text:
+            return ResultEnvelope(ok=False, error=(
+                f"memory_edit changed nothing in '{path}': the new text is identical to the "
+                f"text it replaces, so the file on disk is exactly as it was. If you meant "
+                f"to fix those lines, the fix is not in this edit: memory_read them and give "
+                f"new text that differs."))
         if (replacement is not None and replacement.strip()
                 and str(p).endswith(".py") and not _parses(new_text)):
             # Judge the whole lines the edit changed, not a raw fragment: a text-mode edit of
@@ -2772,20 +2791,7 @@ class ReferenceF1aDispatcher:
                     f"the work belongs in a .md file under notes/; to DELETE these lines, give "
                     f"an empty replacement instead of text describing the deletion."))
 
-        # AN IDENTICAL REPLACEMENT IS NOT AN EDIT. 2026-09-24 10:42 cbp-being replaced line 2686
-        # with the exact text already there, and the receipt said "This changed the file on
-        # disk"; its closing note then listed line 2686 as fixed. Again 2026-09-28 10:08Z: line
-        # 113 of latent-weights-holdout-test-fixed.py, `new` == `old` byte for byte, receipt
-        # "replaced lines 113-113", then a request_run at the unchanged sha (seq 4301). Nothing
-        # is written, so the receipt must say nothing changed and what that means about the
-        # fix it intended.
-        if new_text == text:
-            return ResultEnvelope(ok=False, error=(
-                f"memory_edit changed nothing in '{path}': the new text is identical to the "
-                f"text it replaces, so the file on disk is exactly as it was. If you meant "
-                f"to fix those lines, the fix is not in this edit: memory_read them and give "
-                f"new text that differs."))
-        tmp = p.with_name(p.name + ".edit.tmp")
+        tmp =p.with_name(p.name + ".edit.tmp")
         try:
             tmp.write_text(new_text)
             os.replace(tmp, p)
