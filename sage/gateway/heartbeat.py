@@ -1179,7 +1179,9 @@ def refused_this_beat(*turns) -> Optional[bool]:
 # and reflect recorded both edits as done ("now on disk"), a remember carried that premise into the next
 # beat. The harness knows which acts failed; it names them. A failure later followed by a success of
 # the same verb on the same target is not named: it was fixed in the beat.
-_FAILED_TARGET_ARGS = ("path", "game", "pattern", "name")
+# `id` LAST, for settle (#54691): a settle names its entry by id, not path. Without it a failed settle was named
+# "settle: <error>" with no entry, and reflect pinned that error on another settle in the same beat.
+_FAILED_TARGET_ARGS = ("path", "game", "pattern", "name", "id")
 FAILED_SHOWN = 5
 
 
@@ -1252,6 +1254,21 @@ _PYTEST_SUMMARY = re.compile(
     r"|no tests ran)(?: in [\d.]+s)?(?: \([^)]*\))? =+\s*$", re.M)
 
 
+# A LANDED SETTLE IS A RECEIPT TOO (#54691). This summary named runs, asks and writes, but no settle, so a
+# beat's only settle line reflect saw was a FAILED one. cbp-being 2026-12-14 14:43Z: `settle id=s1128
+# reopen` landed ("reopened s1128 ... no longer shown as settled"), a new s1198 landed, then `settle
+# id=s1196` with s1198's question failed ("s1198 already holds that question ... Nothing was changed").
+# Reflect journaled "settle: id='s1128', reopen='true' - REFUSED. s1198 already holds that question ...
+# Nothing was changed", said the seat "did NOT make the call", and put the done reopen back in its todo.
+# Matched on the settle receipts' own openings (being_settled: reopen / replace / settle).
+_SETTLE_RECEIPT = re.compile(r"(?:reopened (s\d+) \(|settled (s\d+): |(s\d+) now reads: )")
+_SETTLE_LINE = {
+    "reopen": "settle reopen {id} landed: {id} is no longer shown as settled",
+    "new": "settle landed as a new entry, {id}",
+    "replace": "settle {id} landed: {id}'s answer was replaced",
+}
+
+
 def _pytest_summary(res) -> str:
     """The last pytest summary line in a run result's stdout/stderr ('4 failed, 1 passed'), else ''."""
     for stream in ("stdout", "stderr"):
@@ -1275,6 +1292,7 @@ def receipts_this_beat(*turns) -> list:
     order: dict = {}
     verdicts: dict = {}
     answered: set = set()
+    settles: dict = {}
     for intent, env in items:
         if not getattr(env, "ok", False) or getattr(env, "refused", False):
             continue
@@ -1299,6 +1317,13 @@ def receipts_this_beat(*turns) -> list:
                 answered.add(target)
             else:
                 answered.discard(target)
+        elif eff == "settle" and isinstance(res, str):
+            m = _SETTLE_RECEIPT.match(res)
+            if m:
+                sid = m.group(1) or m.group(2) or m.group(3)
+                what = ("reopen" if m.group(1) else "new" if m.group(2) else "replace")
+                order.setdefault(("settle", sid), None)
+                settles[sid] = what                    # the last landed settle on an id is its state
         elif eff in _LANDED_VERBS and target:
             key = (eff, target)
             order[key] = (order.get(key) or 0) + 1
@@ -1324,6 +1349,8 @@ def receipts_this_beat(*turns) -> list:
         elif eff == "request_run":
             out.append(f"request_run {target} was only asked for: the seat has not run it, so no result"
                        " of it exists yet")
+        elif eff == "settle":
+            out.append(_SETTLE_LINE[settles[target]].format(id=target))
         else:
             line = f"{eff} {target} landed" + (f" ({n} times)" if n > 1 else "")
             v = verdicts.pop(target, None)            # said once per file, on its first landed line
