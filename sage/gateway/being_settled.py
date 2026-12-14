@@ -885,6 +885,15 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
     other = next((e for e in entries if e is not target and _norm(e["question"]) == _norm(question)), None)
     if other is not None:
         # Two entries with one question: a later settle by question would reach only the first (pub's review).
+        if target is not None:
+            # THE ID IT NAMED GOES IN THE REFUSAL. Measured on cbp-being 2026-12-14: settle id=s1128 with s1196's
+            # question was told only "s1196 already holds that question; settle s1196", read that as "already
+            # settled, a no-op", and left s1128 holding an answer its own run had refuted. The way forward has to
+            # name the entry it was trying to change.
+            return False, (f"you named {target['id']}, but the question you gave is the one {other['id']} holds. "
+                           f"{target['id']} holds the question {_copyable(target['question'])}. To change "
+                           f"{target['id']}'s answer, settle id={target['id']} with that question. If "
+                           f"{other['id']} already answers it, reopen {target['id']} instead. Nothing was changed.")
         return False, (f"{other['id']} already holds that question; settle {other['id']} (or the question "
                        "alone) to change its answer. Nothing was changed.")
     # A SETTLED ANSWER IS READ AS THE ANSWER TO ITS QUESTION, so a change by id restates that question. Measured on
