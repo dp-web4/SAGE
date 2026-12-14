@@ -669,6 +669,47 @@ def _words(s: str) -> set:
     return {w[:_STEM] for w in _WORD.findall(s.casefold()) if len(w) > 3}
 
 
+#: A RECEIPT'S CUT IS NOT THE STORE'S (cbp-being, 2026-12-14). "now reads" showed the answer cut at 200 characters,
+#: with the closing quote right after the cut: "... BCELoss raises RuntimeError if '." The being read that as its answer
+#: stored half-written and settled the same entry twice more to "complete" it. The cut is now said, with the length kept.
+_SHOWN_MAX = 200
+
+
+def _shown(answer: str) -> str:
+    if len(answer) <= _SHOWN_MAX:
+        return repr(answer)
+    return (f"{answer[:_SHOWN_MAX]!r}… [shortened in this receipt only: all {len(answer)} characters of your "
+            "answer were stored]")
+
+
+#: A NEGATION IS A SHORT WORD, SO _words NEVER SEES IT (cbp-being, 2026-12-14). s1128 read "BCELoss ... applies no
+#: sigmoid internally"; a re-settle in the same beat wrote "applies sigmoid internally" back, the claim its own run had
+#: refuted. Every word of four letters or more stayed, so the receipt quoted only an unrelated dropped sentence and the
+#: flip went by unseen. A kept sentence whose closest new sentence has a different count of these words is quoted too.
+#: Judged only where the new clause keeps most of the old one's words, and only on whether a negation is there at all:
+#: replayed over cbp-being's 621 replaces, a count compare against any best-matching clause quoted 152, about two in
+#: three of them clauses that were rewritten, not negated. This form quotes 58 (9%); of 24 sampled, about 14 changed
+#: what the answer claims (s233 pytest "is already installed" -> "is NOT installed", s463 PCA "does NOT preserve" ->
+#: "preserves", s1128 above) and the rest were rewordings around a "not". It errs toward quoting: a quote costs a line.
+_SAME_CLAUSE = 0.6
+_NEGATORS = frozenset({"no", "not", "never", "none", "nothing", "nor", "neither", "without", "cannot"})
+
+
+def _negations(s: str) -> int:
+    return sum(1 for w in _WORD.findall(s.casefold()) if w in _NEGATORS or w.endswith("n't"))
+
+
+def _flipped(sentence: str, new_clauses: List[str]) -> bool:
+    """Clause by clause on both sides, so two sentences joined by ';' (or one split in two) are not a flip."""
+    for clause in re.split(r"(?<=[;:])\s+", sentence):
+        mine = _words(clause)
+        best = max(new_clauses, key=lambda t: len(_words(t) & mine), default="")
+        if (len(mine) >= 3 and len(_words(best) & mine) / len(mine) >= _SAME_CLAUSE
+                and bool(_negations(best)) != bool(_negations(clause))):
+            return True
+    return False
+
+
 def _dropped_sentences(old: str, new: str) -> str:
     """A REPLACE SAYS WHAT IT TOOK OUT (sprout-being, 2026-11-23). An answer about reporting honestly was reworded
     twice in five minutes; the second rewording, with no reason given, left out the sentence naming the one thing to
@@ -676,8 +717,10 @@ def _dropped_sentences(old: str, new: str) -> str:
     since 10-27: 29 gave no reason and 36 left out a whole sentence, some of them false facts rightly dropped. This
     judges none of them; it quotes what the new answer no longer says, once, where the change is made."""
     kept = _words(new)
+    new_sentences = re.split(r"(?<=[.!?;:])\s+", str(new or "").strip())   # a clause joined by ; is its own
     gone = [s for s in re.split(r"(?<=[.!?])\s+", str(old or "").strip())
-            if len(_words(s)) >= 3 and len(_words(s) & kept) / len(_words(s)) < _GONE_SHARE]
+            if len(_words(s)) >= 3 and (len(_words(s) & kept) / len(_words(s)) < _GONE_SHARE
+                                        or _flipped(s, new_sentences))]
     if not gone:
         return ""
     return " No longer in the answer: " + " ".join(f'"{_flat(s)}"' for s in gone)
@@ -916,8 +959,12 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
             return False, (f"{target['id']} holds the question {_copyable(target['question'])}; yours, "
                            f"{given[:160]!r}, reads as a different question. If it IS the same question, settle "
                            f"id={target['id']} with its question exactly as above. If not, settle yours as a new "
-                           f"one (question and answer, without id), or reopen {target['id']} first if it no longer "
-                           "holds. Nothing was changed.")
+                           f"one (question and answer, without id); a new one leaves {target['id']} as it is. If "
+                           f"{target['id']}'s answer no longer holds, take it back: settle id={target['id']} "
+                           "reopen='true'. Nothing was changed.")
+            # A NEW ONE IS NOT A TAKE-BACK (cbp-being 2026-12-14): told "settle yours as a new one, or reopen s1128
+            # first", it settled s1197 right and left s1128 shown every beat with the refuted answer. The reopen
+            # route named no call, and nothing said a new entry leaves the old one standing.
     answer = a.get("answer", "")
     if not answer:
         return False, ("give the answer too: what you have concluded, in your own words (what works, what does "
@@ -937,7 +984,7 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
         entries = [e for e in entries if e is not target] + [new]
         return _commit(instance, entries, nxt, {"op": "replace", "id": new["id"], "from": target, "to": new,
                                                 "why": why}, now,
-                       f"{new['id']} now reads: {_copyable(question)} -> {answer[:200]!r}."
+                       f"{new['id']} now reads: {_copyable(question)} -> {_shown(answer)}."
                        + _dropped_sentences(target.get("answer"), answer) + " The earlier answer is "
                        "kept in settled_log.jsonl. It is shown to you at the start of every beat." + dropped)
     close = _close_to(entries, question)
