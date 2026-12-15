@@ -11,7 +11,7 @@
 # recovery possible, so it goes — split by DAY (so a 3-hourly commit rewrites only today, ~3 MB, not the whole log), because GitHub refuses files over 100 MB and the
 # whole log crosses that within weeks.
 #
-# Exit 0 = mirrored AND pushed AND counts agree. Anything else says why on stderr.
+# Exit 0 = mirrored AND pushed AND the check below holds. Anything else says why on stderr.
 #
 # Written by legion-claude on legion/mission-artifact (2026-09-19/20). Landed on main for the fleet
 # with ONE change: the four settings below are REQUIRED, with no defaults. The original defaulted to
@@ -45,11 +45,33 @@ DEST="$PC/beings/$BEING"
 [ -d "$PC/.git" ] || die "no private-context checkout at $PC"
 mkdir -p "$DEST/heartbeats"
 
+# THE HOME IS LIVE: the being writes beats, rows and files while this runs, so one count taken after the
+# copy disagrees with the mirror whenever something moved in between (5 of 13 cbp runs, 12-11 to 12-15:
+# three on files, one on beats, one on conversation rows). So the home is listed and counted BEFORE the
+# copy and again AFTER it, and the mirror is held to what was true at both ends. See the check below.
+CHECK="$(mktemp -d)" || die "mktemp"
+trap 'rm -rf "$CHECK"' EXIT
+# Every file the mirror should hold, under the name it has there (three kinds are published gzipped).
+home_files(){
+  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*') \
+    | sed -e 's#^\./heartbeat\.partial\.jsonl$#&.gz#' -e 's#^\./membot\.log$#&.gz#' \
+          -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' | LC_ALL=C sort
+}
+# BSD `wc -l` (macOS) pads its count with spaces (McNugget, 2026-09-20), hence the $(( )) at each use.
+home_beats(){ wc -l < "$INSTANCE/heartbeats.jsonl" 2>/dev/null || echo 0; }
+# Conversation rows: non-blank lines, as the split counts them.
+home_rows(){ cat "$INSTANCE"/conversations/*.jsonl 2>/dev/null | grep -cv '^[[:space:]]*$'; }
+home_files > "$CHECK/before"; b0=$(home_beats); b0=$((b0)); c0=$(home_rows); c0=$((c0))
+
 # --delete-excluded removes a file the mirror copied BEFORE it became excluded (the by-hand
 # cleanup the atp_shadow trap needed, measured on Sprout 2026-09-22). It would also wipe
 # heartbeats/, which is mirror-only — that is why it was not here already (Legion, 09-20). The
 # filter protects that one directory. Legion measured this on #168: stale file removed by the
 # mirror itself, heartbeats/ survives, run reports "no change".
+#
+# scratch/elided is not copied (dp, 2026-12-15): it is the tool loop's own 24-hour cache of long tool
+# results (COMPACT_SPILL_DIR in being_tool_loop.py). The loop prunes it, so its files can vanish mid-copy and
+# fail the count below. The rest of scratch/ is the being's work and is still copied.
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect heartbeat.partial.jsonl.gz" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
@@ -58,7 +80,12 @@ rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude 'heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
-  "$INSTANCE/" "$DEST/" || die "rsync"
+  --exclude '/scratch/elided/' \
+  "$INSTANCE/" "$DEST/"
+rc=$?
+# 24 = a file in rsync's list was gone before it was copied, and nothing else went wrong. On a live home
+# that is the being's own pruning; a file that is still there and did not arrive fails the check below.
+[ "$rc" = 0 ] || [ "$rc" = 24 ] || die "rsync ($rc)"
 mkdir -p "$DEST/heartbeats"   # excluded above, so --delete leaves it alone
 
 # A graft's own-index (grafts/<name>.vN.own-index.jsonl) is written once a night and never changed after,
@@ -165,6 +192,9 @@ def _elide(v, counter):
 months = collections.OrderedDict(); n = 0; elided_rows = 0
 for line in open(src, encoding="utf-8", errors="replace"):
     if not line.strip(): continue
+    # A last line with no newline is a beat still being written. The next run takes it whole. Taken now
+    # it would go to an `unparsed` day file that nothing removes, one beat too many on every later run.
+    if not line.endswith("\n"): break
     n += 1
     try:
         d = json.loads(line); m = str(d.get("ts") or "")[:10] or "undated"
@@ -261,31 +291,36 @@ print(f"conversations: {rows} rows from {len(sources)} conversation(s) in {files
       + (f"; {elided_rows} oversized row(s) elided" if elided_rows else ""))
 PY
 
-# counts: what the being has vs what the mirror holds (the two known exclusions aside)
-src_n=$(cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' | wc -l)
-dst_n=$(cd "$DEST" && find . -type f ! -path './heartbeats/*' ! -path './conversations/*/*' | wc -l)
-# BSD `wc -l` (macOS) pads its count with spaces, and the `|| echo 0` arm below does not, so a
-# being with no heartbeats.jsonl failed here as "0 vs        0" (McNugget, 2026-09-20). Compare numbers.
-src_n=$((src_n)); dst_n=$((dst_n))
-[ "$src_n" = "$dst_n" ] || die "count mismatch: instance $src_n vs mirror $dst_n"
-src_b=$(wc -l < "$INSTANCE/heartbeats.jsonl" 2>/dev/null || echo 0)
+# The check: what the home held before and after the copy vs what the mirror holds.
+home_files > "$CHECK/after"; b1=$(home_beats); b1=$((b1)); c1=$(home_rows); c1=$((c1))
+(cd "$DEST" && find . -type f ! -path './heartbeats/*' ! -path './conversations/*/*') | LC_ALL=C sort > "$CHECK/mirror"
+export LC_ALL=C   # comm needs the order the lists were sorted in
+# 1. A file that was there at both ends was there throughout: it must be in the mirror. One that came or
+#    went in between may be in the mirror or not, and the next run settles it.
+{ [ -s "$CHECK/before" ] && [ -s "$CHECK/after" ]; } || die "the instance listed no files, so there is nothing to check the mirror against"
+comm -12 "$CHECK/before" "$CHECK/after" | comm -23 - "$CHECK/mirror" > "$CHECK/missing"
+[ ! -s "$CHECK/missing" ] || die "$(($(wc -l < "$CHECK/missing"))) file(s) of the instance are not in the mirror, first: $(head -1 "$CHECK/missing")"
+# 2. A mirror file in neither list is one that came and went during the copy, unless the home still has it:
+#    then it is a file this script must not copy (identity.sealed*, the logs), and that is never published.
+cat "$CHECK/before" "$CHECK/after" | sort -u | comm -13 - "$CHECK/mirror" > "$CHECK/extra"
+while IFS= read -r f; do
+  [ ! -e "$INSTANCE/$f" ] || die "the mirror holds a file it must not: $f"
+done < "$CHECK/extra"
+# 3. Beats and conversation rows are append-only, so the mirror's count lies between the two.
 # `gzip -dc`, not `zcat`: macOS zcat only opens .Z and reports 0 beats for every .gz day file.
-dst_b=$(gzip -dc "$DEST"/heartbeats/*.jsonl.gz 2>/dev/null | wc -l)
-src_b=$((src_b)); dst_b=$((dst_b))
-[ "$src_b" = "$dst_b" ] || die "beat count mismatch: $src_b vs $dst_b"
-# Conversation rows: the being's (non-blank lines, as the split counts them) vs the month files'.
-src_c=$(cat "$INSTANCE"/conversations/*.jsonl 2>/dev/null | grep -cv '^[[:space:]]*$')
-dst_c=$(gzip -dc "$DEST"/conversations/*/*.jsonl.gz 2>/dev/null | grep -cv '^[[:space:]]*$')
-src_c=$((src_c)); dst_c=$((dst_c))
-[ "$src_c" = "$dst_c" ] || die "conversation row count mismatch: $src_c vs $dst_c"
+dst_n=$(wc -l < "$CHECK/mirror"); dst_n=$((dst_n))
+dst_b=$(gzip -dc "$DEST"/heartbeats/*.jsonl.gz 2>/dev/null | wc -l); dst_b=$((dst_b))
+{ [ "$b0" -le "$dst_b" ] && [ "$dst_b" -le "$b1" ]; } || die "beat count mismatch: $b0 before, $b1 after, mirror $dst_b"
+dst_c=$(gzip -dc "$DEST"/conversations/*/*.jsonl.gz 2>/dev/null | grep -cv '^[[:space:]]*$'); dst_c=$((dst_c))
+{ [ "$c0" -le "$dst_c" ] && [ "$dst_c" -le "$c1" ]; } || die "conversation row count mismatch: $c0 before, $c1 after, mirror $dst_c"
 big=$(find "$DEST" -type f -size +9M | head -1); [ -z "$big" ] || die "file over 9MB would be refused by private-context's pre-commit size guard: $big"
 
 cd "$PC" || die "cd"
 git add -A "beings/$BEING" || die "git add"
-if git diff --cached --quiet; then say "no change ($src_n files, $src_b beats)"; exit 0; fi
-git commit -q -m "mirror($BEING): $src_n files, $src_b beats
+if git diff --cached --quiet; then say "no change ($dst_n files, $dst_b beats)"; exit 0; fi
+git commit -q -m "mirror($BEING): $dst_n files, $dst_b beats
 
 Seat: $SEAT" || die "commit"
 git pull -q --rebase --autostash || die "pull --rebase"
 git push -q || die "push"
-say "mirrored + pushed: $src_n files, $src_b beats -> beings/$BEING @ $(git rev-parse --short HEAD)"
+say "mirrored + pushed: $dst_n files, $dst_b beats -> beings/$BEING @ $(git rev-parse --short HEAD)"
