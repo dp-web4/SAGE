@@ -66,3 +66,17 @@ def test_after_the_move_nothing_is_re_answered(tmp_path):
     called = []
     out = ec.premove_rows(lay, str(old), _rows(lay), again=lambda l: called.append(1) or [])
     assert out == _rows(lay) and not called
+
+
+def test_before_the_cutover_the_runner_row_asks_only_whether_the_seat_reaches_its_directory(tmp_path):
+    lay = _lay(tmp_path)
+    old = tmp_path / "old" / "instance"
+    old.mkdir(parents=True)
+    sock = ec.er_socket(lay)
+    import os
+    os.makedirs(os.path.dirname(sock), mode=0o770)
+    row = {"what": eu.SEAT_RUNNER_ROW, "where": f"{sock} (for uid {os.getuid()}, in the being's group)", "ok": False,
+           "why": "No such file", "fix": "f"}
+    out = ec.premove_rows(lay, str(old), [row], again=lambda l: [])
+    assert out[0]["ok"], out[0]
+    assert "after the cutover" in out[0]["why"]

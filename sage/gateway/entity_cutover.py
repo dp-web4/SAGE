@@ -282,6 +282,11 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
 PREMOVE_ROWS = (eu.HOME_GRANT_ROW, eu.SEAT_CONV_ROW)
 
 
+def er_socket(lay: dict) -> str:
+    from sage.gateway import entity_runner as er
+    return er.socket_path(lay["home"])
+
+
 def premove_rows(lay: dict, old: str, rows: List[dict], again=None) -> List[dict]:
     if os.path.lexists(lay["instance"]) or os.path.islink(old) or not os.path.isdir(old):
         return rows
@@ -289,7 +294,17 @@ def premove_rows(lay: dict, old: str, rows: List[dict], again=None) -> List[dict
     again = again or (lambda l: eu.gate_as_being_rows(l) + eu.seat_run_rows(l))
     fresh = {r["what"]: r for r in again(lay_old) if r["what"] in PREMOVE_ROWS}
     out = []
+    sock = er_socket(lay)
     for r in rows:
+        if r["what"] == eu.SEAT_RUNNER_ROW and not os.path.lexists(sock):
+            # THE RUNNER IS ONE OF THE UNITS THE CUTOVER STARTS, so before it there is nothing to connect to. What can
+            # be known now is whether the seat's account reaches the socket's directory through the being's group.
+            seat = int(str(r["where"]).split("for uid ")[1].split(",")[0]) if "for uid " in str(r["where"]) else None
+            ok, why = (ea.can_reach(os.path.dirname(sock), seat, {lay["uid"]}, os.X_OK | os.W_OK)
+                       if seat is not None else (False, "no seat uid named"))
+            out.append({**r, "ok": ok, "why": (why or f"not running before the cutover starts it; the seat reaches "
+                                                     f"{os.path.dirname(sock)}; check `ss -xl` after the cutover")})
+            continue
         if r["what"] in fresh:
             n = dict(fresh[r["what"]])
             n["why"] = ((n.get("why") or "") + f" (answered for {old}, where its files are until the move carries "
