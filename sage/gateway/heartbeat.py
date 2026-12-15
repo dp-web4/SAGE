@@ -5642,8 +5642,8 @@ def _record_line(i, e) -> str:
         # AN EXIT-0 RUN WHOSE TESTS FAILED IS NOT JUST "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
         # last run printed "N failed" recorded it as a pass: this line led with "ok: ran ..., exit 0" and the
         # counts sat at the end of a cut tail. Both facts lead now, side by side (Nova on #989): the process
-        # result, then pytest's report of this run as the run verb read it (`test_report`, only when the
-        # script imports or invokes pytest). The rest of the line (stdout head and tail) follows unchanged.
+        # result, then the pytest report the output carries, as the run verb read and labelled it
+        # (`test_report`). The rest of the line (stdout head and tail) follows unchanged.
         said = _pytest_verdict.report_sentence(e.result.get("test_report"))
         if said:
             ran, _, shown = clean[len("ok: "):].partition(", exit 0. ")

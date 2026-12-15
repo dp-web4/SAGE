@@ -4146,9 +4146,10 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
-        # PYTEST'S REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
-        # outcome above stays the process result. The report is read only when the staged script imports or
-        # invokes pytest, and it leads the result so compaction keeps it (pytest_verdict).
+        # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
+        # outcome above stays the process result. The report is read only when the output holds a pytest
+        # session block and the staged script invokes pytest; it is labelled as read from the output, not
+        # verified, and it leads the result so compaction keeps it (pytest_verdict).
         report = run_report(rc, out, errtxt, staged[0][1][:RUN_SOURCE_SCAN_BYTES].decode("utf-8", "replace"),
                             staged[0][0]) if staged else {}
         tests_said = report_sentence(report)
