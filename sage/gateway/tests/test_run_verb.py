@@ -1588,7 +1588,7 @@ def test_a_pytest_failure_line_reaches_the_being_whole_not_cut_at_80_columns(tmp
     """The box has no terminal, so pytest fitted each 'FAILED ... - <message>' line to 80 columns and
     ended it in '...'. cbp-being read a line cut as 'torc...' as a typo in its own file and 'fixed'
     torc -> torch on lines that were already right (2026-12-12/13; one edit spliced `import torchh`).
-    The run sets CI=1, under which pytest prints the summary line whole."""
+    A run whose script invokes pytest gets CI=1, under which pytest prints the summary line whole."""
     d, home = _run_dispatcher(tmp_path)
     (home / "scratch" / "test_long.py").write_text(
         "def test_long_message():\n"
@@ -1606,3 +1606,56 @@ def test_a_pytest_failure_line_reaches_the_being_whole_not_cut_at_80_columns(tmp
     failed = [l for l in out.splitlines() if l.startswith("FAILED")]
     assert failed, out
     assert "via torch.nn" in failed[0] and not failed[0].endswith("..."), failed[0]
+
+
+_PRINTS_CI = "import os\nprint('CI is', os.environ.get('CI'))\n"
+
+
+@needs_sandbox
+@pytest.mark.parametrize("body", [
+    _PRINTS_CI,
+    "import os\n# pytest.main() would go here\nprint('run python -m pytest', 'CI is', os.environ.get('CI'))\n",
+    "try:\n    import pytest\nexcept ImportError:\n    pass\n" + _PRINTS_CI,
+])
+def test_a_script_that_runs_no_pytest_keeps_the_environment_it_had(tmp_path, body):
+    """CI is read by other libraries and by ordinary scripts (Nova on #982): only a pytest run gets it."""
+    d, home = _run_dispatcher(tmp_path)
+    (home / "scratch" / "plain.py").write_text(body)
+    r = d._do_run(BeingIntent("run", {"path": "scratch/plain.py"}))
+    assert r.ok and "CI is None" in r.result["stdout"], r.result
+
+
+@pytest.mark.parametrize("kind", ["bwrap", "seatbelt"])
+def test_both_run_boxes_set_ci_only_for_a_script_that_invokes_pytest(tmp_path, monkeypatch, kind):
+    from sage.gateway import being_gate_client as B
+    monkeypatch.setattr(B, "run_sandbox_kind", lambda: kind)
+    home = tmp_path.resolve() / "inst"; (home / "scratch").mkdir(parents=True)
+    ctx = {"memory_root": str(home), "member": "test-being"}
+    (home / "scratch" / "t.py").write_text("import pytest\npytest.main([__file__])\n")
+    (home / "scratch" / "p.py").write_text("print('pytest')\n")
+    said = " --setenv CI 1 " if kind == "bwrap" else "CI=1"
+    tested, plain = (B.run_command({"path": f"scratch/{n}.py"}, ctx) for n in "tp")
+    assert said in tested and said not in plain
+
+
+def test_a_script_outside_the_home_is_not_opened_to_decide_ci(tmp_path):
+    """The line is composed before the law rules on the path, so nothing outside the home is read for it."""
+    from sage.gateway.being_gate_client import _pytest_ci
+    home = tmp_path / "inst"; home.mkdir()
+    body = "import pytest\npytest.main()\n"
+    (tmp_path / "out.py").write_text(body)
+    (home / "in.py").write_text(body)
+    (home / "link.py").symlink_to(tmp_path / "out.py")
+    assert _pytest_ci("in.py", str(home)) and _pytest_ci(str(home / "in.py"), str(home))
+    for name in (str(tmp_path / "out.py"), "../out.py", "link.py", "absent.py"):
+        assert not _pytest_ci(name, str(home)), name
+
+
+def test_check_says_ci_and_the_census_box_does_not(monkeypatch):
+    """check's only program is pytest, so its box sets CI. The census measures the box an ordinary run gets."""
+    from sage.gateway import being_gate_client as B, run_census
+    monkeypatch.setattr(B, "run_sandbox_kind", lambda: "bwrap")
+    pre = B.sandbox_prefix("/w/t")
+    if pre:
+        assert " --setenv CI 1 " in pre
+    assert "CI" not in run_census.box_command("/tmp/stage")
