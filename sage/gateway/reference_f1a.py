@@ -332,7 +332,64 @@ def _two_programs(src: str) -> str:
         more = f" ({len(twice) - 3} more names too)" if len(twice) > 3 else ""
         out += (f" Defined more than once: {named}{more}. A call uses whichever definition ran last before "
                 f"the call, not the one you edited.")
-    return out
+    return out + _starts_over(body)
+
+
+def _starts_over(body) -> str:
+    """A module imported a second time at top level, below other code: what a whole second script pasted
+    below a first one leaves behind when neither has a main block and no def name is shared.
+
+    WHAT #287'S TWO SIGNALS MISSED. cbp-being, 2026-12-03: scratch/xor-2d-visualization.py held a torch
+    script and, from line 102, a numpy script. Every receipt said only "Python can parse it now", and the
+    being edited the first script to fix a crash in the second. 2026-12-15: memory_write put a corrected
+    test_straight_line_xor.py below the old one. Both printed under the same banner, and the being
+    journaled the OLD program's accuracy as the result of the new one.
+
+    THE RECEIPT STATES WHAT THE PARSE SHOWS AND NO MORE (NOVA's review of #923). A repeated import does
+    not prove two programs: a single program may import again later and depend on everything above it. So
+    the repeat, its lines, the code between and a bare string above it are said as facts, two programs is
+    said as a possibility, and no crash or output is assigned to either half. An import under another
+    name (`import math as m`) binds something new and is not a repeat."""
+    import ast
+    first: dict = {}    # (module, bound name) -> (line, top-level code statements seen before it)
+    again: list = []    # (line, module, first line, statements between, line of a bare string above or 0)
+    code = 0            # top-level statements so far that are neither imports nor bare strings
+    above = 0           # line of a bare string with only imports between it and here, else 0
+    for n in body:
+        if isinstance(n, ast.Import):
+            mods = [(a.name, a.asname) for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            mods = [(f"{n.module}.{a.name}", a.asname) for a in n.names]
+        else:
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                above = n.lineno
+            else:
+                code, above = code + 1, 0
+            continue
+        for key in mods:
+            if key not in first:
+                first[key] = (n.lineno, code)
+                continue
+            line, before = first[key]
+            between = code - before
+            # an import header that names a module twice is untidy, not a second start
+            if between >= 3 or (above and between):
+                again.append((n.lineno, key[0], line, between, above))
+    if not again:
+        return ""
+    start, _, _, between, string = again[0]
+    seen: dict = {}
+    for _, m, line, _, _ in again:
+        seen.setdefault(m, line)
+    names = list(seen.items())
+    shown = ", ".join(f"{m} (first at line {line})" for m, line in names[:3])
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    text = f", with a bare string above it at line {string}" if string else ""
+    return (f" From line {start} it imports again what it already imported: {shown}{more}. {between} other "
+            f"top-level statement{'s' if between != 1 else ''} come{'' if between != 1 else 's'} between{text}. "
+            f"That can be one program, or a second program below a first. If it is two, a run goes through both "
+            f"from the top, so the upper one prints first and its output is not the lower one's; keep the one "
+            f"you mean.")
 
 
 
@@ -548,15 +605,52 @@ def _old_spans_other_lines(lines: list, old: str, s0: int, s1: int) -> str:
     if "\n" not in body:
         return ""
     k = body.count("\n") + 1
-    if k == s1 - s0 + 1 or s0 - 1 + k > len(lines):
+    if k == s1 - s0 + 1:
         return ""
-    if "".join(lines[s0 - 1:s0 - 1 + k]).rstrip("\n") != body:
-        return ""
+    if s0 - 1 + k > len(lines) or "".join(lines[s0 - 1:s0 - 1 + k]).rstrip("\n") != body:
+        return _range_is_head_of_old(lines, body, s0, s1)
     end = s0 + k - 1
     n = s1 - s0 + 1
     return (f"\nYour old IS lines {s0}-{end} exactly ({k} lines), but your range is "
             f"{s0}-{s1} ({n} line{'' if n == 1 else 's'}). A multi-line old has to be the whole range. Send "
             f"the same edit with end_line {end}, or send no old at all.")
+
+
+def _range_is_head_of_old(lines: list, body: str, s0: int, s1: int) -> str:
+    """A range edit refused because a multi-line old runs past the range, AND the range's lines
+    are exactly old's first lines, names the first of old's lines that the file does not have.
+
+    Measured on cbp-being 2026-12-11 11:32Z (beat heartbeat-4c6e06f577ad): start_line 29, no
+    end_line, a 2-line old whose line 1 was line 29 exactly and whose line 2 was not line 30.
+    The refusal showed "Those lines are now:" + line 29, which is character for character the
+    first line it had sent, so nothing on screen differed; its journal put the miss down to
+    "line breaks". Census of its whole history the same hour: 103 range refusals with a
+    multi-line old longer than the range and no span note, 26 of them showing only text
+    identical to the head of old. Nothing is retargeted: this only says where old and the file
+    part."""
+    want = body.split("\n")
+    n = s1 - s0 + 1
+    if len(want) <= n:
+        return ""
+    have = [x.rstrip("\n") for x in lines[s0 - 1:]]
+    if have[:n] != want[:n]:
+        return ""
+    j = n
+    while j < len(want) and j < len(have) and have[j] == want[j]:
+        j += 1
+    if j == len(want):
+        return ""  # old IS the text from s0: _old_spans_other_lines says so
+
+    def cut(s):
+        return s if len(s) <= 160 else s[:160] + "..."
+    shown = f"line {s0}" if n == 1 else f"lines {s0}-{s1}"
+    match = (f"your line 1 matches line {s0}" if j == 1
+             else f"your lines 1-{j} match lines {s0}-{s0 + j - 1}")
+    tail = (f"the file's line {s0 + j} is {cut(have[j])!r}." if j < len(have)
+            else "the file ends there.")
+    return (f"\nThe {shown} shown above IS the start of your old, exactly; the miss is past "
+            f"{'it' if n == 1 else 'them'}. Your old is {len(want)} lines: {match}. "
+            f"Your line {j + 1} is {cut(want[j])!r}; {tail}")
 
 
 def _range_for_each_copy(text: str, old: str, at: list) -> str:
@@ -1256,6 +1350,23 @@ def dated_lines_note(text: str, now: Optional[datetime] = None) -> str:
             f"(the oldest at least {days} day{'s' if days != 1 else ''} ago).{caveat} A dated line "
             f"says what was true on its date; appending to a file does not make its older lines "
             f"current. For what is up now, the measured lines in your state are from this beat.]\n")
+
+
+def _line_route_note(old: str, p: Path) -> str:
+    """NAME THE DOOR THAT NEEDS NO COPY on a multi-line not-found miss. The hits>1 refusal already
+    names start_line; this one only said "copy the line exactly", and the line route exists because
+    the being cannot reproduce indented blocks (see BY LINE NUMBER, TOO). Measured on cbp-being
+    2026-12-01..12-12 03:3xZ: memory_edit with start_line/end_line + new and no old changed the file
+    80 of 88 times; old of 5+ lines changed it 347 of 1211 times, old of 2-4 lines 495 of 1104. On
+    scratch/test_bceloss.py after 03:12Z, 7 old-text edits in a row matched only their first line
+    (the rest was rewritten from memory, one only re-indented) and none landed while the being's
+    stated fix was right. A one-line old is left alone: copying one line is usually the fix, and
+    todo.md has its own no-edit door."""
+    if "\n" not in old.strip("\n") or p.name == "todo.md":
+        return ""
+    return (" Or skip the copying: memory_edit with start_line and end_line (the numbers memory_read "
+            "shows) and new, with no old, replaces exactly those lines, and the receipt quotes what "
+            "it removed.")
 
 
 def _todo_close_door(p: Path) -> str:
@@ -2543,7 +2654,8 @@ class ReferenceF1aDispatcher:
                 f"that text is not in '{path}', so nothing was changed. The file is as it "
                 f"was. Read it first and copy the line exactly, including its indentation — "
                 f"what you remember writing and what is on disk can differ."
-                + _where_it_diverged(text, old) + _todo_close_door(p)))
+                + _where_it_diverged(text, old) + _line_route_note(old, p)
+                + _todo_close_door(p)))
         if hits > 1:
             # NAME BOTH DOORS. Measured 2026-10-06 05:48Z: this refusal fired on cbp-being's
             # line-63 edit ('return self.output_proj(x)' is on 63 and 88) and named only
@@ -2684,6 +2796,25 @@ class ReferenceF1aDispatcher:
 
         An EMPTY replacement is the deletion path and is always allowed -- that is how lines
         are removed, and refusing it would take away the repair along with the mistake."""
+        # AN IDENTICAL REPLACEMENT IS NOT AN EDIT. 2026-09-24 10:42 cbp-being replaced line 2686
+        # with the exact text already there, and the receipt said "This changed the file on
+        # disk"; its closing note then listed line 2686 as fixed. Again 2026-09-28 10:08Z: line
+        # 113 of latent-weights-holdout-test-fixed.py, `new` == `old` byte for byte, receipt
+        # "replaced lines 113-113", then a request_run at the unchanged sha (seq 4301). Nothing
+        # is written, so the receipt must say nothing changed and what that means about the
+        # fix it intended.
+        # IT RUNS BEFORE THE NOT-PYTHON CHECK. 2026-12-14 04:43Z cbp-being sent old == new, an
+        # indented test body whose old began after the line's indentation, in a file that
+        # already did not parse. With nothing changed, _changed_lines is empty, so the check
+        # judged the raw fragment (column 0 then column 4) and refused it as "not code" with
+        # "to DELETE these lines, give an empty replacement". Its next call was exactly that:
+        # the same old with new="", which landed and deleted the test.
+        if new_text == text:
+            return ResultEnvelope(ok=False, error=(
+                f"memory_edit changed nothing in '{path}': the new text is identical to the "
+                f"text it replaces, so the file on disk is exactly as it was. If you meant "
+                f"to fix those lines, the fix is not in this edit: memory_read them and give "
+                f"new text that differs."))
         if (replacement is not None and replacement.strip()
                 and str(p).endswith(".py") and not _parses(new_text)):
             # Judge the whole lines the edit changed, not a raw fragment: a text-mode edit of
@@ -2717,20 +2848,7 @@ class ReferenceF1aDispatcher:
                     f"the work belongs in a .md file under notes/; to DELETE these lines, give "
                     f"an empty replacement instead of text describing the deletion."))
 
-        # AN IDENTICAL REPLACEMENT IS NOT AN EDIT. 2026-09-24 10:42 cbp-being replaced line 2686
-        # with the exact text already there, and the receipt said "This changed the file on
-        # disk"; its closing note then listed line 2686 as fixed. Again 2026-09-28 10:08Z: line
-        # 113 of latent-weights-holdout-test-fixed.py, `new` == `old` byte for byte, receipt
-        # "replaced lines 113-113", then a request_run at the unchanged sha (seq 4301). Nothing
-        # is written, so the receipt must say nothing changed and what that means about the
-        # fix it intended.
-        if new_text == text:
-            return ResultEnvelope(ok=False, error=(
-                f"memory_edit changed nothing in '{path}': the new text is identical to the "
-                f"text it replaces, so the file on disk is exactly as it was. If you meant "
-                f"to fix those lines, the fix is not in this edit: memory_read them and give "
-                f"new text that differs."))
-        tmp = p.with_name(p.name + ".edit.tmp")
+        tmp =p.with_name(p.name + ".edit.tmp")
         try:
             tmp.write_text(new_text)
             os.replace(tmp, p)

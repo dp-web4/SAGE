@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope, camera_command,
                                             copy_alternative, same_path_in_reach)
 from sage.gateway.hestia_witness import _ENDPOINT, _Mcp, _unwrap, make_hestia_witness_fn
+from sage.gateway.pytest_verdict import report_sentence, run_report
 from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
 
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
@@ -1855,6 +1856,20 @@ class HestiaF1aDispatcher:
         return {"worktree": self.worktree, "memory_root": getattr(self, "memory_root", None),
                 "member": getattr(self, "plugin_id", None)}
 
+    def _git_manager_shadow(self, branch: str, base_ref: str, verb: str) -> Optional[str]:
+        """git-manager M2: ask the manager what it WOULD do with this push, before the push runs
+        (afterwards every commit is on the remote and the answer is always nothing_to_publish).
+        Advisory: the answer never changes or fails the verb. None when no manager is configured.
+        The one-line summary goes into the verb's result; the full answer to the local journal."""
+        try:
+            from sage.gateway import git_manager_shadow
+            out = git_manager_shadow.ask(self.worktree, branch, base_ref, verb,
+                                         memory_root=getattr(self, "memory_root", None),
+                                         env=_worktree_env())
+        except Exception as e:  # a shadow must never be the reason a verb failed
+            return f"not asked: {type(e).__name__}: {e}"[:200]
+        return out["summary"] if out else None
+
     def _do_git_restore(self, intent: BeingIntent) -> ResultEnvelope:
         """Put one file back to a committed state. Same composed shape as check/git_read:
         the being names a rev and a path, the SEAT builds the command, the law judges that
@@ -2017,6 +2032,7 @@ class HestiaF1aDispatcher:
                                   result={"steps": steps, "branch": branch})
 
         sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
+        manager = None   # the git manager's advisory answer, when a push was asked about (M2)
         if st.stdout.strip():
             r = git("add", "-A")
             if r.returncode != 0:
@@ -2028,6 +2044,7 @@ class HestiaF1aDispatcher:
                 return fail("commit", r)
             sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
             steps.append(f"commit {sha}")
+            manager = self._git_manager_shadow(branch, f"origin/{branch}", "pr_amend")
             r = git("push", "-q", "origin", branch)
             if r.returncode != 0:
                 return fail("push", r)
@@ -2056,6 +2073,7 @@ class HestiaF1aDispatcher:
         return ResultEnvelope(ok=True, witness_id=action_id,
                               result={"branch": branch, "commit": sha, "body_replaced": edited,
                                       "steps": steps, "action_id": action_id,
+                                      **({"git_manager": manager} if manager else {}),
                                       "note": "the reviewer sees the revision; they decide. "
                                               "You still cannot merge it."})
 
@@ -2155,10 +2173,16 @@ class HestiaF1aDispatcher:
             if r.returncode != 0:
                 return None, f"commit: {(r.stderr or r.stdout).strip()[:300]}"
             sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
+            shadow["git_manager"] = self._git_manager_shadow(branch, f"origin/{branch}", "pr_sync")
             p = git("push", "-q", "origin", branch)
             if p.returncode != 0:
                 return sha, f"push: {(p.stderr or p.stdout).strip()[:300]}"
             return sha, ""
+
+        shadow: dict = {}   # the manager's advisory answer, when one was asked (M2)
+
+        def with_shadow(result: dict) -> dict:
+            return {**result, "git_manager": shadow["git_manager"]} if shadow.get("git_manager") else result
 
         if op == "abort":
             r = subprocess.run(shlex.split(cmd), cwd=self.worktree, env=_worktree_env(),
@@ -2185,9 +2209,9 @@ class HestiaF1aDispatcher:
             if ferr:
                 return ResultEnvelope(ok=False, witness_id=action_id,
                                       error=f"pr_sync failed at {ferr}", result={"commit": sha})
-            return ResultEnvelope(ok=True, witness_id=action_id, result={
+            return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
                 "state": "merged", "branch": branch, "commit": sha, "pushed": True,
-                "note": "your PR now contains its base; re-run check, then ask for review"})
+                "note": "your PR now contains its base; re-run check, then ask for review"}))
 
         # op == start
         base = proposal_base(self.worktree, self._git_ctx())
@@ -2225,9 +2249,9 @@ class HestiaF1aDispatcher:
         if ferr:
             return ResultEnvelope(ok=False, witness_id=action_id,
                                   error=f"pr_sync failed at {ferr}", result={"commit": sha})
-        return ResultEnvelope(ok=True, witness_id=action_id, result={
+        return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
             "state": "merged", "branch": branch, "base": base, "commit": sha, "pushed": True,
-            "note": "clean merge, committed and pushed; re-run check before asking for review"})
+            "note": "clean merge, committed and pushed; re-run check before asking for review"}))
 
     def _do_pr_open(self, intent: BeingIntent) -> ResultEnvelope:
         """The being's worktree changes become a pull request, attributed to it.
@@ -2362,6 +2386,7 @@ class HestiaF1aDispatcher:
         carry = _carry_vs_main(git)
         sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
         steps.append(f"commit {sha}")
+        manager = self._git_manager_shadow(branch, f"origin/{base}", "pr_open")
         r = git("push", "-q", "-u", "origin", branch)
         if r.returncode != 0:
             return fail("push", r)
@@ -2415,6 +2440,7 @@ class HestiaF1aDispatcher:
                               result={"pr": url, "branch": branch, "commit": sha,
                                       "steps": steps, "action_id": action_id,
                                       "review_queued": queued, "carries": carry,
+                                      **({"git_manager": manager} if manager else {}),
                                       "note": "your worktree is now on this branch; a reviewer "
                                               "who is not you decides. You cannot merge it."
                                               + ("" if carry.get("mine_only") or not carry.get("known") else
@@ -4184,8 +4210,19 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
+        # outcome above stays the process result. The report is read only when the output holds a pytest
+        # session block and the staged script invokes pytest; it is labelled as read from the output, not
+        # verified, and it leads the result so compaction keeps it (pytest_verdict).
+        report = run_report(rc, out, errtxt, staged[0][1][:RUN_SOURCE_SCAN_BYTES].decode("utf-8", "replace"),
+                            staged[0][0]) if staged else {}
+        tests_said = report_sentence(report)
+        if tests_said and not headline:
+            headline = f"Exit 0: the process succeeded. {tests_said}"
         result = {"headline": headline} if headline else {}
         result.update({"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc})
+        if report:
+            result["test_report"] = report
         if outside:
             result["outside_the_sandbox"] = " ".join(outside)
         result.update({"stdout": out.strip(), "stderr": errtxt.strip(),
@@ -4887,7 +4924,9 @@ class HestiaF1aDispatcher:
         # them were that refused second say, each one doing what this line told it to do. The next beat is
         # where a say is accepted, so the line names the next beat.
         try:
-            still = conv.unanswered(self.memory_root, to, self.member)
+            # Superseded run results (#866, #988) are left out: the speaker has spoken since and the
+            # being has answered that, so listing them here invites restating an old run as news.
+            still = conv.unanswered(self.memory_root, to, self.member, drop_superseded=True)
         except Exception:
             still = []
         if still:
