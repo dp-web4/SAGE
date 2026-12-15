@@ -73,3 +73,28 @@ def test_several_copies_starting_mid_line_get_no_range_hint():
     (Path(root) / "s.py").write_text(BODY + BODY)
     r = d(BeingIntent("memory_edit", {"path": "s.py", "old": "main():\n    '''doc'''", "new": "x"}), _ALLOW)
     assert not r.ok and "with old kept" not in r.error, r.error
+
+
+def test_range_that_is_the_head_of_old_names_where_old_parts():
+    """cbp-being 2026-12-11: start_line only, a 2-line old whose line 1 IS the line shown and
+    whose line 2 is not the next line. The refusal showed only its own first line back."""
+    r, text = _edit({"path": "s.py", "start_line": 1,
+                     "old": "def main():\n    loss = 1", "new": "def main():\n    loss = 2"})
+    assert not r.ok and text == BODY, "still an exact check: nothing is changed"
+    assert "The line 1 shown above IS the start of your old, exactly" in r.error, r.error
+    assert "Your old is 2 lines: your line 1 matches line 1." in r.error, r.error
+    assert "Your line 2 is '    loss = 1'; the file's line 2 is \"    '''doc'''\"." in r.error, r.error
+    assert "Your old IS lines" not in r.error
+
+
+def test_head_note_past_the_end_of_the_file():
+    r, _ = _edit({"path": "s.py", "start_line": 4,
+                  "old": "    return parser\n    extra = 1", "new": "x"})
+    assert not r.ok
+    assert "Your line 2 is '    extra = 1'; the file ends there." in r.error, r.error
+
+
+def test_range_not_the_head_of_old_gets_no_head_note():
+    r, _ = _edit({"path": "s.py", "start_line": 2,
+                  "old": "def main():\n    '''doc'''\n    parser = 1", "new": "x"})
+    assert not r.ok and "IS the start of your old" not in r.error, r.error

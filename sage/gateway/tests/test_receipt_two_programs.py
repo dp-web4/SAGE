@@ -58,3 +58,44 @@ def test_many_duplicate_names_are_bounded():
     src = "".join(f"def f{i}(): pass\ndef f{i}(): pass\n" for i in range(5))
     s = _two_programs(src)
     assert "`f0`" in s and "`f2`" in s and "`f3`" not in s and "(2 more names too)" in s, s
+
+
+def test_a_second_script_with_no_main_and_no_shared_name_is_said(tmp_path):
+    # cbp-being 2026-12-03: scratch/xor-2d-visualization.py, a torch script and below it a numpy script,
+    # neither with a main block, no top-level name defined twice; every receipt said only "can parse"
+    one = ('"""Torch version."""\nimport numpy as np\nimport matplotlib.pyplot as plt\n\n'
+           "class XORMLP:\n    pass\n\nmodel = XORMLP()\nx = 1\nprint('Visualization saved')\n")
+    two = ('"""Numpy version."""\n\nimport numpy as np\nimport matplotlib.pyplot as plt\n\n'
+           "def mlp(X):\n    return X\n\nw = mlp(2)\n")
+    s = _status(tmp_path, one + two)
+    assert "From line 13 it imports again what it already imported: " in s, s
+    assert "numpy (first at line 2), matplotlib.pyplot (first at line 3). 4 other" in s, s
+    assert "with a bare string above it at line 11" in s, s
+    assert "Defined more than once" not in s and "__main__" not in s
+
+
+def test_the_receipt_does_not_claim_two_programs_or_place_a_crash():
+    # NOVA's review of #923: a repeated import is evidence, not proof
+    s = _two_programs("import os\na = 1\nb = 2\nprint(a)\nimport os\nprint(b)\n")
+    assert s.startswith(" From line 5 it imports again what it already imported: os (first at line 1)."), s
+    assert "That can be one program, or a second program below a first." in s, s
+    assert "bare string" not in s and "docstring" not in s and "crash" not in s and "starts over" not in s, s
+
+
+def test_a_single_program_that_imports_under_a_new_name_is_silent():
+    # NOVA's two counterexamples on #923, verbatim: each binds a new name and depends on what is above it
+    assert _two_programs('from decimal import Decimal\nprice = Decimal("12.00")\nquantity = 3\n'
+                         'subtotal = price * quantity\nfrom decimal import Decimal as D\n'
+                         'total = subtotal * (1 + D("0.05"))\n') == ""
+    assert _two_programs('import math\n"Unit conversion helpers"\nimport math as m\n'
+                         "def area(r):\n    return m.pi*r*r\n") == ""
+
+
+def test_a_bare_string_between_two_imports_is_not_enough():
+    assert _two_programs('import math\n"Unit conversion helpers"\nimport math\nx = math.pi\n') == ""
+
+
+def test_an_import_header_that_names_a_module_twice_is_silent():
+    # live false hits before the code-between rule: `import os` twice in one header, one call between
+    assert _two_programs("import os\nimport numpy as np\nimport os\n\nx = 1\n") == ""
+    assert _two_programs("import os, site\nsite.addsitedir('a')\nimport os\nx = 1\ny = 2\nz = 3\n") == ""

@@ -31,7 +31,7 @@ def test_an_edit_during_the_run_does_not_become_the_version_that_ran(tmp_path, m
     monkeypatch.setattr(srr, "_instance", lambda: inst)
     monkeypatch.setattr(srr, "bind", lambda *a, **k: [])
     monkeypatch.setattr(srr, "run_child", edits_mid_run)
-    monkeypatch.setattr(srr, "_say", said.append)
+    monkeypatch.setattr(srr, "_post_run_result", said.append)   # a run's output posts on the run-result route
     srr.cmd_run(argparse.Namespace(path="a.py", seq=None, gpu=False, gpu_anyway=False, timeout=10,
                                    unrequested=True))
 
