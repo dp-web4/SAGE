@@ -262,3 +262,78 @@ def test_the_gate_composes_a_reach_search_for_a_seat_with_no_worktree(tree):
     c.memory_root = tree.home
     ev_cmd = B._REGISTRY["search"]["compose"]({"pattern": "x", "path": tree.gov}, c._compose_ctx())
     assert B.reach_search_target(ev_cmd) == os.path.realpath(tree.gov)
+
+
+# -- what the law is handed: one target, in the command and in `path` (Nova on #974) -----------------
+
+def _gated(tree, args, worktree=None):
+    """(tool_input the single gate received, verdict) for a search through the real gate adapter, with the
+    code workspace, the home and any worktree all distinct."""
+    from sage.gateway.tests.test_being_gate_client import _sg_client
+    c, calls = _sg_client("allow")
+    c.memory_root, c.worktree = tree.home, worktree
+    c._core = types.SimpleNamespace(NormalizedEvent=lambda **kw: types.SimpleNamespace(**kw))
+    v = c.gate(BeingIntent("search", args))
+    return (calls[-1][0]["tool_input"] if calls else None), v
+
+
+@pytest.fixture
+def worktree(tmp_path):
+    wt = tmp_path / "wt dir"                    # a space: the target is read from argv, not from text
+    (wt / "notes").mkdir(parents=True)
+    (wt / "notes" / "n.md").write_text("x in the worktree\n")
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    return str(wt)
+
+
+@pytest.mark.parametrize("extra", [{}, {"names": True}, {"context": 2}])
+def test_the_law_is_handed_the_path_the_command_reads(tree, worktree, extra):
+    """The pair is compared for every form of path, so a later change that resolves one and not the other
+    fails here, whichever side it is on."""
+    home_file, wt_file = (os.path.realpath(os.path.join(r, "notes", "n.md")) for r in (tree.home, worktree))
+    gov = os.path.realpath(tree.gov)
+    for wt, path, want in (
+            (None, "notes/n.md", home_file), (None, "./notes/n.md", home_file),
+            (None, home_file, home_file), (None, tree.gov, gov),
+            (worktree, "notes/n.md", wt_file), (worktree, home_file, home_file)):
+        ti, v = _gated(tree, {"pattern": "n*", "path": path, **extra}, wt)
+        assert not v.blocks, (wt, path, v)
+        read = B.search_judged_path(ti["command"])
+        assert ti["path"] == read == want, (wt, path, ti)
+        assert ti["command"] == v.command, "and that command is the one the dispatcher will run"
+
+
+def test_a_home_search_is_allowed_on_the_home_grant_alone_by_the_real_path_normalizer(tree, tmp_path):
+    """hestia's own normalized_event, fed by the real adapter: distinct workspace and home, no worktree,
+    only the home granted. Relative and absolute spellings must ask for the same reach, none of it under
+    the workspace."""
+    import importlib
+    shared = os.path.join(os.environ.get("HESTIA_HOME", os.path.expanduser("~/.hestia")), "shared")
+    if os.path.isdir(shared) and shared not in sys.path:
+        sys.path.insert(0, shared)
+    try:
+        sg = importlib.import_module("hestia_single_gate")
+    except Exception:
+        pytest.skip("hestia_single_gate not importable here")
+    ws = tmp_path / "code"; (ws / "notes").mkdir(parents=True)
+    (ws / "notes" / "n.md").write_text("a decoy of the same name\n")
+    home = os.path.realpath(tree.home)
+    seen = []
+    for path in ("notes/n.md", os.path.join(tree.home, "notes", "n.md")):
+        ti, v = _gated(tree, {"pattern": "GateDecision", "path": path})
+        assert not v.blocks, v
+        ev = sg.normalized_event(sg.GateEvent(tool="search", tool_input=ti, cwd=str(ws), raw={}))
+        rooted = [os.path.realpath(os.path.join(str(ws), p)) for p in ev.paths]
+        assert rooted and all(p == home or p.startswith(home + os.sep) for p in rooted), (path, ev.paths)
+        seen.append((rooted, ev.command))
+    assert seen[0] == seen[1], "the two spellings are one act to the law"
+
+
+def test_a_search_command_whose_target_cannot_be_read_back_is_refused(tree, monkeypatch):
+    for cmd in ("grep -r -e x -- /a /b", "git grep -e x", "grep -r -e x -- notes/n.md", ""):
+        with pytest.raises(ValueError):
+            B.search_judged_path(cmd)
+    spec = dict(B._REGISTRY["search"], compose=lambda args, ctx: "git grep -e x")
+    monkeypatch.setitem(B._REGISTRY, "search", spec)
+    ti, v = _gated(tree, {"pattern": "x", "path": "notes/n.md"})
+    assert ti is None and v.blocks and v.rule == "gate.raised", "refused before the law is asked"

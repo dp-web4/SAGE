@@ -1350,6 +1350,24 @@ def reach_search_target(cmd: str) -> Optional[str]:
     return rest[0] if len(rest) == 1 else None
 
 
+def search_judged_path(cmd: str) -> str:
+    """The one path a composed search reads, whichever form search_command gave it: the reach form
+    (grep -r, find) or the worktree's (git grep, git ls-files), where it is the only pathspec after
+    `--`. This is what the gate hands the law as `path`. It is read OUT OF the command the law also
+    judges and the dispatcher runs, not resolved a second time, so the two cannot name different
+    places. Raises on any other shape: gate() turns that into a deny, never an act whose path and
+    command disagree."""
+    import shlex
+    target = reach_search_target(cmd or "")
+    if target is None:
+        argv = shlex.split(cmd or "")
+        rest = argv[argv.index("--") + 1:] if argv[:1] == ["git"] and "--" in argv else []
+        target = rest[0] if len(rest) == 1 else None
+    if not target or not os.path.isabs(target):
+        raise ValueError("search composed a command whose one target cannot be read back")
+    return target
+
+
 def _inside(p: str, root: str) -> bool:
     return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
 
@@ -4653,6 +4671,13 @@ class BeingGateClient:
                 if (_REGISTRY[intent.effector].get("compose") and _wt and tool_input.get("path")
                         and not os.path.isabs(str(tool_input["path"]))):
                     tool_input["path"] = os.path.realpath(os.path.join(_wt, str(tool_input["path"])))
+                # A SEARCH'S PATH IS THE ONE ITS COMMAND READS (Nova on #974). search_command chooses
+                # between the home, a grant and the worktree; rooting the being's `path` a second
+                # time here sent the law `notes/plan.md` under cwd=workspace while the command read
+                # <home>/notes/plan.md, so a being holding its home was refused for a file it never
+                # named. The target is taken out of the composed command, for every form of search.
+                if intent.effector == "search" and tool_input.get("path"):
+                    tool_input["path"] = search_judged_path(judged_command)
                 # AND A RUN'S SCRIPT IS IN THE HOME (Sprout, 2026-10-20/21). run is composed with no
                 # path_args, so its `path` reached hestia raw and was resolved against cwd=workspace:
                 # `run scratch/test-v4l2-access.py` was refused "'scratch' is not granted" beat after
