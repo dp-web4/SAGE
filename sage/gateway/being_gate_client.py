@@ -1323,6 +1323,51 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
 # A names listing outside a worktree: everything under the target that is not a directory, .git
 # pruned. find walks without following links, so a link is listed and never entered.
 _REACH_NAMES_EXPR = ("-name", ".git", "-prune", "-o", "-not", "-type", "d", "-print")
+# NAMES OVER A READ-ONLY GRANT (thor 2026-12-05). The names listing outside the worktree was `find <target> ...`, and
+# hestia admits a shell command on a NARROWED (read-only) grant only when every verb is on its read-only list
+# (READ_ONLY_ROOT_VERBS: cat head tail grep wc ls stat); find is not (it can -exec and -delete). thor-being, granted
+# READ on the law copy, was refused `search names:true` there: "this act has no mode the gate can name, so only a grant
+# of all four modes (rwed) admits it", and the refusal opened a scope request for a FULL grant on the law. `ls` lists
+# the same tree and is on the list; -p marks folders with /, -A shows dotfiles, -1 one name per line, literal quoting
+# so a name is printed as it is. ls_recursive_files turns its blocks back into find's one-path-per-line list.
+_REACH_NAMES_LS = ("ls", "-R1Ap", "--")
+# Options GNU and BSD/macOS ls both take (NOVA on #953: --quoting-style is GNU-only). Quoting is not needed: GNU ls
+# prints names literally when stdout is not a terminal, and here it is a pipe.
+
+
+def ls_recursive_files(stdout: str, target: str) -> str:
+    """`ls -R1Ap -- <target>` output -> the files under `target`, one absolute path per line, exactly what
+    `find <target> -name .git -prune -o -not -type d -print` listed.
+
+    FRAMING IS DECIDED BY FACTS, NOT BY PUNCTUATION (NOVA on #953: a file named `report:` read as a block header, and a
+    whitespace-only name was dropped). Whether the target is a folder comes from the filesystem. A block header is the
+    absolute path of a folder at or under the target followed by `:`, and an entry is a bare name, which cannot contain
+    `/`, so an entry line never starts with `/` and a header always does. Only an EMPTY line separates blocks; a name
+    made of spaces is kept. find's `-name .git -prune` is applied as find applies it: to the basename of every path,
+    the target included (a `.git` folder or gitfile named as the target lists nothing)."""
+    import os
+    target = target.rstrip("/") or "/"
+    if os.path.basename(target) == ".git":
+        return ""
+    lines = (stdout or "").split("\n")
+    if not os.path.isdir(target):               # a single file: ls prints the path it was given
+        return "\n".join(ln for ln in lines if ln == target)
+    out, cur = [], None
+    for ln in lines:
+        if ln == "":
+            continue
+        if ln.startswith("/") and ln.endswith(":"):
+            head = ln[:-1].rstrip("/") or "/"
+            if head == target or head.startswith(target + "/"):
+                cur = head
+                continue
+        if cur is None or ln.endswith("/"):     # before the first header, or a folder (-p marks it)
+            continue
+        rel = os.path.relpath(cur, target)
+        if ln == ".git" or ".git" in ([] if rel == "." else rel.split(os.sep)):
+            continue
+        out.append(cur.rstrip("/") + "/" + ln)
+    return "\n".join(out)
 
 
 def reach_search_target(cmd: str) -> Optional[str]:
@@ -1331,8 +1376,8 @@ def reach_search_target(cmd: str) -> Optional[str]:
     taken from the string the law judged rather than recomposed."""
     import shlex
     argv = shlex.split(cmd)
-    if argv[:1] == ["find"] and argv[2:] == list(_REACH_NAMES_EXPR):
-        return argv[1]
+    if argv[:3] == list(_REACH_NAMES_LS) and len(argv) == 4:
+        return argv[3]
     if not argv or argv[0] != "grep" or "--" not in argv:
         return None
     rest = argv[argv.index("--") + 1:]
@@ -1373,7 +1418,7 @@ def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
         raise ValueError(f"search 'path' {path!r} does not exist, so there is nothing there to "
                          f"search. Name a folder or file that exists, by its absolute path.")
     if names:
-        return f"find {shlex.quote(target)} " + " ".join(_REACH_NAMES_EXPR)
+        return " ".join(_REACH_NAMES_LS) + " " + shlex.quote(target)
     mode, ran, _ = search_regex(pattern)
     # --null with context: `path NUL 12:text` is a match and `path NUL 12-text` a context line,
     # whatever the path contains. Only when context > 0, so a plain search composes as before.
