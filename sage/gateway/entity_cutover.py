@@ -273,6 +273,33 @@ def steps(lay: dict, old: str, operator: str, stop_units: List[str], beat_unit: 
     return out
 
 
+# TWO ROWS READ THE BEING'S OWN FILES, AND BEFORE THE MOVE THOSE ARE STILL AT THE OLD PATH (pub, 2026-12-15).
+# readiness() answers for the account's layout, so it asks about `<home>/instance`, which the cutover itself makes.
+# The seat-conversation row then reads an empty directory ("no conversation with it has a notify map") and the home
+# grant row asks about a path no grant names yet, and both hold the cutover back, although the conversation is in
+# the old directory with its notify map and the grant is the one the grant step re-roots. Before the move they are
+# answered for the old path, the state the move carries over; after it (and on a re-run) as before.
+PREMOVE_ROWS = (eu.HOME_GRANT_ROW, eu.SEAT_CONV_ROW)
+
+
+def premove_rows(lay: dict, old: str, rows: List[dict], again=None) -> List[dict]:
+    if os.path.lexists(lay["instance"]) or os.path.islink(old) or not os.path.isdir(old):
+        return rows
+    lay_old = {**lay, "instance": old}
+    again = again or (lambda l: eu.gate_as_being_rows(l) + eu.seat_run_rows(l))
+    fresh = {r["what"]: r for r in again(lay_old) if r["what"] in PREMOVE_ROWS}
+    out = []
+    for r in rows:
+        if r["what"] in fresh:
+            n = dict(fresh[r["what"]])
+            n["why"] = ((n.get("why") or "") + f" (answered for {old}, where its files are until the move carries "
+                        f"them)").strip()
+            out.append(n)
+        else:
+            out.append(r)
+    return out
+
+
 def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict, record_ack: bool,
              undo: bool = False) -> List[str]:
     """Every reason not to start. Empty means go."""
@@ -432,7 +459,7 @@ def main(argv=None) -> int:
             print(f"  hestia would move: {m.get('from')} -> {m.get('to')}")
         if grant.get("probe") == "":
             print(f"  not checked whether hestia can see inside {lay['home']}: no directory in it to ask about yet")
-    why = refusals(lay, old, [] if a.undo else eu.readiness(lay), _beat_state(a.operator, a.beat_unit),
+    why = refusals(lay, old, [] if a.undo else premove_rows(lay, old, eu.readiness(lay)), _beat_state(a.operator, a.beat_unit),
                    grant, a.record_still_in_home, undo=a.undo)
     order = list(reversed(todo)) if a.undo else todo
     key = "undo" if a.undo else "do"
