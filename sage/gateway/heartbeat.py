@@ -5691,38 +5691,49 @@ def _clean_run_verdict(i, e):
 # see, generalised to all six, and "all ..." completed from the docstrings it had just edited
 # ("produces NaN"). Over the last 1,500 cbp-being beats, a reflect-written error message matched
 # the run's own when the run exited non-zero (stderr's last line rides here) 885 of 972 times;
-# for exit-0 pytest runs, 0 of 47. So each distinct pytest error line rides here, uncut, once. No
-# counts: the run box had already cut 21,981 bytes from that stdout, so only 1 of the 6 E lines
+# for exit-0 pytest runs, 0 of 47. So the first error line of each failure block rides here, each
+# distinct one once, with a marker wherever this renderer left text out: a message over the budget
+# (Nova on #978: a 163-char message was cut to 140 under the word "uncut") or E lines after the
+# first. Bare `Failed:` (DID NOT RAISE) and `Exception:` are typed lines like any other. No counts: the run box had already cut 21,981 bytes from that stdout, so only 1 of the 6 E lines
 # survived, and "1x" would have been a false number. Where stdout was cut, the clause says so.
-PYTEST_ERROR_LINE = re.compile(r"^E\s+([A-Za-z_][\w.]*(?:Error|Exception|Failed|Exit|Interrupted)): (.+)$")
+PYTEST_ERROR_LINE = re.compile(r"^E\s+((?:[A-Za-z_][\w.]*)?(?:Error|Exception|Failed|Exit|Interrupted)): (.+)$")
 PYTEST_ERRORS_MAX = 3          # distinct messages shown
-PYTEST_ERROR_CHARS = 140       # per message
+PYTEST_ERROR_CHARS = 140       # per message, before its marker
 
 
 def _pytest_errors_clause(out: str) -> str:
-    """' (pytest's error lines, uncut: RuntimeError: ...; ValueError: ...)' from the first typed 'E '
-    line of each failure block in stdout, distinct, first-seen order; '' when there are none."""
-    msgs: list = []
-    in_block = False
+    """' (pytest's error lines, first line of each failure: RuntimeError: ...; ValueError: ...)' from the
+    first typed 'E ' line of each failure block in stdout, distinct, first-seen order; '' when there are
+    none. Text this function leaves out is marked where it was: '[… N more chars]' for a message over the
+    budget, '[… more lines]' for a block whose E lines go on."""
+    msgs: list = []                           # [message, its block has more E lines]
+    current = None                            # the entry of the block being read; None outside one
     for ln in out.splitlines():
-        if not ln.startswith("E "):
-            in_block = False
+        if not re.match(r"E(?:\s|$)", ln):
+            current = None
             continue
-        if in_block:
-            continue                          # a failure's later E lines continue its first one
+        if current is not None:
+            current[1] = current[1] or bool(ln[1:].strip())
+            continue
         m = PYTEST_ERROR_LINE.match(ln)
         if m:
-            in_block = True
-            msg = f"{m.group(1)}: {m.group(2).strip()}"[:PYTEST_ERROR_CHARS]
-            if msg not in msgs:
-                msgs.append(msg)
+            msg = f"{m.group(1)}: {m.group(2).strip()}"
+            current = next((e for e in msgs if e[0] == msg), None)
+            if current is None:
+                current = [msg, False]
+                msgs.append(current)
     if not msgs:
         return ""
-    shown = "; ".join(msgs[:PYTEST_ERRORS_MAX])
+
+    def said(msg, more_lines):
+        over = len(msg) - PYTEST_ERROR_CHARS
+        return (msg[:PYTEST_ERROR_CHARS] + (f" [… {over} more chars]" if over > 0 else "")
+                + (" [… more lines]" if more_lines else ""))
+    shown = "; ".join(said(*e) for e in msgs[:PYTEST_ERRORS_MAX])
     more = f"; and {len(msgs) - PYTEST_ERRORS_MAX} other messages" if len(msgs) > PYTEST_ERRORS_MAX else ""
     cut = (", from the part of stdout the run kept; other failures' messages may differ"
            if "more bytes not shown" in out else "")
-    return f" (pytest's error lines, uncut{cut}: {shown}{more})"
+    return f" (pytest's error lines, first line of each failure{cut}: {shown}{more})"
 
 
 def _record_line(i, e) -> str:
