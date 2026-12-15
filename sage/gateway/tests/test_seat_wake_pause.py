@@ -283,7 +283,8 @@ def test_two_runs_without_seq_execute_the_file_once(inst, monkeypatch):
     ask(inst)
     executions = []
     monkeypatch.setattr(srr, "run_child", lambda *a, **k: (executions.append(1), (0, "x\n", "", False))[1])
-    monkeypatch.setattr(srr, "_say", lambda text: conv.append(inst, SEAT, speaker=SEAT, text=text))
+    monkeypatch.setattr(srr, "_post_run_result",
+                        lambda text: conv.append(inst, SEAT, speaker=SEAT, text=text, via=conv.VIA_RUN_RESULT))
     srr.cmd_run(_run_args())
     with pytest.raises(SystemExit) as e:
         srr.cmd_run(_run_args())
@@ -295,7 +296,7 @@ def test_an_unrequested_run_is_still_possible_by_saying_so(inst, monkeypatch):
     executions = []
     monkeypatch.setattr(srr, "run_child", lambda *a, **k: (executions.append(1), (0, "", "", False))[1])
     posted = []
-    monkeypatch.setattr(srr, "_say", posted.append)
+    monkeypatch.setattr(srr, "_post_run_result", posted.append)
     srr.cmd_run(_run_args(unrequested=True))
     assert executions == [1] and "answers none of your requests" in posted[0]
 

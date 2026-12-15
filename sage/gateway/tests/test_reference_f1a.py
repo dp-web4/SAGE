@@ -1532,6 +1532,22 @@ def test_an_identical_replacement_says_nothing_changed():
     assert os.stat(p).st_mtime_ns == before
 
 
+def test_an_identical_fragment_in_a_broken_file_is_not_refused_as_prose():
+    """2026-12-14 04:43Z cbp-being: old == new, an indented body whose old began after the
+    line's indentation, in a file that already did not parse. The not-Python check judged
+    the raw fragment, refused it as "not code ... give an empty replacement", and the next
+    call deleted the test. Nothing changed, so the receipt must say so instead."""
+    disp, root = _disp()
+    p = Path(root) / "s.py"
+    p.write_text('def t():\n    """Doc."""\n    x = 1\n    assert x\nBroken header text\n"""\n')
+    before = os.stat(p).st_mtime_ns
+    frag = '"""Doc."""\n    x = 1\n    assert x'
+    r = disp(BeingIntent("memory_edit", {"path": "s.py", "old": frag, "new": frag}), _ALLOW)
+    assert not r.ok and "changed nothing" in r.error, r
+    assert "empty replacement" not in r.error, r.error
+    assert os.stat(p).st_mtime_ns == before
+
+
 def test_an_edit_aimed_at_a_conversation_is_told_to_name_its_file():
     """Same beat: memory_edit lines 2367-2377 of conversations/cbp-claude.jsonl (the fix was
     for a .py). The refusal named only `say`; the being then said the fix was done."""
