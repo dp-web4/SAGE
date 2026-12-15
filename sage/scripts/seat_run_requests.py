@@ -293,8 +293,21 @@ def as_shown(text: str, cap: int | None = None) -> tuple[str, str]:
 
 
 def _say(text: str) -> None:
+    """Post `text` as the seat on the daemon's ordinary say route. A decline goes here: its reason
+    is the seat's free text and may ask for something, so it is not a run result (SAGE #988)."""
+    _post(text, "say")
+
+
+def _post_run_result(text: str) -> None:
+    """Post a run's OUTPUT (`cmd_run` only) on the daemon's run-result route, which stamps the turn
+    `via` "run-result": the one mark conversations.is_run_result trusts (SAGE #988). The text's
+    `[request_run]` prefix is no proof; any say can start with it."""
+    _post(text, "run_result")
+
+
+def _post(text: str, route: str) -> None:
     body = json.dumps({"from": _seat_id(), "message": text}).encode()
-    url = f"{os.environ.get('SAGE_DAEMON', 'http://127.0.0.1:8760')}/conversations/{_conv_id()}/say"
+    url = f"{os.environ.get('SAGE_DAEMON', 'http://127.0.0.1:8760')}/conversations/{_conv_id()}/{route}"
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     try:
         r = json.load(urllib.request.urlopen(req, timeout=30))
@@ -670,7 +683,7 @@ def _run(args) -> None:
               + (f"; {lifted} stdout line(s) with numbers are copied into the shown part" if lifted else "")
               + (f"; {dropped} more such line(s) did not fit and are not seen" if dropped else "")
               + ".", file=sys.stderr)
-    _say(text)
+    _post_run_result(text)
 
 
 # A RUN ANSWER THE CUT WOULD HOLLOW OUT (#290). The beat shows a long turn's first 2/5 and last 3/5 of

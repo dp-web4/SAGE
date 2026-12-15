@@ -4501,8 +4501,13 @@ def pending_turns(instance: Path, member: str) -> list:
     for cid in ids:
         # unseen first; failing that, the recent UNANSWERED tail — a turn marked seen
         # without a reply must not silence the ask (2026-09-19, dp's 03:51Z turn)
-        for t in (_conv.awaiting(instance, cid, member)
-                  or _conv.unanswered(instance, cid, member, dead_s_of=_dead_s_of))[-PENDING_TURNS:]:
+        # — minus RUN RESULTS superseded by a later turn of the same speaker that the being has
+        # answered, in BOTH lists (#866: with them in, the ask offered a 43 min old run turn as
+        # current, and the being reported it as a fresh run it never made; NOVA on #988: the unseen
+        # list must be filtered too, and any turn that is not a run result stays)
+        for t in (_conv.awaiting(instance, cid, member, drop_superseded=True)
+                  or _conv.unanswered(instance, cid, member, dead_s_of=_dead_s_of,
+                                      drop_superseded=True))[-PENDING_TURNS:]:
             if isinstance(t, dict):
                 pend.append((cid, t))
     # ORDER BY WHEN IT WAS SAID, not by list construction. `listing()` is newest-

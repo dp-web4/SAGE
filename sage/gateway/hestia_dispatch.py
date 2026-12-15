@@ -4848,7 +4848,9 @@ class HestiaF1aDispatcher:
         # them were that refused second say, each one doing what this line told it to do. The next beat is
         # where a say is accepted, so the line names the next beat.
         try:
-            still = conv.unanswered(self.memory_root, to, self.member)
+            # Superseded run results (#866, #988) are left out: the speaker has spoken since and the
+            # being has answered that, so listing them here invites restating an old run as news.
+            still = conv.unanswered(self.memory_root, to, self.member, drop_superseded=True)
         except Exception:
             still = []
         if still:
