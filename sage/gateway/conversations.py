@@ -441,7 +441,7 @@ def last_seen(instance: Path, me: str, conv_id: str) -> int:
         return 0
 
 
-def awaiting(instance: Path, conv_id: str, me: str) -> list[dict]:
+def awaiting(instance: Path, conv_id: str, me: str, drop_superseded: bool = False) -> list[dict]:
     """Turns `me` has NOT YET BEEN SHOWN — not merely turns since it last spoke.
 
     The first cut used "since I last spoke", and it missed a real case within a day
@@ -451,14 +451,22 @@ def awaiting(instance: Path, conv_id: str, me: str) -> list[dict]:
     shown no marker. Addressed-and-unread is the fact that matters; "spoke after" is only
     a proxy for it, and the proxy fails exactly when a conversation is active. Falls back to
     the proxy for a being with no seen-record yet, so a fresh instance is not told it has
-    read everything."""
+    read everything.
+
+    `drop_superseded=True` leaves out what `superseded_seqs` names (a run result whose speaker has
+    since sent a turn `me` answered), as `unanswered` does; any other unseen turn stays (#988)."""
     turns = recent(instance, conv_id, limit=200)
     turns = [t for t in turns if isinstance(t, dict)]
     seen = last_seen(instance, me, conv_id)
     if seen:
-        return [t for t in turns if int(t.get("seq", 0)) > seen and t.get("from") != me]
-    last_mine = max((i for i, t in enumerate(turns) if t.get("from") == me), default=-1)
-    return turns[last_mine + 1:]
+        out = [t for t in turns if int(t.get("seq", 0)) > seen and t.get("from") != me]
+    else:
+        last_mine = max((i for i, t in enumerate(turns) if t.get("from") == me), default=-1)
+        out = turns[last_mine + 1:]
+    if drop_superseded and out:
+        gone = superseded_seqs(turns, me, out)
+        out = [t for t in out if t.get("seq") not in gone]
+    return out
 
 
 def open_turns(turns: list, me: str) -> list[dict]:
@@ -744,8 +752,74 @@ def render_directory(entries: list, me: str, conv_id: str, arm: Optional[str],
     return "\n".join(lines)
 
 
+VIA_RUN_RESULT = "run-result"   # stamped by sage-daemon's /conversations/:id/run_result route ONLY
+
+
+def is_run_result(turn: dict) -> bool:
+    """A run's output as the harness posted it (`seat_run_requests.py run`): a turn whose `via` is
+    "run-result". The daemon stamps that value on its run-result route alone; its `/say` stamps
+    "daemon-loopback" and ignores any `via` a caller sends, and every Python writer sets its own
+    `via`. So the field is provenance a speaker cannot type (NOVA on #988: the `[request_run]` text
+    prefix is free text any say can begin with). Such a turn reports a run the being asked for and
+    asks nothing. Turns written before the route existed carry "daemon-loopback" and are not run
+    results here: no compatibility reading of the prefix."""
+    return isinstance(turn, dict) and turn.get("via") == VIA_RUN_RESULT
+
+
+def superseded_seqs(turns: list, me: str, open_: list) -> set:
+    """Seqs in `open_` (other speakers' turns not yet answered or not yet shown) that are SUPERSEDED:
+    the turn is a RUN RESULT (`is_run_result`), and the same speaker has a later turn here that a turn
+    of `me` names in its `answers`.
+
+    ONLY RUN RESULTS (NOVA's hold on #988). Same-speaker chronology is not evidence that an earlier
+    turn was resolved: seat seq 1 "please rotate the logs", seat seq 2 a report, `answers: [2]` says
+    nothing about seq 1, and hiding it would silently drop an independent request (#675's rule). No
+    turn carries a reply-to or supersedes link, and the ask detector (`heartbeat.turn_expects_reply`)
+    misses bare imperatives ("Make that one edit, then run the file" reads as asking nothing), so a
+    free-text turn's content cannot be judged safe to hide either. A run result is the one turn kind
+    whose content is known by construction: it reports a run the being asked for and requests
+    nothing. Every other turn stays pending until `me` names it. Measured on cbp-being 2026-12-14:
+    of the 66 answer links in the stale class below, 25 named a run result (dropped by this rule);
+    the 41 that named free-text turns stay pending, 28 of them read as "no ask" by the detector,
+    among them five seat instructions to make an edit and run the file.
+
+    WHY (#866). `open_turns` keeps a turn open until `me` names it, and the 24 h window is measured
+    from the NEWEST open turn, so while a speaker keeps talking, every turn the being never named
+    stays "waiting" indefinitely. The ask then shows the newest of those, which is an OLD turn the
+    moment the current one is answered. Measured on cbp-being 2026-12-14 (cbp-claude channel): 50
+    of the being's 348 answer links named a turn from a speaker whose LATER turn it had already
+    answered. The answers restate the old turn as fresh news: say 20347 answered a 4 h old run report
+    as "the test run is done: 30 failed" (no run that beat); 20391 answered a 28 min old run turn as
+    "the run failed with a RuntimeError" (no run that beat; the file had run clean since); 20394
+    answered a 43 min old one as "Thanks for the run". Each became a false journal line and a todo.
+
+    Only an EXPLICIT answer to a later turn of the same speaker supersedes a run result (NOVA's hold on
+    #675 still stands: `me` speaking about something else closes nothing, and `answers: []` names
+    nothing)."""
+    by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
+    latest: dict = {}
+    for t in turns:
+        if not isinstance(t, dict) or t.get("from") != me or not isinstance(t.get("answers"), list):
+            continue
+        for s in t["answers"]:
+            o = by_seq.get(s) if is_seq(s) else None
+            if o is not None and o.get("from") != me:
+                spk = o.get("from")
+                latest[spk] = max(latest.get(spk, -1), int(s))
+    out = set()
+    for o in open_:
+        if not is_run_result(o) or o.get("from") == me:
+            continue
+        try:
+            if latest.get(o.get("from"), -1) > int(o.get("seq")):
+                out.add(o.get("seq"))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
-               dead_s_of=None) -> list[dict]:
+               dead_s_of=None, drop_superseded: bool = False) -> list[dict]:
     """Turns after `me` last spoke, when the last word is someone else's and RECENT.
 
     `awaiting` answers "what has it not been SHOWN". This answers "what has it not ANSWERED",
@@ -769,9 +843,17 @@ def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
     `say`) closes exactly those turns; `answers: []`, a status update, closes none. A turn with no
     `answers` field (every turn written before the field existed, and turns from paths that do
     not set it) keeps the old reading: speaking closes everything said before it.
+
+    `drop_superseded=True` leaves out what `superseded_seqs` names: a RUN RESULT whose speaker has
+    spoken again, and whose later turn `me` has answered. It stays in the channel and stays a valid
+    `answers` seq; it is just not offered as waiting (#866). Any other turn stays until named (#988).
     """
     from datetime import datetime, timezone, timedelta
-    tail = open_turns(recent(instance, conv_id, limit=200), me)
+    turns = recent(instance, conv_id, limit=200)
+    tail = open_turns(turns, me)
+    if drop_superseded and tail:
+        gone = superseded_seqs(turns, me, tail)
+        tail = [t for t in tail if t.get("seq") not in gone]
     if not tail:
         return []
     try:
@@ -790,7 +872,7 @@ def unanswered(instance: Path, conv_id: str, me: str, max_age_h: float = 24.0,
 # Channels whose speaker names are ASSERTED at this machine's loopback rather than signed.
 # A turn through any of these is shown to the being with the tag below, once per turn, so
 # that "dp said X" and "someone at the console typed X as dp" are never the same sentence.
-UNSIGNED_VIA = ("dp-console", "daemon-loopback")
+UNSIGNED_VIA = ("dp-console", "daemon-loopback", "run-result")   # run-result: SAGE #988, also loopback-asserted
 UNSIGNED_TAG = " _(unsigned: asserted at this machine's console)_"
 
 

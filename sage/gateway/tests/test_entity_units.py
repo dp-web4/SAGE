@@ -506,3 +506,34 @@ def test_a_seat_or_backend_that_is_not_one_is_refused(monkeypatch, capsys):
     rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--machine", "widget",
                          "--seat", "widget-qwen3.8-27b", "--membot-embed", "st")
     assert rc == 0 and "SAGE_SEAT=widget-qwen3.8-27b\n" in out and "MEMBOT_EMBED_BACKEND=st\n" in out, err
+
+
+def test_the_git_manager_socket_is_rendered_only_when_named_and_checked_for_the_account(tmp_path, monkeypatch, capsys):
+    """git-manager M2 (#973): the being's PR verbs ask the manager in shadow only when SAGE_GIT_MANAGER_SOCKET is set,
+    and entity.conf is rendered, never edited, so the socket has to be an argument. Unnamed, nothing changes (the
+    byte pin above) and readiness does not ask about it; named, it is written and asked for the account's uid."""
+    conf = lambda files: next(t for p, t in files.items() if p.endswith("entity.conf"))  # noqa: E731
+    assert "SAGE_GIT_MANAGER_SOCKET" not in conf(eu.render(_fixed()))
+    assert "SAGE_GIT_MANAGER_SOCKET=/run/git-manager/git.sock\n" in \
+        conf(eu.render(_fixed(git_manager_socket="/run/git-manager/git.sock")))
+    rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--git-manager-socket",
+                         "/run/git-manager/git.sock")
+    assert rc == 0 and "SAGE_GIT_MANAGER_SOCKET=/run/git-manager/git.sock\n" in out, err
+    for bad in ("run/git-manager/git.sock", "/run/a b.sock", "/run/%h.sock"):
+        rc, out, err = _main(monkeypatch, capsys, "render", "--body-dir", "/b", "--git-manager-socket", bad)
+        assert rc == 2 and "--git-manager-socket" in err and not out, bad
+
+    assert eu.GIT_MANAGER_ROW not in {r["what"] for r in eu.readiness(_lay(tmp_path))}
+    closed = tmp_path / "gm.sock"
+    closed.write_text("")
+    closed.chmod(0o600)                                  # the operator's own: the account cannot reach it
+    row = {r["what"]: r for r in eu.readiness(_lay(tmp_path, git_manager_socket=str(closed)))}[eu.GIT_MANAGER_ROW]
+    assert not row["ok"] and "git manager" in row["fix"], row
+    # Reach is asked for the ACCOUNT (uid 3000 here, its one group), read and write, as for hestia's socket. pytest's
+    # own directories are closed to that uid, so the answer is taken from the stub; the question is what is pinned.
+    asked = []
+    real = eu.ea.can_reach
+    monkeypatch.setattr(eu.ea, "can_reach", lambda p, uid, gids, want: (
+        asked.append((p, uid, gids, want)) or (True, "")) if p == str(closed) else real(p, uid, gids, want))
+    row = {r["what"]: r for r in eu.readiness(_lay(tmp_path, git_manager_socket=str(closed)))}[eu.GIT_MANAGER_ROW]
+    assert row["ok"] and asked == [(str(closed), 3000, {3000}, os.R_OK | os.W_OK)], (row, asked)
