@@ -54,3 +54,51 @@ def test_anything_around_the_call_refuses_it(text):
 ])
 def test_arguments_the_tool_cannot_honour_refuse_it(text):
     assert calls(text) == []
+
+
+# -- a refusal here is the pipeline's refusal (Nova on #991) --------------------------------------
+# Each of these holds an object that a LATER reader would lift as a call of its own, so an empty answer
+# from this reader alone proves nothing: calls() goes through the whole of salvage_tool_calls.
+INNER = '{"name": "recall", "arguments": {"query": "q"}}'
+
+
+@pytest.mark.parametrize("text", [
+    'skill {"name": "recall", "dry_run": true}',                       # unknown argument
+    'skill {"name": "recall", "name": "recall"}',                       # repeated
+    'skill {"name": "recall"} and then I will rest',                    # words after it
+    'skill {"name": "recall"}\n' + INNER,                               # a second call after it
+    'skill [{"name": "recall"}]',                                       # not an object
+    'memory_write {"path": "a.md", "content": ' + INNER,                # unterminated, a call inside
+    'memory_write {"recall": {"query": "q"}}',                          # the tool-name-as-key form inside
+    'memory_write {"path": "a.md"}\nrecall(query="q")',
+    'peer_ask {"name": "recall", "arguments": {"query": "q"}}',         # a real tool, not offered
+])
+def test_a_refused_named_call_is_not_read_again_by_another_reader(text):
+    assert calls(text) == []
+
+
+def test_the_texts_above_do_hold_something_a_later_reader_would_lift():
+    """The control: without the opening name, the same objects ARE calls, so the [] above is the refusal."""
+    for text in ('{"name": "recall", "dry_run": true}', '[{"name": "recall"}]', INNER,
+                 '{"recall": {"query": "q"}}'):
+        assert [c[0] for c in calls(text)] == ["recall"], text
+
+
+def test_replies_in_the_other_forms_are_read_as_before():
+    recall = ("recall", {"query": "q"})
+    assert calls(INNER) == [recall + ("json",)]
+    assert calls("```json\n" + INNER + "\n```") == [recall + ("json",)]
+    assert calls("Looking back first.\n\n" + INNER) == [recall + ("json",)]
+    assert calls("json " + INNER) == [recall + ("json",)], "a word that names no tool opens no named call"
+    assert calls('```python\nrecall(query="q")\n```') == [recall + ("python",)]
+    assert calls('recall(query="q")') == [recall + ("python",)]
+    assert calls('recall query="q"') == [recall + ("attr",)]
+    assert calls('recall {"query": "q"}') == [recall + ("named_json",)]
+
+
+def test_the_turn_runs_nothing_for_a_refused_named_call():
+    """Through the loop's own last step: what salvage returns is what becomes the turn's intents."""
+    from sage.gateway.being_gate_client import parse_tool_calls
+    assert parse_tool_calls(salvage_tool_calls('skill {"name": "recall", "dry_run": true}', TOOLS)) == []
+    got = parse_tool_calls(salvage_tool_calls('recall {"query": "q"}', TOOLS))
+    assert [(i.effector, i.args) for i in got] == [("recall", {"query": "q"})]
