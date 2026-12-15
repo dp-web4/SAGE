@@ -50,6 +50,10 @@ mkdir -p "$DEST/heartbeats"
 # heartbeats/, which is mirror-only — that is why it was not here already (Legion, 09-20). The
 # filter protects that one directory. Legion measured this on #168: stale file removed by the
 # mirror itself, heartbeats/ survives, run reports "no change".
+#
+# scratch/elided is not copied (dp, 2026-12-15): it is the tool loop's own 24-hour cache of long tool
+# results (COMPACT_SPILL_DIR in being_tool_loop.py). The loop prunes it, so its files can vanish mid-copy and
+# fail the count below. The rest of scratch/ is the being's work and is still copied.
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect heartbeat.partial.jsonl.gz" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
@@ -58,6 +62,7 @@ rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude 'heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
+  --exclude '/scratch/elided/' \
   "$INSTANCE/" "$DEST/" || die "rsync"
 mkdir -p "$DEST/heartbeats"   # excluded above, so --delete leaves it alone
 
@@ -262,7 +267,7 @@ print(f"conversations: {rows} rows from {len(sources)} conversation(s) in {files
 PY
 
 # counts: what the being has vs what the mirror holds (the two known exclusions aside)
-src_n=$(cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' | wc -l)
+src_n=$(cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*' | wc -l)
 dst_n=$(cd "$DEST" && find . -type f ! -path './heartbeats/*' ! -path './conversations/*/*' | wc -l)
 # BSD `wc -l` (macOS) pads its count with spaces, and the `|| echo 0` arm below does not, so a
 # being with no heartbeats.jsonl failed here as "0 vs        0" (McNugget, 2026-09-20). Compare numbers.
