@@ -300,7 +300,7 @@ def premove_rows(lay: dict, old: str, rows: List[dict], again=None) -> List[dict
             # THE RUNNER IS ONE OF THE UNITS THE CUTOVER STARTS, so before it there is nothing to connect to. What can
             # be known now is whether the seat's account reaches the socket's directory through the being's group.
             seat = int(str(r["where"]).split("for uid ")[1].split(",")[0]) if "for uid " in str(r["where"]) else None
-            ok, why = (ea.can_reach(os.path.dirname(sock), seat, {lay["uid"]}, os.X_OK | os.W_OK)
+            ok, why = (ea.can_reach(os.path.dirname(sock), seat, {lay["uid"]}, os.X_OK)
                        if seat is not None else (False, "no seat uid named"))
             out.append({**r, "ok": ok, "why": (why or f"not running before the cutover starts it; the seat reaches "
                                                      f"{os.path.dirname(sock)}; check `ss -xl` after the cutover")})
