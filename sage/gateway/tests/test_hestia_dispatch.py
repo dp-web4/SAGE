@@ -1057,15 +1057,57 @@ def test_recall_strips_a_coverage_line_whose_json_is_broken():
     """That line is never memory content: stripped even when it cannot be read."""
     env = _meta_disp(None, raw="MEMBOT-META {not json\n1. something remembered")(
         BeingIntent("recall", {"query": "q"}), _ALLOW)
-    assert "MEMBOT-META" not in env.result
-    assert "From long-term memory:\n1. something remembered" in env.result
+    assert "MEMBOT-META" not in env.result and "{not json" not in env.result
+    assert "1. something remembered" in env.result
+
+
+_UNREADABLE = "could not be read"
+
+
+@pytest.mark.parametrize("line", [
+    "MEMBOT-META {not json",
+    'MEMBOT-META {"v":1,"status":"not_mounted","looked":fal',       # cut mid-line: it said NOT looked
+    "MEMBOT-META",
+    'MEMBOT-META ["ok", true]',
+    'MEMBOT-META {"v":1}',
+    'MEMBOT-META {"v":1,"status":"ok"}',                            # does not say it looked
+    'MEMBOT-META {"v":1,"status":"ok","looked":"false"}',           # a string is not an answer
+    'MEMBOT-META {"v":1,"looked":true}',
+    'MEMBOT-META {"v":1,"looked":true,"status":null,"searched":9}',
+    '\n MEMBOT-META {not json',
+])
+@pytest.mark.parametrize("prose", ["1. something remembered", "(no results)", ""])
+def test_a_coverage_line_that_cannot_be_read_is_never_a_plain_answer(line, prose):
+    """Nova on #963: malformed metadata came back as (None, prose), the same as a membot that sends no
+    line, so results, '(no results)' or nothing at all read as a clean search of all it remembers."""
+    env = _meta_disp(None, raw=f"{line}\n{prose}")(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert env.ok and _UNREADABLE in env.result and "not an empty past" in env.result, env.result
+    assert "From long-term memory:" not in env.result and "memories searched" not in env.result
+    assert "nothing matched, in your home or in long-term memory" not in env.result
+    assert "MEMBOT-META" not in env.result and (prose or "(no text came with it)") in env.result
+
+
+@pytest.mark.parametrize("prose", ["1. something remembered", "(no results)"])
+def test_a_membot_that_sends_no_coverage_line_reads_as_it_always_did(prose):
+    env = _meta_disp(None, raw=prose)(BeingIntent("recall", {"query": "q"}), _ALLOW)
+    assert f"From long-term memory:\n{prose}" in env.result and _UNREADABLE not in env.result
+
+
+def test_an_incomplete_search_that_returned_no_text_still_says_it_was_incomplete():
+    """The same caveat with nothing under it: it must not fall through to '(nothing matched, ...)'."""
+    for status, words in (("stale_mount", "behind what is on disk"), ("partial_shard", "may be incomplete")):
+        env = _meta_disp({"v": 1, "status": status, "looked": True, "searched": 7}, prose="")(
+            BeingIntent("recall", {"query": "q"}), _ALLOW)
+        assert words in env.result, (status, env.result)
+        assert "nothing matched, in your home or in long-term memory" not in env.result
 
 
 def test_split_membot_meta_passes_an_older_reply_through_and_reads_wrapped_json():
     split = HestiaF1aDispatcher._split_membot_meta
-    assert split("1. a\n2. b") == (None, "1. a\n2. b")
-    meta, rest = split('MEMBOT-META {"v":1,"status":"ok",\n  "looked":true,"searched":3}\n1. a')
+    assert split("1. a\n2. b") == (None, "1. a\n2. b", False)
+    meta, rest, unreadable = split('MEMBOT-META {"v":1,"status":"ok",\n  "looked":true,"searched":3}\n1. a')
     assert meta == {"v": 1, "status": "ok", "looked": True, "searched": 3} and rest == "1. a"
+    assert unreadable is False
 
 
 def test_a_confirmed_store_still_saves():
