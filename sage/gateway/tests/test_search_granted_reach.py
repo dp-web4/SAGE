@@ -73,7 +73,7 @@ def test_no_path_still_refuses_and_says_where_search_reads_here(tree):
 
 
 @pytest.mark.parametrize("path,says", [
-    ("notes", "not an absolute path"),
+    ("notes", "does not read your home"),
     ("governance/hestia", "not an absolute path"),
 ])
 def test_a_relative_path_is_refused_with_the_absolute_form_named(tree, path, says):
@@ -180,3 +180,59 @@ def test_the_gate_composes_a_reach_search_for_a_seat_with_no_worktree(tree):
     c.memory_root = tree.home
     ev_cmd = B._REGISTRY["search"]["compose"]({"pattern": "x", "path": tree.gov}, c._compose_ctx())
     assert B.reach_search_target(ev_cmd) == os.path.realpath(tree.gov)
+
+
+# CBP 2026-12-03: 797 of 982 relative-path refusals named the being's OWN files; the old text led
+# with "not an absolute path" and reflect (240-char view) stored "memory_edit needs absolute paths".
+_GATE_HEAD = "gate.raised: ValueError: "
+
+
+@pytest.fixture
+def home_files(tree):
+    os.makedirs(os.path.join(tree.home, "scratch"))
+    with open(os.path.join(tree.home, "scratch", "xor.py"), "w") as f:
+        f.write("weights = 1\n")
+    with open(os.path.join(tree.home, "todo.md"), "w") as f:
+        f.write("- [ ] x\n")
+    return tree
+
+
+@pytest.mark.parametrize("path,rel", [
+    ("scratch/xor.py", "scratch/xor.py"),
+    ("xor.py", "scratch/xor.py"),            # bare script name, as the being sends it
+    ("todo.md", "todo.md"),
+    ("notes/n.md", "notes/n.md"),
+])
+def test_a_relative_name_of_an_own_file_leads_with_the_memory_read_call(home_files, path, rel):
+    with pytest.raises(ValueError) as e:
+        _cmd({"pattern": "weights", "path": path}, home_files)
+    msg = str(e.value)
+    call = '{"path": "%s", "find": "weights"}' % rel
+    assert msg.startswith("search does not read your home")
+    assert "not an absolute path" not in msg
+    assert call in (_GATE_HEAD + msg)[:240], "the route must sit inside reflect's 240-char view"
+
+
+def test_an_absolute_path_of_an_own_file_gets_the_same_call(home_files):
+    with pytest.raises(ValueError) as e:
+        _cmd({"pattern": "weights", "path": os.path.join(home_files.home, "scratch", "xor.py")},
+             home_files)
+    assert '{"path": "scratch/xor.py", "find": "weights"}' in str(e.value)
+
+
+def test_a_regex_pattern_is_not_handed_to_the_literal_find(home_files):
+    with pytest.raises(ValueError) as e:
+        _cmd({"pattern": r"weights\[1\]", "path": "scratch/xor.py"}, home_files)
+    assert '"find": "<text>"' in str(e.value)
+
+
+def test_a_relative_name_not_in_the_home_still_says_absolute(home_files):
+    with pytest.raises(ValueError) as e:
+        _cmd({"pattern": "x", "path": "nope/missing.py"}, home_files)
+    assert "not an absolute path" in str(e.value)
+
+
+def test_dotdot_never_resolves_into_or_out_of_the_home(home_files):
+    with pytest.raises(ValueError) as e:
+        _cmd({"pattern": "x", "path": "scratch/../todo.md"}, home_files)
+    assert "not an absolute path" in str(e.value)

@@ -111,7 +111,7 @@ def test_names_does_not_read_the_home_or_a_relative_path_without_a_worktree(tmp_
     home = tmp_path / "home"
     (home / "scratch").mkdir(parents=True)
     for path, says in ((str(home / "scratch"), "does not read your home"),
-                       ("scratch", "not an absolute path")):
+                       ("scratch", "does not read your home")):
         with pytest.raises(ValueError) as e:
             B.search_command({"pattern": "*", "names": True, "path": path},
                              {"worktree": None, "memory_root": str(home)})
