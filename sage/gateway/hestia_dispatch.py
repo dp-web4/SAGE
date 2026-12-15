@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope, camera_command,
                                             copy_alternative, same_path_in_reach)
 from sage.gateway.hestia_witness import _ENDPOINT, _Mcp, _unwrap, make_hestia_witness_fn
+from sage.gateway.pytest_verdict import report_sentence, run_report
 from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
 
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
@@ -4145,8 +4146,19 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
+        # outcome above stays the process result. The report is read only when the output holds a pytest
+        # session block and the staged script invokes pytest; it is labelled as read from the output, not
+        # verified, and it leads the result so compaction keeps it (pytest_verdict).
+        report = run_report(rc, out, errtxt, staged[0][1][:RUN_SOURCE_SCAN_BYTES].decode("utf-8", "replace"),
+                            staged[0][0]) if staged else {}
+        tests_said = report_sentence(report)
+        if tests_said and not headline:
+            headline = f"Exit 0: the process succeeded. {tests_said}"
         result = {"headline": headline} if headline else {}
         result.update({"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc})
+        if report:
+            result["test_report"] = report
         if outside:
             result["outside_the_sandbox"] = " ".join(outside)
         result.update({"stdout": out.strip(), "stderr": errtxt.strip(),

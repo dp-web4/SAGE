@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from sage.gateway.fleet_paths import forum_dir as _fleet_forum_dir
+from sage.gateway import pytest_verdict as _pytest_verdict
 import argparse
 import json
 import os
@@ -1275,9 +1276,7 @@ _PARSE_VERDICT = re.compile(r"Python (?:cannot parse \S+ now: \w+ at line \d+|ca
 # (7 on 2026-12-11 alone, scratch/test_bceloss.py: "exit code 0 (all 26 tests passed)" over "19 failed",
 # "all three runs exited with code 0 (all tests passed)" over "4 failed"). The journals copy this line's
 # exit wording. pytest's own summary line rides beside the exit codes, from the run's last such line.
-_PYTEST_SUMMARY = re.compile(
-    r"^=+ ((?:\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected|rerun)(?:, )?)+"
-    r"|no tests ran)(?: in [\d.]+s)?(?: \([^)]*\))? =+\s*$", re.M)
+_PYTEST_SUMMARY = _pytest_verdict.SUMMARY   # one definition, shared with the run verb's headline
 
 
 # A LANDED SETTLE IS A RECEIPT TOO (#54691). This summary named runs, asks and writes, but no settle, so a
@@ -5698,7 +5697,17 @@ def _record_line(i, e) -> str:
             if out:
                 verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
     elif clean is not None:
-        verdict = clean
+        # AN EXIT-0 RUN WHOSE TESTS FAILED IS NOT JUST "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
+        # last run printed "N failed" recorded it as a pass: this line led with "ok: ran ..., exit 0" and the
+        # counts sat at the end of a cut tail. Both facts lead now, side by side (Nova on #989): the process
+        # result, then the pytest report the output carries, as the run verb read and labelled it
+        # (`test_report`). The rest of the line (stdout head and tail) follows unchanged.
+        said = _pytest_verdict.report_sentence(e.result.get("test_report"))
+        if said:
+            ran, _, shown = clean[len("ok: "):].partition(", exit 0. ")
+            verdict = f"{ran}, exit 0: the process succeeded. {said} {shown}"
+        else:
+            verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
