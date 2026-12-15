@@ -332,7 +332,64 @@ def _two_programs(src: str) -> str:
         more = f" ({len(twice) - 3} more names too)" if len(twice) > 3 else ""
         out += (f" Defined more than once: {named}{more}. A call uses whichever definition ran last before "
                 f"the call, not the one you edited.")
-    return out
+    return out + _starts_over(body)
+
+
+def _starts_over(body) -> str:
+    """A module imported a second time at top level, below other code: what a whole second script pasted
+    below a first one leaves behind when neither has a main block and no def name is shared.
+
+    WHAT #287'S TWO SIGNALS MISSED. cbp-being, 2026-12-03: scratch/xor-2d-visualization.py held a torch
+    script and, from line 102, a numpy script. Every receipt said only "Python can parse it now", and the
+    being edited the first script to fix a crash in the second. 2026-12-15: memory_write put a corrected
+    test_straight_line_xor.py below the old one. Both printed under the same banner, and the being
+    journaled the OLD program's accuracy as the result of the new one.
+
+    THE RECEIPT STATES WHAT THE PARSE SHOWS AND NO MORE (NOVA's review of #923). A repeated import does
+    not prove two programs: a single program may import again later and depend on everything above it. So
+    the repeat, its lines, the code between and a bare string above it are said as facts, two programs is
+    said as a possibility, and no crash or output is assigned to either half. An import under another
+    name (`import math as m`) binds something new and is not a repeat."""
+    import ast
+    first: dict = {}    # (module, bound name) -> (line, top-level code statements seen before it)
+    again: list = []    # (line, module, first line, statements between, line of a bare string above or 0)
+    code = 0            # top-level statements so far that are neither imports nor bare strings
+    above = 0           # line of a bare string with only imports between it and here, else 0
+    for n in body:
+        if isinstance(n, ast.Import):
+            mods = [(a.name, a.asname) for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            mods = [(f"{n.module}.{a.name}", a.asname) for a in n.names]
+        else:
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                above = n.lineno
+            else:
+                code, above = code + 1, 0
+            continue
+        for key in mods:
+            if key not in first:
+                first[key] = (n.lineno, code)
+                continue
+            line, before = first[key]
+            between = code - before
+            # an import header that names a module twice is untidy, not a second start
+            if between >= 3 or (above and between):
+                again.append((n.lineno, key[0], line, between, above))
+    if not again:
+        return ""
+    start, _, _, between, string = again[0]
+    seen: dict = {}
+    for _, m, line, _, _ in again:
+        seen.setdefault(m, line)
+    names = list(seen.items())
+    shown = ", ".join(f"{m} (first at line {line})" for m, line in names[:3])
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    text = f", with a bare string above it at line {string}" if string else ""
+    return (f" From line {start} it imports again what it already imported: {shown}{more}. {between} other "
+            f"top-level statement{'s' if between != 1 else ''} come{'' if between != 1 else 's'} between{text}. "
+            f"That can be one program, or a second program below a first. If it is two, a run goes through both "
+            f"from the top, so the upper one prints first and its output is not the lower one's; keep the one "
+            f"you mean.")
 
 
 
@@ -2739,6 +2796,25 @@ class ReferenceF1aDispatcher:
 
         An EMPTY replacement is the deletion path and is always allowed -- that is how lines
         are removed, and refusing it would take away the repair along with the mistake."""
+        # AN IDENTICAL REPLACEMENT IS NOT AN EDIT. 2026-09-24 10:42 cbp-being replaced line 2686
+        # with the exact text already there, and the receipt said "This changed the file on
+        # disk"; its closing note then listed line 2686 as fixed. Again 2026-09-28 10:08Z: line
+        # 113 of latent-weights-holdout-test-fixed.py, `new` == `old` byte for byte, receipt
+        # "replaced lines 113-113", then a request_run at the unchanged sha (seq 4301). Nothing
+        # is written, so the receipt must say nothing changed and what that means about the
+        # fix it intended.
+        # IT RUNS BEFORE THE NOT-PYTHON CHECK. 2026-12-14 04:43Z cbp-being sent old == new, an
+        # indented test body whose old began after the line's indentation, in a file that
+        # already did not parse. With nothing changed, _changed_lines is empty, so the check
+        # judged the raw fragment (column 0 then column 4) and refused it as "not code" with
+        # "to DELETE these lines, give an empty replacement". Its next call was exactly that:
+        # the same old with new="", which landed and deleted the test.
+        if new_text == text:
+            return ResultEnvelope(ok=False, error=(
+                f"memory_edit changed nothing in '{path}': the new text is identical to the "
+                f"text it replaces, so the file on disk is exactly as it was. If you meant "
+                f"to fix those lines, the fix is not in this edit: memory_read them and give "
+                f"new text that differs."))
         if (replacement is not None and replacement.strip()
                 and str(p).endswith(".py") and not _parses(new_text)):
             # Judge the whole lines the edit changed, not a raw fragment: a text-mode edit of
@@ -2772,20 +2848,7 @@ class ReferenceF1aDispatcher:
                     f"the work belongs in a .md file under notes/; to DELETE these lines, give "
                     f"an empty replacement instead of text describing the deletion."))
 
-        # AN IDENTICAL REPLACEMENT IS NOT AN EDIT. 2026-09-24 10:42 cbp-being replaced line 2686
-        # with the exact text already there, and the receipt said "This changed the file on
-        # disk"; its closing note then listed line 2686 as fixed. Again 2026-09-28 10:08Z: line
-        # 113 of latent-weights-holdout-test-fixed.py, `new` == `old` byte for byte, receipt
-        # "replaced lines 113-113", then a request_run at the unchanged sha (seq 4301). Nothing
-        # is written, so the receipt must say nothing changed and what that means about the
-        # fix it intended.
-        if new_text == text:
-            return ResultEnvelope(ok=False, error=(
-                f"memory_edit changed nothing in '{path}': the new text is identical to the "
-                f"text it replaces, so the file on disk is exactly as it was. If you meant "
-                f"to fix those lines, the fix is not in this edit: memory_read them and give "
-                f"new text that differs."))
-        tmp = p.with_name(p.name + ".edit.tmp")
+        tmp =p.with_name(p.name + ".edit.tmp")
         try:
             tmp.write_text(new_text)
             os.replace(tmp, p)

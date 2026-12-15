@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from sage.gateway.fleet_paths import forum_dir as _fleet_forum_dir
+from sage.gateway import pytest_verdict as _pytest_verdict
 import argparse
 import json
 import os
@@ -1179,7 +1180,9 @@ def refused_this_beat(*turns) -> Optional[bool]:
 # and reflect recorded both edits as done ("now on disk"), a remember carried that premise into the next
 # beat. The harness knows which acts failed; it names them. A failure later followed by a success of
 # the same verb on the same target is not named: it was fixed in the beat.
-_FAILED_TARGET_ARGS = ("path", "game", "pattern", "name")
+# `id` LAST, for settle (#54691): a settle names its entry by id, not path. Without it a failed settle was named
+# "settle: <error>" with no entry, and reflect pinned that error on another settle in the same beat.
+_FAILED_TARGET_ARGS = ("path", "game", "pattern", "name", "id")
 FAILED_SHOWN = 5
 
 
@@ -1209,8 +1212,34 @@ def failed_this_beat(*turns) -> list:
         if len(first) > 160:
             first = first[:157] + "..."
         pending.pop(key, None)                    # the latest failure on a target is the one named
-        pending[key] = f"{eff} {target}".strip() + f": {first}"
+        pending[key] = f"{eff} {target}".strip() + _which_edit(eff, args, str(err)) + f": {first}"
     return list(pending.values())
+
+
+# A FAILED EDIT NAMES WHICH EDIT IT WAS (#54695). "memory_edit todo.md: that text is not in ..." is the
+# same line for every failed edit of todo.md, so reflect cannot tell it from an edit the seat asked about.
+# cbp-being 2026-12-14 14:46Z: explore's one memory_edit on todo.md (old "- [ ] Fix run tool so it can find
+# files ... (since 2026-12-14 14:39 UTC)") failed; the seat's turn then asked for an edit with old "- settle
+# s1128 (reopen", and reflect said "I attempted memory_edit on todo.md with the old text '- settle s1128
+# (reopen' but the text was not found": an act that never ran, given the seat's own words as its args.
+# The cause was cut too: the refusal said the '(since ...)' ending is the todo window's, past the 160 chars.
+_SINCE_HINT = "Your todo window adds that"
+
+
+def _which_edit(eff: str, args, err: str) -> str:
+    if eff != "memory_edit" or not isinstance(args, dict):
+        return ""
+    old = str(args.get("old") or "").strip()
+    if old:
+        head = old.splitlines()[0].strip()
+        what = f" (old began {head[:60] + ('...' if len(head) > 60 else '')!r}"
+    elif args.get("start_line"):
+        what = f" (lines {args.get('start_line')}-{args.get('end_line') or args.get('start_line')}"
+    else:
+        return ""
+    if _SINCE_HINT in err:
+        what += "; its lines carried the '(since ...)' ending your todo window adds, which the file does not hold"
+    return what + ")"
 
 
 def _failed_sentence(failed) -> str:
@@ -1247,9 +1276,22 @@ _PARSE_VERDICT = re.compile(r"Python (?:cannot parse \S+ now: \w+ at line \d+|ca
 # (7 on 2026-12-11 alone, scratch/test_bceloss.py: "exit code 0 (all 26 tests passed)" over "19 failed",
 # "all three runs exited with code 0 (all tests passed)" over "4 failed"). The journals copy this line's
 # exit wording. pytest's own summary line rides beside the exit codes, from the run's last such line.
-_PYTEST_SUMMARY = re.compile(
-    r"^=+ ((?:\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected|rerun)(?:, )?)+"
-    r"|no tests ran)(?: in [\d.]+s)?(?: \([^)]*\))? =+\s*$", re.M)
+_PYTEST_SUMMARY = _pytest_verdict.SUMMARY   # one definition, shared with the run verb's headline
+
+
+# A LANDED SETTLE IS A RECEIPT TOO (#54691). This summary named runs, asks and writes, but no settle, so a
+# beat's only settle line reflect saw was a FAILED one. cbp-being 2026-12-14 14:43Z: `settle id=s1128
+# reopen` landed ("reopened s1128 ... no longer shown as settled"), a new s1198 landed, then `settle
+# id=s1196` with s1198's question failed ("s1198 already holds that question ... Nothing was changed").
+# Reflect journaled "settle: id='s1128', reopen='true' - REFUSED. s1198 already holds that question ...
+# Nothing was changed", said the seat "did NOT make the call", and put the done reopen back in its todo.
+# Matched on the settle receipts' own openings (being_settled: reopen / replace / settle).
+_SETTLE_RECEIPT = re.compile(r"(?:reopened (s\d+) \(|settled (s\d+): |(s\d+) now reads: )")
+_SETTLE_LINE = {
+    "reopen": "settle reopen {id} landed: {id} is no longer shown as settled",
+    "new": "settle landed as a new entry, {id}",
+    "replace": "settle {id} landed: {id}'s answer was replaced",
+}
 
 
 def _pytest_summary(res) -> str:
@@ -1275,6 +1317,7 @@ def receipts_this_beat(*turns) -> list:
     order: dict = {}
     verdicts: dict = {}
     answered: set = set()
+    settles: dict = {}
     for intent, env in items:
         if not getattr(env, "ok", False) or getattr(env, "refused", False):
             continue
@@ -1299,6 +1342,13 @@ def receipts_this_beat(*turns) -> list:
                 answered.add(target)
             else:
                 answered.discard(target)
+        elif eff == "settle" and isinstance(res, str):
+            m = _SETTLE_RECEIPT.match(res)
+            if m:
+                sid = m.group(1) or m.group(2) or m.group(3)
+                what = ("reopen" if m.group(1) else "new" if m.group(2) else "replace")
+                order.setdefault(("settle", sid), None)
+                settles[sid] = what                    # the last landed settle on an id is its state
         elif eff in _LANDED_VERBS and target:
             key = (eff, target)
             order[key] = (order.get(key) or 0) + 1
@@ -1324,6 +1374,8 @@ def receipts_this_beat(*turns) -> list:
         elif eff == "request_run":
             out.append(f"request_run {target} was only asked for: the seat has not run it, so no result"
                        " of it exists yet")
+        elif eff == "settle":
+            out.append(_SETTLE_LINE[settles[target]].format(id=target))
         else:
             line = f"{eff} {target} landed" + (f" ({n} times)" if n > 1 else "")
             v = verdicts.pop(target, None)            # said once per file, on its first landed line
@@ -4448,8 +4500,13 @@ def pending_turns(instance: Path, member: str) -> list:
     for cid in ids:
         # unseen first; failing that, the recent UNANSWERED tail — a turn marked seen
         # without a reply must not silence the ask (2026-09-19, dp's 03:51Z turn)
-        for t in (_conv.awaiting(instance, cid, member)
-                  or _conv.unanswered(instance, cid, member, dead_s_of=_dead_s_of))[-PENDING_TURNS:]:
+        # — minus RUN RESULTS superseded by a later turn of the same speaker that the being has
+        # answered, in BOTH lists (#866: with them in, the ask offered a 43 min old run turn as
+        # current, and the being reported it as a fresh run it never made; NOVA on #988: the unseen
+        # list must be filtered too, and any turn that is not a run result stays)
+        for t in (_conv.awaiting(instance, cid, member, drop_superseded=True)
+                  or _conv.unanswered(instance, cid, member, dead_s_of=_dead_s_of,
+                                      drop_superseded=True))[-PENDING_TURNS:]:
             if isinstance(t, dict):
                 pend.append((cid, t))
     # ORDER BY WHEN IT WAS SAID, not by list construction. `listing()` is newest-
@@ -5640,7 +5697,17 @@ def _record_line(i, e) -> str:
             if out:
                 verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
     elif clean is not None:
-        verdict = clean
+        # AN EXIT-0 RUN WHOSE TESTS FAILED IS NOT JUST "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
+        # last run printed "N failed" recorded it as a pass: this line led with "ok: ran ..., exit 0" and the
+        # counts sat at the end of a cut tail. Both facts lead now, side by side (Nova on #989): the process
+        # result, then the pytest report the output carries, as the run verb read and labelled it
+        # (`test_report`). The rest of the line (stdout head and tail) follows unchanged.
+        said = _pytest_verdict.report_sentence(e.result.get("test_report"))
+        if said:
+            ran, _, shown = clean[len("ok: "):].partition(", exit 0. ")
+            verdict = f"{ran}, exit 0: the process succeeded. {said} {shown}"
+        else:
+            verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")

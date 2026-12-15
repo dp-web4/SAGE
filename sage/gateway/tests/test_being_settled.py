@@ -225,8 +225,24 @@ def test_an_id_cannot_take_a_question_another_entry_holds(tmp_path):
     _s(tmp_path, question="Is the camera mine?", answer="yes")
     _s(tmp_path, question="what is the sky?", answer="blue")
     ok, msg, _ = _s(tmp_path, id="s2", question="is the camera mine", answer="no")
-    assert not ok and "s1 already holds that question" in msg
+    assert not ok and "s1 holds" in msg
+    # cbp-being 2026-12-14: the refusal named only the other entry, and was read as "already settled"
+    assert "you named s2" in msg and "what is the sky?" in msg and "reopen s2" in msg
     assert [e["question"] for e in st.read(tmp_path)[0]] == ["Is the camera mine?", "what is the sky?"]
+    # the routes it names both work
+    ok, msg, _ = _s(tmp_path, id="s2", question="what is the sky?", answer="grey")
+    assert ok, msg
+    ok, msg, _ = _s(tmp_path, id="s2", reopen="yes")
+    assert ok, msg
+    assert [e["id"] for e in st.read(tmp_path)[0]] == ["s1"]
+
+
+def test_a_question_without_id_that_another_entry_holds_keeps_its_old_refusal(tmp_path):
+    _s(tmp_path, question="Is the camera mine?", answer="yes")
+    _s(tmp_path, question="what is the sky?", answer="blue")
+    # a question-only settle reaches the entry that holds it, so only a collision with a named id is refused
+    ok, msg, _ = _s(tmp_path, question="what is the sky?", answer="grey")
+    assert ok, msg
 
 
 def test_a_case_variant_of_a_verb_owned_file_is_refused_too():
@@ -881,6 +897,43 @@ def test_a_rewording_that_keeps_every_sentence_quotes_nothing(tmp_path):
     ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="It failed. Name the step that failed and what it "
                     "printed; never claim untested work worked. Fixed now.")
     assert "No longer in the answer" not in msg, msg     # short sentences are not judged, added ones are not losses
+
+
+def test_a_flipped_negation_is_quoted_as_no_longer_said(tmp_path):
+    # cbp-being 2026-12-14, s1128: "applies no sigmoid" became "applies sigmoid"; every long word stayed.
+    q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
+    _s(tmp_path, question=q, answer="BCEWithLogitsLoss expects raw logits and applies sigmoid internally. BCELoss "
+                                    "expects probability inputs in [0,1] and applies no sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="BCEWithLogitsLoss accepts raw logits and applies sigmoid "
+                    "internally. BCELoss expects probability inputs in [0,1] and applies sigmoid internally.")
+    assert ok and ('No longer in the answer: "BCELoss expects probability inputs in [0,1] and applies no sigmoid '
+                   'internally."') in msg, msg
+    assert "BCEWithLogitsLoss expects raw logits" not in msg.split("No longer")[1], msg   # the kept one is not quoted
+
+
+def test_a_negation_kept_in_other_words_is_not_a_flip(tmp_path):
+    q = "Does BCELoss apply the sigmoid?"
+    _s(tmp_path, question=q, answer="BCELoss does not apply the sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="BCELoss doesn't apply the sigmoid internally, ever.")
+    assert ok and "No longer in the answer" not in msg, msg
+
+
+def test_a_different_question_refusal_spells_the_take_back(tmp_path):
+    _s(tmp_path, question="What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?",
+       answer="BCELoss applies sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question="Does BCELoss apply the sigmoid internally in PyTorch?",
+                    answer="No.")
+    assert not ok and "a new one leaves s1 as it is" in msg and "settle id=s1 reopen='true'" in msg, msg
+
+
+def test_a_long_answer_cut_in_the_receipt_says_it_was_stored_whole(tmp_path):
+    q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
+    long = "BCELoss expects probabilities in [0,1]. " * 8
+    _s(tmp_path, question=q, answer="short first answer here.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer=long.strip())
+    assert ok and f"all {len(long.strip())} characters of your answer were stored" in msg, msg
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="A short answer stays whole.")
+    assert ok and "shortened in this receipt" not in msg and "'A short answer stays whole.'" in msg, msg
 
 
 # An account a settled entry names is read from this machine, beside it, every beat.
