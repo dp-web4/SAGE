@@ -14,8 +14,10 @@ It is said as what the output reports, with that boundary named. Two gates decid
 * the output holds pytest's own session block: a "test session starts" header, then the summary line after
   it in the same stream (the block from the last header to the last summary after it);
 * the script's source contains a pytest INVOCATION: a `pytest.main(...)` call (through any name the pytest
-  module or its `main` was imported as), or a subprocess / os.system call whose arguments run pytest. An
-  import alone is not one, and neither is a string that only mentions a pytest command (printed, documented).
+  module or its `main` was imported as), or a subprocess / os.system call whose PROGRAM is pytest: argv[0]
+  is pytest or py.test, or a python interpreter followed by `-m pytest` (argv_runs_pytest; a shell string is
+  split into its commands first). An import alone is not one; neither is a string that only mentions a
+  pytest command (printed, documented), nor pytest as another program's argument (`echo pytest`).
 
 A program that prints an archived pytest report gets nothing, unless it also invokes pytest; and even then
 the report stays labelled as read, not verified. A branch that never runs is not detectable statically,
@@ -42,12 +44,17 @@ _NOT_A_PASS = re.compile(r"\b\d+ (?:failed|errors?)\b|^no tests ran$")
 #: short test summary ("FAILED t.py::test_a - ValueError: ...") and -v lines ("t.py::test_a FAILED [ 50%]")
 _SHORT = re.compile(r"^(FAILED|ERROR) (\S+)(?: - .*)?$", re.M)
 _VERBOSE = re.compile(r"^(\S+::\S+) (FAILED|ERROR)\b", re.M)
-#: a command that runs pytest: "pytest ...", "python -m pytest ...", "py.test"
-_PYTEST_CMD = re.compile(r"(?:^|[\s;&|(])(?:python3?\s+-m\s+)?(?:pytest|py\.test)(?=$|[\s;&|)])")
-#: a shell line whose command (first word, or one after ; && || |) runs pytest
-_SHELL_PYTEST = re.compile(r"(?:^|[;&|]\s*)(?:\w+=\S*\s+)*(?:python3?\s+-m\s+)?(?:pytest|py\.test)(?=$|\s)")
-_SPAWN = {"run", "call", "check_call", "check_output", "Popen", "system", "popen", "getoutput",
-          "getstatusoutput", "execv", "execvp", "execl", "execlp", "spawnv", "spawnvp"}
+#: subprocess calls whose first argument is an argv list (or, with shell=True, a shell command)
+_ARGV_SPAWN = {"run", "call", "check_call", "check_output", "Popen"}
+#: calls whose first argument is always a shell command
+_SHELL_SPAWN = {"system", "popen", "getoutput", "getstatusoutput"}
+_PYTEST_PROGRAMS = {"pytest", "py.test"}
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+#: interpreter flags that take no value and may stand between the interpreter and `-m`
+_PY_FLAGS = {"-u", "-B", "-O", "-OO", "-s", "-S", "-E", "-I", "-q", "-b", "-bb", "-v", "-P"}
+_SHELL_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_SEPARATORS = {";", "&&", "||", "|", "&", "\n"}
+_PY_EXE = "<sys.executable>"
 _EXITS = {"exit", "_exit", "SystemExit"}
 NAMES_SHOWN = 8
 
@@ -125,27 +132,92 @@ def _is_main_call(node, mods, mains) -> bool:
              and f.value.id in mods) or (isinstance(f, ast.Name) and f.id in mains))
 
 
+def argv_runs_pytest(words) -> bool:
+    """Whether an argv runs pytest, judged by its PROGRAM position only (Nova on #989): argv[0] is pytest or
+    py.test, or argv[0] is a python interpreter followed by `-m pytest` (no-value interpreter flags allowed
+    between). A word that is not known (None: an expression the source does not spell) is never pytest, and
+    a word after the program (an echo's or a cat's argument) is never the program."""
+    words = list(words or [])
+    if not words or not isinstance(words[0], str):
+        return False
+    prog = words[0].rsplit("/", 1)[-1]
+    if prog in _PYTEST_PROGRAMS:
+        return True
+    if not (words[0] == _PY_EXE or _PYTHON.fullmatch(prog)):
+        return False
+    i = 1
+    while i < len(words) and isinstance(words[i], str) and words[i] in _PY_FLAGS:
+        i += 1
+    return (i + 1 < len(words) and words[i] == "-m" and words[i + 1] == "pytest")
+
+
+def shell_runs_pytest(command: str) -> bool:
+    """Whether a shell command runs pytest: each command of it (split at ; && || | & and newlines) is judged
+    by argv_runs_pytest after its leading VAR=value assignments. Unparseable text is not an invocation."""
+    import shlex
+    tokens: list = []
+    for line in str(command or "").splitlines():
+        try:
+            lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+            lex.whitespace_split = True
+            lex.commenters = "#"
+            tokens += list(lex) + [";"]
+        except ValueError:
+            return False
+    seg: list = []
+    for tok in tokens + [";"]:
+        if tok in _SHELL_SEPARATORS or (tok and set(tok) <= set(";&|")):
+            while seg and _SHELL_ASSIGN.match(seg[0]):
+                seg.pop(0)
+            if argv_runs_pytest(seg):
+                return True
+            seg = []
+        else:
+            seg.append(tok)
+    return False
+
+
+def _word(node):
+    """An argv element the source spells: a string literal, or sys.executable. Anything else is unknown."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if (isinstance(node, ast.Attribute) and node.attr == "executable" and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"):
+        return _PY_EXE
+    return None
+
+
 def _runs_pytest_args(node) -> bool:
-    """A spawn call (subprocess.*, os.system, ...) whose arguments run pytest."""
+    """A spawn call whose PROGRAM is pytest: subprocess.run/call/check_call/check_output/Popen with an argv
+    list (or, with shell=True, a shell string), or os.system/os.popen/subprocess.getoutput with a shell string.
+    Only the first argument (or args=/cmd=) is read, and only its program position decides."""
     f = node.func
     name = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
-    if name not in _SPAWN:
+    kw = {k.arg: k.value for k in node.keywords if k.arg}
+    first = node.args[0] if node.args else kw.get("args", kw.get("cmd"))
+    if first is None:
         return False
-    for arg in list(node.args) + [k.value for k in node.keywords]:
-        strs = [n.value for n in ast.walk(arg) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        if any(s in ("pytest", "py.test") or _PYTEST_CMD.search(s) for s in strs):
-            return True
-    return False
+    shell = isinstance(kw.get("shell"), ast.Constant) and kw["shell"].value is True
+    if name in _SHELL_SPAWN or (name in _ARGV_SPAWN and shell):
+        cmd = _word(first)
+        return isinstance(cmd, str) and cmd != _PY_EXE and shell_runs_pytest(cmd)
+    if name not in _ARGV_SPAWN:
+        return False
+    if isinstance(first, (ast.List, ast.Tuple)):
+        return argv_runs_pytest([_word(e) for e in first.elts])
+    prog = _word(first)                         # a bare program string, no shell: the string is the program
+    return isinstance(prog, str) and argv_runs_pytest([prog])
 
 
 def invokes_pytest(source: str) -> int:
     """The first line of the script that invokes pytest, else 0. Python: a pytest.main(...) call through
-    any name it was imported as, or a spawn call whose arguments run pytest. An import alone, or a string
-    that only names a pytest command, is not an invocation. Not Python: a shell command that runs pytest."""
+    any name it was imported as, or a spawn call whose program is pytest. An import alone, a string that
+    only names a pytest command, or pytest as another program's argument, is not an invocation. Not Python:
+    a shell line whose command is pytest (shell_runs_pytest)."""
     tree = _parse(source)
     if tree is None:
         for n, ln in enumerate(str(source or "").splitlines(), 1):
-            if not ln.lstrip().startswith("#") and _SHELL_PYTEST.search(ln.strip()):
+            if shell_runs_pytest(ln):
                 return n
         return 0
     mods, mains = _aliases(tree)

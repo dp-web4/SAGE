@@ -188,18 +188,70 @@ def test_the_session_block_decides_what_is_read():
 
 
 def test_what_counts_as_invoking_pytest():
+    sp = "import subprocess, sys, os\n"
     yes = {"import pytest\npytest.main([])\n": 2, "import pytest as pt\nx = 1\npt.main(['-q'])\n": 3,
-           "from pytest import main\nmain([])\n": 2, "import os\nos.system('python -m pytest -q')\n": 2,
-           "import subprocess\nsubprocess.run(['pytest', 'x.py'])\n": 2,
-           "cd x && pytest -q\n": 1, "FOO=1 python -m pytest\n": 1}
+           "from pytest import main\nmain([])\n": 2,
+           # the program position (Nova on #989): pytest itself, or an interpreter with -m pytest
+           sp + "subprocess.run(['pytest', 'x.py'])\n": 2,
+           sp + "subprocess.run(['/usr/local/bin/py.test'])\n": 2,
+           sp + "subprocess.run([sys.executable, '-m', 'pytest', 'x.py'])\n": 2,
+           sp + "subprocess.run([sys.executable, '-u', '-B', '-m', 'pytest'])\n": 2,
+           sp + "subprocess.check_call(['python3.12', '-m', 'pytest'])\n": 2,
+           sp + "subprocess.run('pytest -q x.py', shell=True)\n": 2,
+           sp + "subprocess.Popen(args='cd t && python3 -m pytest -q', shell=True)\n": 2,
+           sp + "os.system('python -m pytest -q')\n": 2, sp + "subprocess.run('pytest')\n": 2,
+           "cd x && pytest -q\n": 1, "FOO=1 python -m pytest\n": 1, "ls && pytest\n": 1}
     for src, line in yes.items():
         assert V.invokes_pytest(src) == line, src
     no = ["import pytest\n", "import pytest\n@pytest.fixture\ndef f(): pass\n", "print('run pytest -q')\n",
           "CMD = 'pytest -q'\n", "import os as pytest\npytest.main = 1\n", "LOG = 'pytest_run.log'\n",
-          "import subprocess\nsubprocess.run(['cat', 'pytest.log'])\n", "# pytest.main()\nprint(1)\n",
-          "echo 'run pytest later'\n", "import unittest\nunittest.main()\n"]
+          "# pytest.main()\nprint(1)\n", "echo 'run pytest later'\n", "import unittest\nunittest.main()\n",
+          # pytest as ANOTHER program's argument is not pytest running (Nova on #989)
+          sp + "subprocess.run(['echo', 'pytest'])\n", sp + "subprocess.run(['echo', 'python -m pytest -q'])\n",
+          sp + "subprocess.run(['cat', 'pytest'])\n", sp + "subprocess.run(['cat', 'pytest.log'])\n",
+          sp + "subprocess.run(['grep', 'pytest', 'run.log'])\n", sp + "subprocess.run(['printf', '%s', 'pytest'])\n",
+          sp + "subprocess.run(['ls', '.pytest_cache'])\n", sp + "subprocess.run(['env', 'pytest'])\n",
+          sp + "subprocess.run(['echo', '-m', 'pytest'])\n",
+          sp + "subprocess.run([sys.executable, '-c', 'import pytest'])\n",
+          sp + "subprocess.run([sys.executable, 'pytest'])\n", sp + "subprocess.run(['python', '-m', 'pytest_cov'])\n",
+          sp + "subprocess.run('pytest -q')\n",                     # no shell: the program is named "pytest -q"
+          sp + "subprocess.run('echo pytest', shell=True)\n", sp + "os.system('echo pytest; grep pytest x')\n",
+          sp + "os.system('echo \"python -m pytest\"')\n", sp + "subprocess.run(cmd)\n",
+          sp + "subprocess.run([prog, '-m', 'pytest'])\n", sp + "print(subprocess.run)\n",
+          # a command the source builds by an expression is unknown, so not an invocation (conservative)
+          sp + "subprocess.run(sys.executable + ' -m pytest x.py', shell=True)\n",
+          "echo pytest\n", "grep -r pytest .\n", "cat pytest.log\n", "printf '%s\\n' pytest\n", "ls pytest_cache\n"]
     for src in no:
         assert V.invokes_pytest(src) == 0, src
+
+
+# Nova on #989 at eed7d3b: a spawn whose program is not pytest, beside an archived full session report
+@pytest.mark.parametrize("call", ['subprocess.run(["echo", "pytest"])',
+                                  'subprocess.run(["echo", "python -m pytest -q"])',
+                                  'subprocess.run(["cat", "pytest"], stderr=subprocess.DEVNULL)',
+                                  'subprocess.run("echo pytest", shell=True)'])
+def test_a_spawn_of_another_program_naming_pytest_beside_an_old_report_gets_no_report(call):
+    source = f"import subprocess, sys\n{call}\nprint({OLD_FULL!r})\n"
+    rc, out, err = _real(source, "spawn.py")
+    assert rc == 0 and "test session starts" in out and "1 failed in 0.10s" in out
+    assert V.run_report(rc, out, err, source, "spawn.py") == {}
+    line = _record("spawn.py", rc, out, err)
+    assert "-> ok: ran spawn.py, exit 0." in line and NEVER not in line
+
+
+# ...and the positive controls: pytest in the program position, as argv and as a shell command
+@pytest.mark.parametrize("call", ['subprocess.run(["pytest", "inner_test.py"])',
+                                  'subprocess.run([sys.executable, "-m", "pytest", "inner_test.py"])',
+                                  'subprocess.run("python3 -m pytest inner_test.py", shell=True)'])
+def test_a_spawn_whose_program_is_pytest_is_read_labelled(call):
+    source = f"import subprocess, sys\n{call}\nprint('then other work')\n"
+    rc, out, err = _real(source, "spawn.py", {"inner_test.py": INNER})
+    assert rc == 0 and "test session starts" in out, (out, err)
+    rep = V.run_report(rc, out, err, source, "spawn.py")
+    assert rep["verified"] is False and rep["report_says_passed"] is False
+    assert rep["failing"] == ["inner_test.py::test_inner_bad"] and rep["why_exit_0"] == ""
+    assert "line 2 of spawn.py invokes pytest" in rep["evidence"]
+    assert "not verified as tests this run executed" in V.report_sentence(rep)
 
 
 def test_the_record_line_puts_both_facts_first():
