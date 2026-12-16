@@ -3181,6 +3181,67 @@ class HestiaF1aDispatcher:
     #: An earlier subject this often asked about, with nothing settled on it, gets one line naming settle.
     SUBJECT_SETTLE_HINT_AT = 5
 
+    #: A path-shaped word, and the endings that make its last part a script file. A backup or copy
+    #: (`plot.py.bak`, `plot.py.old`, `plot.py~`) is a script file too, and a different one from `plot.py`.
+    _PATH_WORD = re.compile(r"[\w.~+/-]+")
+    _SCRIPT_FILE = re.compile(r".+\.(?:py|sh|ipynb)(?:\.[\w-]+)*~?")
+
+    @classmethod
+    def _scripts_named(cls, text: str) -> list:
+        """The script files a text names, each as the path it gives ('plot.py', 'scratch/plot.py',
+        '/home/x/plot.py'), whole: never a prefix of a longer name."""
+        found = []
+        for word in cls._PATH_WORD.findall(text):
+            word = word.rstrip(".-/")                          # a sentence's full stop, a dash after the name
+            parts, cur = word.split("/"), []
+            for part in parts:                                 # "a.py/b.py" names two files, not a path
+                cur.append(part)
+                if cls._SCRIPT_FILE.fullmatch(part):
+                    found.append("/".join(cur))
+                    cur = []
+        return found
+
+    def _settled_script_match(self, entry: dict, rel: str) -> str:
+        """How a settled entry's script names bear on the requested script: 'same' (it names this file by
+        its path), 'name_only' (it gives the bare file name, or too little of a path to tell), 'other' (it
+        names scripts and none can be this one), '' (it names no script).
+
+        cbp 2026-12-06 (heartbeat 10:20:31Z, seq 20043/20045): the only entry the ranker attached to a
+        request_run of xor-2d-visualization.py was s986, a success settled about xor-3d-visualization.py
+        ("runs successfully ... png (140043 bytes)"). The beat read the pending receipt, wrote a "complete
+        and running" note for the 2D file citing "140043 bytes", and said it ran, while the real run (seq
+        20044) exited 1.
+
+        A FILE NAME IS NOT A FILE (Nova on #964): `other/plot.py` is not `scratch/plot.py`, and
+        `plot.py.bak` is not `plot.py`. A relative path is read as home-relative, as the being's tools
+        read one; a longer one (from a checkout's root, say) matches when it ends in the whole of `rel`."""
+        root = os.path.realpath(self.memory_root)
+        asked = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(root, rel))
+        # the file's own name is kept: a link is asked for, and settled about, by the link's name
+        want = os.path.join(os.path.realpath(os.path.dirname(asked)), os.path.basename(asked))
+        want_rel = os.path.relpath(want, root) if want.startswith(root + os.sep) else want
+        name, found = os.path.basename(want), ""
+        text = f"{entry.get('question', '')} {entry.get('answer', '')} {entry.get('evidence', '')}"
+        for said in self._scripts_named(text):
+            path = os.path.normpath(os.path.expanduser(said))
+            if os.path.basename(path) != name:
+                kind = "other"
+            elif os.path.isabs(path):
+                kind = "same" if os.path.realpath(path) == os.path.realpath(want) else "other"
+            elif os.sep not in path:
+                kind = "name_only"
+            elif path == want_rel or (os.sep in want_rel and want.endswith(os.sep + path)
+                                      and path.endswith(os.sep + want_rel)):
+                kind = "same"
+            else:
+                # part of this file's own path (`b/plot.py` for `a/b/plot.py`) could be either file
+                kind = "name_only" if want.endswith(os.sep + path) else "other"
+            if kind == "same":
+                return kind
+            if kind == "name_only" or not found:
+                found = kind
+        return found
+
     def _request_subject(self, seat_conv: str, rel: str, why: str, p: Path) -> dict:
         """For a request_run receipt: earlier requests on the same subject and how they were answered
         (`earlier_on_this`), and what the being has settled that bears on it (`you_settled`). Either key
@@ -3197,10 +3258,15 @@ class HestiaF1aDispatcher:
             conv.recent(self.memory_root, seat_conv, limit=relevance.EARLIER_LOOKBACK_TURNS),
             self.member, query)
         entries, _, err = being_settled.read(self.memory_root)
-        mine = []
+        mine, match = [], {}
         if entries and not err:
+            # An entry that names scripts, none of them this one, is about another file and is not attached.
+            # One that names no script (a device, a question about the subject) still comes back: dp
+            # 2026-10-27, a subject spans many files.
+            match = {id(e): self._settled_script_match(e, rel) for e in entries}
             rk = relevance.Ranker([f"{e['question']} {e.get('answer', '')}" for e in entries])
-            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))][:3]
+            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))
+                    if match[id(entries[i])] != "other"][:3]
         notes = being_settled.seat_notes(self.memory_root, entries) if mine else {}
         if mine:
             out["you_settled"] = ("You settled this, or something close to it, in your own words. These are "
@@ -3208,6 +3274,9 @@ class HestiaF1aDispatcher:
                                   + "\n".join("- " + being_settled._line(e, being_settled.RENDER_ENTRY_CHARS, notes=notes)
                                               + ("" if e.get("evidence") else
                                                  " (no evidence given: nothing run or read is behind it)")
+                                              + (f" (this gives the file name {os.path.basename(rel)} without "
+                                                 f"its folder, so it may be about a different file than {rel})"
+                                                 if match[id(e)] == "name_only" else "")
                                               for e in mine))
         if found:
             said = relevance.earlier_requests_said(found)
