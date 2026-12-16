@@ -93,6 +93,10 @@ else fail "beat" "$(tail -2 "$T/out")"; fi
 if run AFTER_COPY='echo "{\"ts\": \"2026-12-15T00:00:03Z\", \"text\": \"hi\"}" >> "$INST/conversations/seat.jsonl"'; then
   pass "a conversation row written during the run does not fail it"
 else fail "row" "$(tail -2 "$T/out")"; fi
+if run AFTER_COPY='echo "{\"ts\": \"2026-12-15T00:00:03Z\", \"p\": 2}" >> "$INST/heartbeat.partial.jsonl"' \
+   && [ "$(gzip -dc "$M"/heartbeat.partial/*.jsonl.gz | wc -l | tr -d ' ')" = 2 ]; then
+  pass "a partial row written during the run does not fail it"
+else fail "partial row" "$(tail -2 "$T/out")"; fi
 
 # half a beat on disk when the split reads it
 printf '{"ts": "2026-12-15T00:00:04Z", ' >> "$INST/heartbeats.jsonl"
@@ -136,6 +140,11 @@ if ! run AFTER_COPY='echo "{\"ts\": \"2026-12-15T00:00:00Z\"}" > "$INST/conversa
      && grep -q "conversation row count mismatch" "$T/out"; then pass "conversation rows lost during the run fail it"
 else fail "rows lost" "$(tail -2 "$T/out")"; fi
 cp "$T/rows" "$INST/conversations/seat.jsonl"
+cp "$INST/heartbeat.partial.jsonl" "$T/partial"
+if ! run AFTER_COPY='echo "{\"p\": 1}" > "$INST/heartbeat.partial.jsonl"' \
+     && grep -q "partial row count mismatch" "$T/out"; then pass "partial rows lost during the run fail it"
+else fail "partial lost" "$(tail -2 "$T/out")"; fi
+cp "$T/partial" "$INST/heartbeat.partial.jsonl"
 # a day file the home has no beats for: the mirror holds more than the home ever did
 if ! run AFTER_COPY='echo "{\"n\": 0}" | gzip -c > "$M/heartbeats/2020-01-01.jsonl.gz"' \
      && grep -q "beat count mismatch" "$T/out"; then pass "more beats than the home ever had fails"
