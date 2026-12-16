@@ -144,6 +144,12 @@ def _RAISING_IMAGE_REFUSAL():
             "picture you read; read it during a beat to see it")
 
 
+# The consolidator writes a block as bold that opens on the keyword: `**BLOCK: text.**`, `**BLOCKER:** text`,
+# `**HARD BLOCKER: text**` (legion S4-S15). The gate and the resolver read this one pattern, so a resolution can
+# only clear a block the gate would have raised (SAGE #1002).
+_BLOCK_DIRECTIVE = r'\*\*(?:HARD )?(BLOCK|BLOCKER):'
+
+
 class OllamaRaisingSession:
     """
     Raising session for any SAGE instance using OllamaIRP.
@@ -354,7 +360,7 @@ class OllamaRaisingSession:
         if re.search(r'## Block Resolution.*?UNBLOCKED', log_text, re.DOTALL | re.IGNORECASE):
             # Find if resolution is AFTER the last block
             last_block_pos = max(
-                (m.end() for m in re.finditer(r'\*\*(BLOCK|BLOCKER):', log_text, re.IGNORECASE)),
+                (m.end() for m in re.finditer(_BLOCK_DIRECTIVE, log_text, re.IGNORECASE)),
                 default=0
             )
             last_resolution_pos = max(
@@ -372,12 +378,12 @@ class OllamaRaisingSession:
 
         latest = sessions[-1]
 
-        # A BLOCK DIRECTIVE IS THE BOLD FORM ONLY, as the resolver above reads it. The bare `\b(BLOCK|BLOCKER):`
-        # matched session prose: "a code block: S-P-R-O-U-T ..." stopped pub's raising from 2026-12-02 (52 refused
-        # runs), and "It produced a JSON block: ..." stopped HUB's from 2026-07-29 (SAGE #934, hub's survey answer).
-        match = re.search(r'\*\*(BLOCK|BLOCKER):\*\*\s*(.*?)(?=\n\n|\Z)', latest, re.DOTALL | re.IGNORECASE)
+        # A BLOCK DIRECTIVE IS THE BOLD FORM ONLY, read by the same _BLOCK_DIRECTIVE as the resolver above. The bare
+        # `\b(BLOCK|BLOCKER):` matched session prose: "a code block: S-P-R-O-U-T ..." stopped pub's raising from
+        # 2026-12-02 (52 refused runs), and "It produced a JSON block: ..." stopped HUB's from 2026-07-29 (SAGE #934).
+        match = re.search(_BLOCK_DIRECTIVE + r'(?:\*\*)?\s*(.*?)(?=\n\n|\Z)', latest, re.DOTALL | re.IGNORECASE)
         if match:
-            blocker_text = match.group(2).strip()
+            blocker_text = match.group(2).strip().rstrip('*').strip()
             return f"Consolidation has set a BLOCK directive:\n\n{blocker_text[:500]}"
 
         return None

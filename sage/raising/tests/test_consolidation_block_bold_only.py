@@ -26,6 +26,32 @@ def test_the_bold_directive_still_blocks(tmp_path):
     assert out and "identity drift" in out
 
 
+def test_bold_that_wraps_the_text_blocks(tmp_path):
+    # The form the consolidator actually writes (legion S4-S15), per cbp's review of #1002.
+    log = "## Session 15\n\n**BLOCK: do not run Session 16 until the identity anchor is fixed.**\n"
+    out = _check(tmp_path, log)
+    assert out and "identity anchor is fixed." in out and not out.endswith("*")
+
+
+def test_hard_blocker_blocks(tmp_path):
+    log = "## Session 15\n\n**HARD BLOCKER: the model path is wrong**\n"
+    out = _check(tmp_path, log)
+    assert out and "model path is wrong" in out
+
+
+def test_resolution_does_not_clear_a_later_hard_blocker(tmp_path):
+    log = ("## Session 14\n\n**BLOCK: stop.**\n\n## Block Resolution\n\nUNBLOCKED by operator.\n\n"
+           "## Session 15\n\n**HARD BLOCKER: stop again**\n")
+    out = _check(tmp_path, log)
+    assert out and "stop again" in out
+
+
+def test_resolution_after_the_block_clears_it(tmp_path):
+    log = ("## Session 14\n\n**BLOCK: stop.**\n\n## Block Resolution\n\nUNBLOCKED by operator.\n\n"
+           "## Session 15\n\nA normal session.\n")
+    assert _check(tmp_path, log) is None
+
+
 def test_no_log_is_no_block(tmp_path):
     fake = SimpleNamespace(instance=SimpleNamespace(root=Path(tmp_path)))
     assert OllamaRaisingSession._check_consolidation_blockers(fake) is None
