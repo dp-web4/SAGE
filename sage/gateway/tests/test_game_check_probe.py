@@ -59,3 +59,25 @@ def test_check_still_refuses_holdouts(tmp_path):
 def test_moves_compose_unchanged(tmp_path):
     cmd = game_command({"game": "ft09", "probes": [["ACTION6", 3, 4], ["LOOK", 0, 0, 3, 3]]}, _seat(tmp_path))
     assert " ACTION6:3:4+LOOK:0:0:3:3 " in cmd
+
+
+@pytest.mark.parametrize("probes", [
+    [["CHECK", 1.5, 1]],                 # fractional cells: int() would truncate to 1
+    [["CHECK", 2.9, 1]],
+    [["CHECK", 3, 0.5]],                 # fractional scalars: int() would truncate to 0
+    [["CHECK", -0.5, 1]],                # negative fractional: int() -> 0, passed the range check
+    [["CHECK", "1.5", 1]],               # float string form
+    [["CHECK", "1e1", 1]],               # exponent string form
+    [["CHECK", float("inf"), 1]],
+    [["CHECK", float("nan"), 1]],
+])
+def test_check_refuses_non_whole_budgets(tmp_path, probes):
+    """NOVA HOLD on #966: the contract says whole numbers, so a fractional budget is refused, never truncated."""
+    with pytest.raises(ValueError, match="whole number"):
+        game_command({"game": "ft09", "probes": probes}, _seat(tmp_path))
+
+
+def test_check_accepts_integral_numeric_forms(tmp_path):
+    # a JSON number like 4.0 is a whole number; a digit string is too
+    cmd = game_command({"game": "ft09", "probes": [["CHECK", 4.0, "2"]]}, _seat(tmp_path))
+    assert " CHECK:4:2 " in cmd

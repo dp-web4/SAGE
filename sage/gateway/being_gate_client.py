@@ -736,11 +736,24 @@ def _check_spec(probes, stepper: str) -> str:
     if any(isinstance(v, bool) for v in pr[1:]) or len(pr) > 3:
         raise ValueError("game: CHECK takes [\"CHECK\"] or [\"CHECK\", cells, scalars] (whole numbers: how many "
                          "real values to show at a divergence)")
+    def _whole(v):
+        # A whole number is refused-or-kept, never truncated (NOVA HOLD on #966: int(1.5) == 1 silently).
+        # Accepted: an int, an integral finite float (a JSON 4.0), or a plain digit string ("3", "-1").
+        # Refused: fractions (1.5, -0.5), inf/nan, and float/exponent string forms ("1.5", "1e1").
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float):
+            if v == v and v not in (float("inf"), float("-inf")) and v.is_integer():
+                return int(v)
+            raise ValueError
+        if isinstance(v, str):
+            return int(v.strip())  # int() refuses "1.5" and "1e1"
+        raise TypeError
     try:
-        cells = int(pr[1]) if len(pr) > 1 else 3
-        scalars = int(pr[2]) if len(pr) > 2 else 1
+        cells = _whole(pr[1]) if len(pr) > 1 else 3
+        scalars = _whole(pr[2]) if len(pr) > 2 else 1
     except (TypeError, ValueError):
-        raise ValueError("game: CHECK budgets must be whole numbers")
+        raise ValueError("game: CHECK budgets must be whole numbers (1.5 is refused, not rounded)")
     if not (0 <= cells <= GAME_CHECK_CELLS_MAX and 0 <= scalars <= GAME_CHECK_SCALARS_MAX):
         raise ValueError(f"game: CHECK budgets are cells 0-{GAME_CHECK_CELLS_MAX}, scalars "
                          f"0-{GAME_CHECK_SCALARS_MAX}, got {cells}, {scalars}")
