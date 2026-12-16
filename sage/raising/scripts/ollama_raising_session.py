@@ -372,15 +372,13 @@ class OllamaRaisingSession:
 
         latest = sessions[-1]
 
-        # Check for BLOCK/BLOCKER keywords
-        if re.search(r'\b(BLOCK|BLOCKER):', latest, re.IGNORECASE):
-            # Extract the blocker message (everything after BLOCK: or BLOCKER:)
-            match = re.search(r'\*\*(BLOCK|BLOCKER):\*\*\s*(.*?)(?=\n\n|\Z)', latest, re.DOTALL | re.IGNORECASE)
-            if match:
-                blocker_text = match.group(2).strip()
-                return f"Consolidation has set a BLOCK directive:\n\n{blocker_text[:500]}"
-            else:
-                return "Consolidation has set a BLOCK directive. Check raising_log.md for details."
+        # A BLOCK DIRECTIVE IS THE BOLD FORM ONLY, as the resolver above reads it. The bare `\b(BLOCK|BLOCKER):`
+        # matched session prose: "a code block: S-P-R-O-U-T ..." stopped pub's raising from 2026-12-02 (52 refused
+        # runs), and "It produced a JSON block: ..." stopped HUB's from 2026-07-29 (SAGE #934, hub's survey answer).
+        match = re.search(r'\*\*(BLOCK|BLOCKER):\*\*\s*(.*?)(?=\n\n|\Z)', latest, re.DOTALL | re.IGNORECASE)
+        if match:
+            blocker_text = match.group(2).strip()
+            return f"Consolidation has set a BLOCK directive:\n\n{blocker_text[:500]}"
 
         return None
 
