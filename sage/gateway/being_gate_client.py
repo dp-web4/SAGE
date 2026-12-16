@@ -1703,7 +1703,9 @@ def sandbox_prefix(worktree: str) -> str:
         # ungranted path called "UTF-8" and the whole check dies. PYTHONUTF8=1 buys the
         # same UTF-8 filesystem and IO encoding with no dot in it. Third time today that
         # defect has shaped a command; the issue carries the evidence.
-        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        # CI=1: this prefix launches `check`, whose only program is pytest (check_command), with no
+        # terminal. The code under test sees it too. Why cut lines matter: _pytest_ci.
+        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1 --setenv CI 1"
         f" --setenv PATH {interp}/bin:/usr/bin:/bin"
         f" --chdir {shlex.quote(worktree)} "
     )
@@ -2317,8 +2319,46 @@ def sandbox_read_mounts(effector: str, ctx: Optional[dict] = None) -> List[str]:
     return list(dict.fromkeys(m[0] for m in mounts if m[1] != "mask" and m[2] == "ro"))
 
 
+def _pytest_ci(name: str, memory_root: str) -> bool:
+    """Whether a run's box gets CI=1: only when the script itself invokes pytest.
+
+    THE BOX HAS NO TERMINAL, so pytest sizes its output to 80 columns and cuts every
+    "FAILED ... - <message>" summary line to fit, ending it in "...". cbp-being read a line cut as
+    "torc..." as a typo in its own file and "fixed" `torc` -> `torch` on lines that were already
+    right (journal 2026-12-12 17:48..18:35Z; at 01:56Z 12-13 the edit spliced `import torchh`).
+    "torc...\nFAILED" matches 300+ times in its heartbeats. Pytest prints the line whole when CI is
+    set. COLUMNS=200 does too, but it widens every ===== rule: +530..1000 chars of output per run
+    against +300 for CI=1 (the being's own test file, -q and -v).
+
+    ONLY A PYTEST RUN, NOT EVERY RUN (Nova on #982). CI is read by other libraries and by ordinary
+    scripts, so a script that runs no pytest keeps the environment it had. The test is
+    pytest_verdict.invokes_pytest, the one the run verb already uses to say a run carries a pytest
+    report: an import or a string naming pytest is not an invocation. Inside a pytest run CI=1 is
+    visible to the code under test as well (hypothesis takes its "ci" profile: derandomized, no
+    deadline).
+
+    Read only for a script in the home: composing comes before the law rules on the path, so a file
+    elsewhere is not opened here. Not seen, so left as before: a pytest started by a module the script
+    imports. The gate and the dispatcher each compose the line; if the script changes between the two
+    so that this answer does, the lines differ and the run is refused, as for any other difference."""
+    from sage.gateway.pytest_verdict import invokes_pytest
+    home = os.path.realpath(memory_root)
+    p = os.path.realpath(name if os.path.isabs(name) else os.path.join(home, name))
+    if not p.startswith(home + os.sep) or not os.path.isfile(p):
+        return False
+    try:
+        with open(p, "rb") as f:
+            return bool(invokes_pytest(f.read(PYTEST_CI_SCAN_BYTES).decode("utf-8", "replace")))
+    except (OSError, RecursionError):
+        return False
+
+
+#: how much of a script _pytest_ci reads; a longer one that does not parse when cut keeps no CI
+PYTEST_CI_SCAN_BYTES = 1024 * 1024
+
+
 def _run_command_seatbelt(interp: str, stage: str, script: str, worktree: Optional[str],
-                          memory_root: str) -> str:
+                          memory_root: str, ci: bool = False) -> str:
     """The Seatbelt form of a run: the same inputs, environment and worktree rule as the bwrap form.
     The dispatcher runs it with the stage as its working directory (staged copies under their base
     names, as the tool spec says), and <stage>.home -- beside it, so the working directory holds only
@@ -2336,6 +2376,8 @@ def _run_command_seatbelt(interp: str, stage: str, script: str, worktree: Option
     if _wt and (_wt == _home or _wt.startswith(_home + os.sep) or _home.startswith(_wt + os.sep)):
         _wt = ""
     env = [f"HOME={home}", f"TMPDIR={home}", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"]
+    if ci:                                      # a script that invokes pytest (_pytest_ci)
+        env.append("CI=1")
     if _wt:
         env.append(f"PYTHONPATH={_wt}")
     env.append(f"PATH={interp}/bin:/usr/bin:/bin")
@@ -2486,8 +2528,9 @@ def run_command(args: dict, ctx: Optional[dict] = None) -> str:
     interp = os.path.dirname(os.path.dirname(sys.executable))
     stage = run_stage_dir(member, names)
     script = os.path.basename(path)
+    ci = _pytest_ci(path, memory_root)
     if kind == "seatbelt":
-        return _run_command_seatbelt(interp, stage, script, (ctx or {}).get("worktree"), memory_root)
+        return _run_command_seatbelt(interp, stage, script, (ctx or {}).get("worktree"), memory_root, ci)
     # /work IS A SIZE-LIMITED TMPFS (it was a writable bind of the host staging dir with no size
     # bound: an hour of writes there fills the seat's disk, legion-claude on #470), and each
     # staged copy is bound into it WRITABLE. It is a sandbox: the run may change, chmod or rewrite
@@ -2562,6 +2605,7 @@ def run_command(args: dict, ctx: Optional[dict] = None) -> str:
         " --unshare-pid --unshare-net --unshare-ipc --unshare-uts"
         " --new-session --die-with-parent"
         " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        f"{' --setenv CI 1' if ci else ''}"     # a script that invokes pytest (_pytest_ci)
         f"{wt_env}"
         f" --setenv PATH {interp}/bin:/usr/bin:/bin"
         f" --chdir /work {interp}/bin/python3 /work/{script}"
