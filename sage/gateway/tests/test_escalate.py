@@ -1,5 +1,5 @@
 """Hermetic tests for refusal routing: classification, scope-path derivation, the note's protocol."""
-import os, sys, tempfile
+import json, os, sys, tempfile
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from sage.gateway.being_gate_client import BeingIntent, GatewayVerdict, ResultEnvelope  # noqa: E402
 from sage.gateway import escalate as e  # noqa: E402
@@ -33,6 +33,115 @@ def test_note_carries_verdict_and_arbiter_protocol(monkeypatch=None):
     p = e.write_note("b", BeingIntent("memory_write", {"path": "/o/f.md"}), _ref("mrh.path", "outside"), "scope", {"scope_request": {"request_id": "scope-1"}})
     t = open(p).read()
     assert "mrh.path" in t and "scope-1" in t and "Arbiter protocol" in t and "STANDING" in t
+
+def test_the_note_says_where_the_call_pointed_and_never_what_it_would_have_written():
+    # The note is committed and pushed; a being's journal, todo and notes stay on its machine (dp, 2026-12-16).
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    calls = [
+        ("memory_write", {"path": "journal.md", "content": secret}, ["journal.md"]),
+        ("memory_edit", {"path": "scratch/a.py", "start_line": "58", "end_line": "61", "old": secret, "new": secret,
+                         "why": secret}, ["scratch/a.py", "58", "61"]),
+        ("memory_read", {"path": "todo.md", "find": secret}, ["todo.md"]),
+        ("remember", {"content": secret, "tags": [secret]}, []),
+        ("settle", {"question": secret, "answer": secret}, []),
+        ("skill", {"name": secret, "body": secret}, []),
+        ("retire_note", {"path": "todo.md", "reason": secret}, ["todo.md"]),
+        ("recall", {"query": secret, "top_k": "5"}, ["5"]),
+        ("say", {"to": "seat", "text": secret}, ["seat"]),
+        ("memory_write", {"path": "todo.md", "an_argument_added_next_year": secret}, ["todo.md"]),
+    ]
+    for kind, rule in (("society", "society.unreachable"), ("society", "society.unsafe"), ("scope", "mrh.path")):
+        for eff, args, shown in calls:
+            t = open(e.write_note("b", BeingIntent(eff, args), _ref(rule, "x"), kind, {})).read()
+            assert secret not in t, (kind, eff)
+            assert f"<{len(secret)} chars" in t, (kind, eff)      # withheld, and said to be
+            intent = [l for l in t.splitlines() if l.startswith("**intent**")][0]
+            assert all(x in intent for x in shown), (kind, eff, intent)
+
+
+def test_an_argument_is_shown_only_on_the_tool_it_locates_something_for():
+    # kimi, SAGE #1012: one list for every tool let a memory_write carry private text out in `context`.
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    every_name = sorted({a for shown in e._NOTE_ARGS.values() for a in shown})
+    for eff in sorted(set(e._REGISTRY) | set(e._NOTE_ARGS)):
+        shown = e._NOTE_ARGS.get(eff, {})
+        args = {a: secret for a in every_name if shown.get(a) != "said"}
+        t = open(e.write_note("b", BeingIntent(eff, args), _ref("society.unreachable", "x"), "society", {})).read()
+        assert secret not in t, eff
+        assert t.count(f"<{len(secret)} chars") >= 10, eff
+
+
+def test_a_listed_argument_with_the_wrong_shape_is_withheld():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    for eff, args in (("search", {"pattern": "x", "context": secret, "names": [secret], "n": {"a": secret}}),
+                      ("search", {"pattern": [secret]}),
+                      ("request_scope", {"path": "/o/d", "reason": {"why": secret}}),
+                      ("memory_read", {"path": [secret], "start_line": secret}),
+                      ("memory_write", {"path": "journal.md\n" + secret}),
+                      ("memory_write", {secret: "x"})):
+        t = open(e.write_note("b", BeingIntent(eff, args), _ref("mrh.path", "outside"), "scope", {})).read()
+        assert secret not in t, (eff, list(args))
+
+
+def test_the_verdict_line_never_copies_the_gates_sentence():
+    # kimi, SAGE #1012, second review: the deny quotes the RESOLVED target, so neither a short path nor a
+    # `../` one is found by looking for the argument's own spelling.
+    e.NOTE_DIR = tempfile.mkdtemp()
+    for path, reason, private in (
+            ("my diary", "'write_note' -> /home/b/my diary is outside your granted scope", "my diary"),
+            ("../my private diary", "'write_note' targets '/home/my private diary' outside", "my private diary"),
+            ("a b", "'a b' is not granted", "a b' is"),
+            ("journal.md", "ValueError: MADE-UP PRIVATE LINE", "PRIVATE"),
+            ("journal.md", "does not exist; did you mean /home/b/notes/made-up-name.md", "made-up-name")):
+        for kind, rule in (("scope", "mrh.path"), ("society", "society.unsafe"), ("society", "society.no_verdict")):
+            t = open(e.write_note("b", BeingIntent("memory_write", {"path": path}), _ref(rule, reason), kind, {})).read()
+            assert private not in t, (path, rule)
+            assert f"{rule} — reason: {len(reason)} chars, not copied here" in t, (path, rule)
+        # no verdict object: the line falls back to env.error, which is the same sentence
+        env = ResultEnvelope(ok=False, refused=True, error=reason, verdict=None)
+        assert private not in open(e.write_note("b", BeingIntent("memory_write", {"path": path}), env, "scope", {})).read()
+
+
+def test_the_verdict_line_keeps_the_escalation_id_and_the_no_verdict_cause():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    i = BeingIntent("memory_write", {"path": "journal.md"})
+    for said, shown in (("filed as esc-abc123def for x", "esc-abc123def"),
+                        ("refused; escalation_id: b8228e52 for x", "b8228e52")):
+        t = open(e.write_note("b", i, _ref("gate.escalated", said), "governance", {})).read()
+        assert shown in t and "for x" not in t
+    t = open(e.write_note("b", i, _ref("society.no_verdict", "no usable decision (x; cause=timeout)."), "society", {})).read()
+    assert "cause=timeout" in t
+
+
+def test_the_routing_line_withholds_the_daemons_sentences():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    i = BeingIntent("memory_write", {"path": "my diary"})
+    for req in ({"error": "cannot file /home/my diary"},
+                {"request_id": None, "status": "exact_grant", "root": "/home/my diary", "needs": "operator: x"},
+                {"request_id": "scope-1", "a_field_added_next_year": "my diary"}):
+        t = open(e.write_note("b", i, _ref("mrh.path", "x"), "scope", {"scope_request": req, "other": "my diary"})).read()
+        assert "my diary" not in t, req
+    t = open(e.write_note("b", i, _ref("mrh.path", "x"), "scope",
+                          {"scope_request": {"request_id": "scope-1", "status": "pending",
+                                             "expires_at": "2026-12-18T05:56:32+00:00"}})).read()
+    assert "scope-1" in t and "pending" in t and "2026-12-18T05:56:32+00:00" in t
+
+
+def test_every_listed_tool_exists():
+    assert not set(e._NOTE_ARGS) - set(e._REGISTRY)
+
+
+def test_the_note_keeps_what_the_arbiter_rules_on():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    for eff, args in (("request_scope", {"path": "/o/d", "reason": "to read the build log"}),
+                      ("request_run", {"path": "scratch/a.py", "why": "to see the loss"}),
+                      ("search", {"path": "/o/d", "pattern": "def main", "n": 5})):
+        t = open(e.write_note("b", BeingIntent(eff, args), _ref("mrh.path", "outside"), "scope", {})).read()
+        assert all(json.dumps(v) in t for v in args.values()), (eff, t)
+
 
 def test_a_referee_that_never_answered_is_not_noted_as_a_law_verdict():
     # cbp-being 2026-09-29: a memory_edit refused society.no_verdict (daemon timeout) reached the seat as

@@ -112,8 +112,8 @@ def test_the_answer_turn_is_told_what_it_can_do_and_that_it_has_no_internet():
     from sage.gateway import toolset as ts
     line = hb.abilities_line(ts.unavailable({"inventory": {"verbs": ["camera", "gaze", "speak"]}}, "/tmp/wt", {}))
     assert "look through your eyes" in line and "ask a sibling" in line
-    assert ("search the code repository checked out on this seat, or with none a folder you hold "
-            "a grant for outside your home (not your home)") in line
+    assert ("search your home, folders you hold a grant for, and the code repository checked out "
+            "on this seat if there is one") in line
     for plumbing in ("tool", "say", "peer_ask", "camera"):
         assert plumbing not in line, f"harness word {plumbing!r} in the being's facts (LEGIBILITY 1.14)"
     # web_search is canonical (SAGE #335): the being is told it can search the web, and NOT that it has no internet

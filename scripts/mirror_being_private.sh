@@ -11,7 +11,7 @@
 # recovery possible, so it goes — split by DAY (so a 3-hourly commit rewrites only today, ~3 MB, not the whole log), because GitHub refuses files over 100 MB and the
 # whole log crosses that within weeks.
 #
-# Exit 0 = mirrored AND pushed AND counts agree. Anything else says why on stderr.
+# Exit 0 = mirrored AND pushed AND the check below holds. Anything else says why on stderr.
 #
 # Written by legion-claude on legion/mission-artifact (2026-09-19/20). Landed on main for the fleet
 # with ONE change: the four settings below are REQUIRED, with no defaults. The original defaulted to
@@ -45,26 +45,56 @@ DEST="$PC/beings/$BEING"
 [ -d "$PC/.git" ] || die "no private-context checkout at $PC"
 mkdir -p "$DEST/heartbeats"
 
+# THE HOME IS LIVE: the being writes beats, rows and files while this runs, so one count taken after the
+# copy disagrees with the mirror whenever something moved in between (5 of 13 cbp runs, 12-11 to 12-15:
+# three on files, one on beats, one on conversation rows). So the home is listed and counted BEFORE the
+# copy and again AFTER it, and the mirror is held to what was true at both ends. See the check below.
+CHECK="$(mktemp -d)" || die "mktemp"
+trap 'rm -rf "$CHECK"' EXIT
+# Every file the mirror should hold, under the name it has there (two kinds are published gzipped). The
+# three logs that are split (heartbeats, conversations, the partial) are counted by row instead.
+home_files(){
+  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*') \
+    | sed -e 's#^\./membot\.log$#&.gz#' -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' -e 's#/experience_buffer\.json$#&.gz#' | LC_ALL=C sort
+}
+# BSD `wc -l` (macOS) pads its count with spaces (McNugget, 2026-09-20), hence the $(( )) at each use.
+home_beats(){ wc -l < "$INSTANCE/heartbeats.jsonl" 2>/dev/null || echo 0; }
+# Conversation rows: non-blank lines, as the split counts them.
+home_rows(){ cat "$INSTANCE"/conversations/*.jsonl 2>/dev/null | grep -cv '^[[:space:]]*$'; }
+# Partial rows: complete lines, as the split takes them.
+home_partial(){ wc -l 2>/dev/null < "$INSTANCE/heartbeat.partial.jsonl" || echo 0; }
+home_files > "$CHECK/before"; b0=$(home_beats); b0=$((b0)); c0=$(home_rows); c0=$((c0)); p0=$(home_partial); p0=$((p0))
+
 # --delete-excluded removes a file the mirror copied BEFORE it became excluded (the by-hand
 # cleanup the atp_shadow trap needed, measured on Sprout 2026-09-22). It would also wipe
 # heartbeats/, which is mirror-only — that is why it was not here already (Legion, 09-20). The
 # filter protects that one directory. Legion measured this on #168: stale file removed by the
 # mirror itself, heartbeats/ survives, run reports "no change".
+#
+# scratch/elided is not copied (dp, 2026-12-15): it is the tool loop's own 24-hour cache of long tool
+# results (COMPACT_SPILL_DIR in being_tool_loop.py). The loop prunes it, so its files can vanish mid-copy and
+# fail the count below. The rest of scratch/ is the being's work and is still copied.
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
-  --filter="protect heartbeat.partial.jsonl.gz" \
+  --filter="protect /heartbeat.partial/" --filter="protect /heartbeat.partial.jsonl.gz" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
   --filter="protect /membot.log.gz" --exclude '/membot.log' \
   --filter="protect *.own-index.jsonl.gz" --exclude '*.own-index.jsonl' \
+  --filter="protect experience_buffer.json.gz" --exclude 'experience_buffer.json' \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
-  --exclude 'atp_shadow.jsonl*' --exclude 'heartbeat.partial.jsonl' \
+  --exclude 'atp_shadow.jsonl*' --exclude '/heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
-  "$INSTANCE/" "$DEST/" || die "rsync"
+  --exclude '/scratch/elided/' \
+  "$INSTANCE/" "$DEST/"
+rc=$?
+# 24 = a file in rsync's list was gone before it was copied, and nothing else went wrong. On a live home
+# that is the being's own pruning; a file that is still there and did not arrive fails the check below.
+[ "$rc" = 0 ] || [ "$rc" = 24 ] || die "rsync ($rc)"
 mkdir -p "$DEST/heartbeats"   # excluded above, so --delete leaves it alone
 
 # A graft's own-index (grafts/<name>.vN.own-index.jsonl) is written once a night and never changed after,
 # and each is larger than the last: Sprout's crossed 9 MiB at v82 (2026-11-29) and every mirror run failed
 # at the size guard from then on, so nothing of the being's record was mirrored. They go gzipped, like
-# the partial below: text of this kind shrinks several-fold. One .gz per source, so the counts still agree.
+# membot.log below: text of this kind shrinks several-fold. One .gz per source, so the counts still agree.
 if [ -d "$INSTANCE/grafts" ]; then
   mkdir -p "$DEST/grafts"
   for src in "$INSTANCE"/grafts/*.own-index.jsonl; do
@@ -87,42 +117,65 @@ for gz in "$DEST"/grafts/*.own-index.jsonl.gz; do
   [ -f "$INSTANCE/grafts/$(basename "$gz" .gz)" ] || rm -f "$gz"
 done
 
-# heartbeat.partial.jsonl (heartbeat.py: one row per generate, kept so a beat killed by the unit
-# timeout still leaves its trace) is APPEND-ONLY and nothing rotates it. Legion's crossed the 9MB
-# guard below on 2026-10-21 (9.54MB, 30,877 rows since 09-05) and every mirror run failed from
-# 06:27 on; sprout-being's was 7.0MB the same day. It goes gzipped: 9.54MB -> 0.67MB. `-n` keeps
-# the bytes identical when the file has not grown, so an idle run still reports "no change".
+# heartbeat.partial.jsonl -> heartbeat.partial/YYYY-MM-DD.jsonl.gz. heartbeat.py appends one row per
+# generate, so a beat killed by the unit timeout still leaves its trace; nothing rotates it. It went as one
+# .gz (Legion's crossed the 9 MB guard on 2026-10-21), but git stores a changed .gz whole, so every run
+# added the entire history again: 84 MB of private-context in the week to 2026-12-15, the largest single
+# cause of its growth (cbp-supervisor). Split by day, a run adds today's rows only.
 #
-# A FAILED COMPRESSOR MUST NOT PUBLISH A CUT FILE (NOVA HOLD at 012ae47c). Writing straight to the
-# published name meant a killed or ENOSPC gzip left a truncated .gz in the mirror, ready for the
-# commit below. So it compresses to a temp in the same directory, verifies it with `gzip -t`, and
-# only then renames it over the published copy (rename within one directory is atomic). On any
-# failure the temp is removed and the previous copy is left exactly as it was; rsync protects that
-# copy above, because --delete would otherwise remove it every run before this step rewrote it.
-# A leftover temp from a killed run is *.tmp, which the rsync above already deletes. The source
-# gone means the copy goes too, so the file counts below still agree.
-PARTIAL_GZ="$DEST/heartbeat.partial.jsonl.gz"
-if [ -f "$INSTANCE/heartbeat.partial.jsonl" ]; then
-  partial_tmp="$DEST/.heartbeat.partial.jsonl.gz.tmp"
-  if gzip -9 -n -c "$INSTANCE/heartbeat.partial.jsonl" > "$partial_tmp" && gzip -t "$partial_tmp" 2>/dev/null; then
-    if cmp -s "$partial_tmp" "$PARTIAL_GZ"; then
-      rm -f "$partial_tmp"
-    else
-      mv -f "$partial_tmp" "$PARTIAL_GZ" || { rm -f "$partial_tmp"; die "partial publish"; }
-    fi
-  else
-    rm -f "$partial_tmp"
-    die "partial gzip failed; the previous heartbeat.partial.jsonl.gz is unchanged"
-  fi
-else
-  rm -f "$PARTIAL_GZ"
-fi
+# Rows are copied byte for byte, in the log's order within each day; `gzip -dc *.jsonl.gz` gives the log
+# back (only a row appended late, after a later day's, moves). A row with no usable `ts` (a torn line)
+# stays with the row before it, where it shows which beat was cut. A day already
+# published with the same rows is not touched, whatever wrote its gzip. A day that did change is written to
+# a temp and renamed, so a failed write never leaves a cut file under a published name (NOVA HOLD at
+# 012ae47c). A day no longer in the source (the log was rotated or removed) goes from the mirror too.
+python3 - "$INSTANCE/heartbeat.partial.jsonl" "$DEST/heartbeat.partial" <<'PY' || die "partial split"
+import sys, os, re, json, gzip, zlib
+src, out = sys.argv[1], sys.argv[2]
+DAY = re.compile(r"\d{4}-\d\d-\d\d")
+days = {}; day = "undated"; rows = written = 0
+if os.path.exists(src):
+    with open(src, "rb") as f:
+        for line in f:
+            if not line.endswith(b"\n"): break   # still being written; the next run takes it whole
+            try:
+                m = DAY.match(str(json.loads(line)["ts"]))
+            except (ValueError, TypeError, KeyError):
+                m = None
+            if m: day = m.group()
+            days.setdefault(day, []).append(line); rows += 1
+def published(p):
+    try:
+        with gzip.open(p, "rb") as f: return f.read()
+    except (OSError, EOFError, zlib.error):   # absent or damaged: write it
+        return None
+os.makedirs(out, exist_ok=True)
+for day, lines in days.items():
+    p = os.path.join(out, f"{day}.jsonl.gz"); raw = b"".join(lines)
+    if published(p) == raw: continue
+    tmp = p + ".tmp"
+    try:
+        with open(tmp, "wb") as f: f.write(gzip.compress(raw, 9, mtime=0))
+        os.replace(tmp, p)
+    except OSError:
+        if os.path.exists(tmp): os.remove(tmp)
+        raise
+    written += 1
+for f in os.listdir(out):
+    if f.endswith(".tmp") or (f.endswith(".jsonl.gz") and f[:-len(".jsonl.gz")] not in days):
+        os.remove(os.path.join(out, f))
+print(f"partial: {rows} rows in {len(days)} day file(s), {written} written")
+PY
+# The single .gz that earlier versions published. rsync keeps it (above) until the days have replaced it.
+[ -e "$INSTANCE/heartbeat.partial.jsonl.gz" ] || rm -f "$DEST/heartbeat.partial.jsonl.gz"
 
 # membot.log: the being's memory server's own stdout (warnings, progress bars, search traces), written
 # by the host's membot launcher into the home and never rotated. cbp-being's reached 17.8 MB (2.1 MB
 # gzipped) and was the second file holding the mirror at the guard once the conversations were split
 # (SAGE#934). Kept, not excluded like heartbeat.log, because it is the only trace of what the memory
-# server did; published gzipped by the same temp, verify, rename steps as the partial above.
+# server did; published gzipped by way of a temp: compress, verify with `gzip -t`, then
+# rename, so a killed or ENOSPC gzip never leaves a cut file under the published name. `-n` keeps an
+# unchanged log byte-identical.
 MEMBOT_GZ="$DEST/membot.log.gz"
 if [ -f "$INSTANCE/membot.log" ]; then
   membot_tmp="$DEST/.membot.log.gz.tmp"
@@ -139,6 +192,31 @@ if [ -f "$INSTANCE/membot.log" ]; then
 else
   rm -f "$MEMBOT_GZ"
 fi
+
+# experience_buffer.json (the home's own and each copy under snapshots/): the being's experience buffer,
+# one JSON document rewritten as it grows. Sprout's passed 9 MB on 2026-12-15 (9.5 MB; 2.0 MB gzipped)
+# and every mirror run failed at the size guard from then on, so none of the being's record was mirrored
+# after 12-14 22:25. Published gzipped wherever it sits, the same way as membot.log above. A .gz whose
+# source is gone goes too.
+while IFS= read -r -d '' src; do
+  eb_gz="$DEST/${src#"$INSTANCE"/}.gz"
+  eb_tmp="$(dirname "$eb_gz")/.experience_buffer.json.gz.tmp"
+  mkdir -p "$(dirname "$eb_gz")" || die "mkdir for $eb_gz"
+  if gzip -9 -n -c "$src" > "$eb_tmp" && gzip -t "$eb_tmp" 2>/dev/null; then
+    if cmp -s "$eb_tmp" "$eb_gz"; then
+      rm -f "$eb_tmp"
+    else
+      mv -f "$eb_tmp" "$eb_gz" || { rm -f "$eb_tmp"; die "experience_buffer publish: $eb_gz"; }
+    fi
+  else
+    rm -f "$eb_tmp"
+    die "experience_buffer gzip failed: $src; the previous .gz is unchanged"
+  fi
+done < <(find -H "$INSTANCE" -name experience_buffer.json -type f ! -path '*/scratch/elided/*' ! -path '*/__pycache__/*' -print0)
+while IFS= read -r -d '' eb_gz; do
+  rel="${eb_gz#"$DEST"/}"
+  [ -f "$INSTANCE/${rel%.gz}" ] || rm -f "$eb_gz"
+done < <(find "$DEST" -name experience_buffer.json.gz -type f -print0)
 
 # heartbeats.jsonl -> heartbeats/YYYY-MM-DD.jsonl.gz ; only days whose content changed are rewritten
 python3 - "$INSTANCE/heartbeats.jsonl" "$DEST/heartbeats" <<'PY' || die "heartbeat split"
@@ -165,6 +243,9 @@ def _elide(v, counter):
 months = collections.OrderedDict(); n = 0; elided_rows = 0
 for line in open(src, encoding="utf-8", errors="replace"):
     if not line.strip(): continue
+    # A last line with no newline is a beat still being written. The next run takes it whole. Taken now
+    # it would go to an `unparsed` day file that nothing removes, one beat too many on every later run.
+    if not line.endswith("\n"): break
     n += 1
     try:
         d = json.loads(line); m = str(d.get("ts") or "")[:10] or "undated"
@@ -261,31 +342,38 @@ print(f"conversations: {rows} rows from {len(sources)} conversation(s) in {files
       + (f"; {elided_rows} oversized row(s) elided" if elided_rows else ""))
 PY
 
-# counts: what the being has vs what the mirror holds (the two known exclusions aside)
-src_n=$(cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' | wc -l)
-dst_n=$(cd "$DEST" && find . -type f ! -path './heartbeats/*' ! -path './conversations/*/*' | wc -l)
-# BSD `wc -l` (macOS) pads its count with spaces, and the `|| echo 0` arm below does not, so a
-# being with no heartbeats.jsonl failed here as "0 vs        0" (McNugget, 2026-09-20). Compare numbers.
-src_n=$((src_n)); dst_n=$((dst_n))
-[ "$src_n" = "$dst_n" ] || die "count mismatch: instance $src_n vs mirror $dst_n"
-src_b=$(wc -l < "$INSTANCE/heartbeats.jsonl" 2>/dev/null || echo 0)
+# The check: what the home held before and after the copy vs what the mirror holds.
+home_files > "$CHECK/after"; b1=$(home_beats); b1=$((b1)); c1=$(home_rows); c1=$((c1)); p1=$(home_partial); p1=$((p1))
+(cd "$DEST" && find . -type f ! -path './heartbeats/*' ! -path './conversations/*/*' ! -path './heartbeat.partial/*') | LC_ALL=C sort > "$CHECK/mirror"
+export LC_ALL=C   # comm needs the order the lists were sorted in
+# 1. A file that was there at both ends was there throughout: it must be in the mirror. One that came or
+#    went in between may be in the mirror or not, and the next run settles it.
+{ [ -s "$CHECK/before" ] && [ -s "$CHECK/after" ]; } || die "the instance listed no files, so there is nothing to check the mirror against"
+comm -12 "$CHECK/before" "$CHECK/after" | comm -23 - "$CHECK/mirror" > "$CHECK/missing"
+[ ! -s "$CHECK/missing" ] || die "$(($(wc -l < "$CHECK/missing"))) file(s) of the instance are not in the mirror, first: $(head -1 "$CHECK/missing")"
+# 2. A mirror file in neither list is one that came and went during the copy, unless the home still has it:
+#    then it is a file this script must not copy (identity.sealed*, the logs), and that is never published.
+cat "$CHECK/before" "$CHECK/after" | sort -u | comm -13 - "$CHECK/mirror" > "$CHECK/extra"
+while IFS= read -r f; do
+  [ ! -e "$INSTANCE/$f" ] || die "the mirror holds a file it must not: $f"
+done < "$CHECK/extra"
+# 3. Beats, conversation rows and partial rows are append-only, so the mirror's count lies between the two.
 # `gzip -dc`, not `zcat`: macOS zcat only opens .Z and reports 0 beats for every .gz day file.
-dst_b=$(gzip -dc "$DEST"/heartbeats/*.jsonl.gz 2>/dev/null | wc -l)
-src_b=$((src_b)); dst_b=$((dst_b))
-[ "$src_b" = "$dst_b" ] || die "beat count mismatch: $src_b vs $dst_b"
-# Conversation rows: the being's (non-blank lines, as the split counts them) vs the month files'.
-src_c=$(cat "$INSTANCE"/conversations/*.jsonl 2>/dev/null | grep -cv '^[[:space:]]*$')
-dst_c=$(gzip -dc "$DEST"/conversations/*/*.jsonl.gz 2>/dev/null | grep -cv '^[[:space:]]*$')
-src_c=$((src_c)); dst_c=$((dst_c))
-[ "$src_c" = "$dst_c" ] || die "conversation row count mismatch: $src_c vs $dst_c"
+dst_n=$(wc -l < "$CHECK/mirror"); dst_n=$((dst_n))
+dst_b=$(gzip -dc "$DEST"/heartbeats/*.jsonl.gz 2>/dev/null | wc -l); dst_b=$((dst_b))
+{ [ "$b0" -le "$dst_b" ] && [ "$dst_b" -le "$b1" ]; } || die "beat count mismatch: $b0 before, $b1 after, mirror $dst_b"
+dst_c=$(gzip -dc "$DEST"/conversations/*/*.jsonl.gz 2>/dev/null | grep -cv '^[[:space:]]*$'); dst_c=$((dst_c))
+{ [ "$c0" -le "$dst_c" ] && [ "$dst_c" -le "$c1" ]; } || die "conversation row count mismatch: $c0 before, $c1 after, mirror $dst_c"
+dst_p=$(gzip -dc "$DEST"/heartbeat.partial/*.jsonl.gz 2>/dev/null | wc -l); dst_p=$((dst_p))
+{ [ "$p0" -le "$dst_p" ] && [ "$dst_p" -le "$p1" ]; } || die "partial row count mismatch: $p0 before, $p1 after, mirror $dst_p"
 big=$(find "$DEST" -type f -size +9M | head -1); [ -z "$big" ] || die "file over 9MB would be refused by private-context's pre-commit size guard: $big"
 
 cd "$PC" || die "cd"
 git add -A "beings/$BEING" || die "git add"
-if git diff --cached --quiet; then say "no change ($src_n files, $src_b beats)"; exit 0; fi
-git commit -q -m "mirror($BEING): $src_n files, $src_b beats
+if git diff --cached --quiet; then say "no change ($dst_n files, $dst_b beats)"; exit 0; fi
+git commit -q -m "mirror($BEING): $dst_n files, $dst_b beats
 
 Seat: $SEAT" || die "commit"
 git pull -q --rebase --autostash || die "pull --rebase"
 git push -q || die "push"
-say "mirrored + pushed: $src_n files, $src_b beats -> beings/$BEING @ $(git rev-parse --short HEAD)"
+say "mirrored + pushed: $dst_n files, $dst_b beats -> beings/$BEING @ $(git rev-parse --short HEAD)"

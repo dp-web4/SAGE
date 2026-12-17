@@ -2985,6 +2985,50 @@ class HestiaF1aDispatcher:
     # 13.4k tokens of a 24.5k window: a query searches, an idx reads one result in full.
     _PASSAGE_MAX = 6000
 
+    # MEMBOT'S COVERAGE LINE (Waving Cat, 2026-12-05, answering dp's 12-03 ask). Every search
+    # reply may open with one machine-readable line, the prose unchanged beneath it:
+    #   MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"x",
+    #                "searched":4213,"returned":3,"ms":41,"results":[{"id":912,...}]}
+    # `status` is an enum (ok, no_match, no_visible_match, not_mounted, empty_cart, bad_query,
+    # busy, error, and since 12-06 stale_mount); `looked: false` means NOTHING WAS SEARCHED;
+    # `searched: null` means "looked, cannot say how many", never 0.
+    # Two reasons to read it here rather than pass it on:
+    # recall pastes the reply into the being's context verbatim, so the being would read a
+    # line of JSON; and it is the first reply shape that says "didn't look" as a field instead
+    # of a sentence we have to recognise (9-08: an unnoticed mount failure lost 223 memories).
+    # A reply without the line (an older membot) is returned unchanged.
+    _MEMBOT_META = "MEMBOT-META"
+    #: looked:true statuses that mean the whole mounted cartridge was searched as it is on disk.
+    _MEMBOT_CLEAN = frozenset({"ok", "no_match", "no_visible_match"})
+
+    @classmethod
+    def _split_membot_meta(cls, reply: str):
+        """(meta, the reply without its MEMBOT-META line, unreadable). raw_decode, not one line:
+        the JSON may be wrapped.
+
+        NO LINE IS NOT A LINE THAT CANNOT BE READ (Nova on #963). An older membot sends none:
+        (None, reply, False), and its prose is shown as it always was. A line that is there and
+        does not say what was covered -- broken JSON, not an object, no true/false `looked`, no
+        `status` -- is unreadable=True: it may have said that nothing was searched, so what
+        follows must not be shown as a plain result. The line is stripped either way, since it
+        is never memory content."""
+        text = (reply or "").lstrip()
+        if not text.startswith(cls._MEMBOT_META):
+            return None, reply or "", False
+        start = len(cls._MEMBOT_META)
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        try:
+            meta, end = json.JSONDecoder().raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return None, text.partition("\n")[2].lstrip("\r\n"), True
+        rest = text[end:].lstrip("\r\n")
+        if not isinstance(meta, dict):
+            return None, rest, True
+        status = meta.get("status")
+        readable = isinstance(meta.get("looked"), bool) and isinstance(status, str) and bool(status)
+        return meta, rest, not readable
+
     def _do_recall(self, intent: BeingIntent) -> ResultEnvelope:
         raw_idx = intent.args.get("idx", intent.args.get("index"))
         if raw_idx is not None and str(raw_idx).strip():
@@ -3009,16 +3053,54 @@ class HestiaF1aDispatcher:
         except Exception as e:                      # never let the home search take recall down
             home = f"(home search failed: {type(e).__name__})"
         try:
-            lt = self._membot_call("memory_search", {"query": q, "top_k": max(1, min(k, 20))})
-            if self._NOT_MOUNTED in lt:
+            meta, lt, unreadable = self._split_membot_meta(
+                self._membot_call("memory_search", {"query": q, "top_k": max(1, min(k, 20))}))
+            status = str((meta or {}).get("status") or "")
+            if status == "not_mounted" or self._NOT_MOUNTED in lt:
                 # "no cartridge" is not "nothing remembered": reporting this as an empty
                 # result would teach the being its past is gone when the store is merely
                 # unreachable. Say it was not searched, and say it in the answer text,
                 # since home_recall may still have matched and carried ok=True.
                 lt = ("(long-term memory NOT searched: membot has no cartridge mounted for "
                       f"{self.membot_cartridge!r}. This is not an empty past.)")
+            elif meta is not None and meta.get("looked") is False:
+                # Membot says in a field that it did not look (empty_cart, bad_query, busy,
+                # error). Same rule as above: not searched is never an empty past.
+                why = {"busy": "membot was busy; this is temporary, so recall again",
+                       "empty_cart": "the cartridge holds nothing searchable yet",
+                       "bad_query": "membot refused the query before searching"}.get(
+                           status, f"membot answered {status or 'without a status'}")
+                note = str(meta.get("note") or "").strip()
+                lt = (f"(long-term memory NOT searched: {why}"
+                      + (f" ({note[:160]})" if note else "") + ". This is not an empty past.)")
+            elif unreadable:
+                # The line that says what was searched is there and cannot be read. It is not known
+                # whether membot looked, so neither the prose nor its absence is a plain answer.
+                lt = ("From long-term memory (the line saying what was searched could not be read, so "
+                      "it is not known whether all of it, or any of it, was searched. Finding nothing "
+                      "here is not an empty past):\n" + (lt.strip() or "(no text came with it)"))
+            elif (lt and lt.strip()) or (meta is not None and status not in self._MEMBOT_CLEAN):
+                searched = (meta or {}).get("searched")
+                head = ("From long-term memory "
+                        f"({searched} memories searched):" if isinstance(searched, int)
+                        and not isinstance(searched, bool) else "From long-term memory:")
+                # LOOKED IS NECESSARY, NOT SUFFICIENT (Waving Cat, 12-06). `stale_mount` carries
+                # looked:true: it searched, but the mounted view is behind the file on disk
+                # (another process, a sync, a second seat wrote it), so the answer may be
+                # incomplete. Only the statuses that mean "a full search" read as clean; any
+                # other looked:true status, including ones added after this was written, is
+                # shown with a caveat rather than as the whole of what is remembered. Not
+                # remounted here: a remount reloads from disk and would drop unsaved stores.
+                if meta is not None and status not in self._MEMBOT_CLEAN:
+                    if status == "stale_mount":
+                        why = ("searched, but this view of long-term memory is behind what is on "
+                               "disk, so newer memories may be missing")
+                    else:
+                        why = f"membot answered {status or 'without a status'}, so this may be incomplete"
+                    head = head[:-1] + f" ({why}):"
+                lt = head + "\n" + (lt if lt.strip() else "(nothing matched)")
             else:
-                lt = "From long-term memory:\n" + lt if lt and lt.strip() else ""
+                lt = ""
         except Exception as e:
             lt = f"(long-term memory unreachable: {type(e).__name__})"
             if not home:
@@ -3310,6 +3392,67 @@ class HestiaF1aDispatcher:
     #: An earlier subject this often asked about, with nothing settled on it, gets one line naming settle.
     SUBJECT_SETTLE_HINT_AT = 5
 
+    #: A path-shaped word, and the endings that make its last part a script file. A backup or copy
+    #: (`plot.py.bak`, `plot.py.old`, `plot.py~`) is a script file too, and a different one from `plot.py`.
+    _PATH_WORD = re.compile(r"[\w.~+/-]+")
+    _SCRIPT_FILE = re.compile(r".+\.(?:py|sh|ipynb)(?:\.[\w-]+)*~?")
+
+    @classmethod
+    def _scripts_named(cls, text: str) -> list:
+        """The script files a text names, each as the path it gives ('plot.py', 'scratch/plot.py',
+        '/home/x/plot.py'), whole: never a prefix of a longer name."""
+        found = []
+        for word in cls._PATH_WORD.findall(text):
+            word = word.rstrip(".-/")                          # a sentence's full stop, a dash after the name
+            parts, cur = word.split("/"), []
+            for part in parts:                                 # "a.py/b.py" names two files, not a path
+                cur.append(part)
+                if cls._SCRIPT_FILE.fullmatch(part):
+                    found.append("/".join(cur))
+                    cur = []
+        return found
+
+    def _settled_script_match(self, entry: dict, rel: str) -> str:
+        """How a settled entry's script names bear on the requested script: 'same' (it names this file by
+        its path), 'name_only' (it gives the bare file name, or too little of a path to tell), 'other' (it
+        names scripts and none can be this one), '' (it names no script).
+
+        cbp 2026-12-06 (heartbeat 10:20:31Z, seq 20043/20045): the only entry the ranker attached to a
+        request_run of xor-2d-visualization.py was s986, a success settled about xor-3d-visualization.py
+        ("runs successfully ... png (140043 bytes)"). The beat read the pending receipt, wrote a "complete
+        and running" note for the 2D file citing "140043 bytes", and said it ran, while the real run (seq
+        20044) exited 1.
+
+        A FILE NAME IS NOT A FILE (Nova on #964): `other/plot.py` is not `scratch/plot.py`, and
+        `plot.py.bak` is not `plot.py`. A relative path is read as home-relative, as the being's tools
+        read one; a longer one (from a checkout's root, say) matches when it ends in the whole of `rel`."""
+        root = os.path.realpath(self.memory_root)
+        asked = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(root, rel))
+        # the file's own name is kept: a link is asked for, and settled about, by the link's name
+        want = os.path.join(os.path.realpath(os.path.dirname(asked)), os.path.basename(asked))
+        want_rel = os.path.relpath(want, root) if want.startswith(root + os.sep) else want
+        name, found = os.path.basename(want), ""
+        text = f"{entry.get('question', '')} {entry.get('answer', '')} {entry.get('evidence', '')}"
+        for said in self._scripts_named(text):
+            path = os.path.normpath(os.path.expanduser(said))
+            if os.path.basename(path) != name:
+                kind = "other"
+            elif os.path.isabs(path):
+                kind = "same" if os.path.realpath(path) == os.path.realpath(want) else "other"
+            elif os.sep not in path:
+                kind = "name_only"
+            elif path == want_rel or (os.sep in want_rel and want.endswith(os.sep + path)
+                                      and path.endswith(os.sep + want_rel)):
+                kind = "same"
+            else:
+                # part of this file's own path (`b/plot.py` for `a/b/plot.py`) could be either file
+                kind = "name_only" if want.endswith(os.sep + path) else "other"
+            if kind == "same":
+                return kind
+            if kind == "name_only" or not found:
+                found = kind
+        return found
+
     def _request_subject(self, seat_conv: str, rel: str, why: str, p: Path) -> dict:
         """For a request_run receipt: earlier requests on the same subject and how they were answered
         (`earlier_on_this`), and what the being has settled that bears on it (`you_settled`). Either key
@@ -3326,10 +3469,15 @@ class HestiaF1aDispatcher:
             conv.recent(self.memory_root, seat_conv, limit=relevance.EARLIER_LOOKBACK_TURNS),
             self.member, query)
         entries, _, err = being_settled.read(self.memory_root)
-        mine = []
+        mine, match = [], {}
         if entries and not err:
+            # An entry that names scripts, none of them this one, is about another file and is not attached.
+            # One that names no script (a device, a question about the subject) still comes back: dp
+            # 2026-10-27, a subject spans many files.
+            match = {id(e): self._settled_script_match(e, rel) for e in entries}
             rk = relevance.Ranker([f"{e['question']} {e.get('answer', '')}" for e in entries])
-            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))][:3]
+            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))
+                    if match[id(entries[i])] != "other"][:3]
         notes = being_settled.seat_notes(self.memory_root, entries) if mine else {}
         if mine:
             out["you_settled"] = ("You settled this, or something close to it, in your own words. These are "
@@ -3337,6 +3485,9 @@ class HestiaF1aDispatcher:
                                   + "\n".join("- " + being_settled._line(e, being_settled.RENDER_ENTRY_CHARS, notes=notes)
                                               + ("" if e.get("evidence") else
                                                  " (no evidence given: nothing run or read is behind it)")
+                                              + (f" (this gives the file name {os.path.basename(rel)} without "
+                                                 f"its folder, so it may be about a different file than {rel})"
+                                                 if match[id(e)] == "name_only" else "")
                                               for e in mine))
         if found:
             said = relevance.earlier_requests_said(found)
@@ -3716,15 +3867,18 @@ class HestiaF1aDispatcher:
 
     # -- search: find a symbol without reading the file it is in -----------------
     def _do_reach_search(self, intent: BeingIntent) -> ResultEnvelope:
-        """search with no worktree: a read-only grep over a grant outside the home
+        """search outside a worktree: a read-only grep over the being's home or a grant outside it
         (being_gate_client._reach_search_command). Same contract as the worktree search: the
         string the law judged is the string that runs, the act is witnessed, rc>1 with no match
-        is a failure and never an absence, and absence names what was searched."""
+        is a failure and never an absence, and absence names what was searched. Reached with no
+        worktree, and with one when the path is an absolute path in the home."""
         import shlex
         import subprocess
         from sage.gateway.being_gate_client import search_command, reach_search_target, search_page
+        wt = self.worktree if self.worktree and os.path.isdir(self.worktree) else None
         try:
-            cmd = search_command(intent.args, {"worktree": None, "memory_root": self.memory_root})
+            cmd = search_command(intent.args, {"worktree": wt,
+                                               "memory_root": getattr(self, "memory_root", None)})
             context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
@@ -3738,18 +3892,21 @@ class HestiaF1aDispatcher:
                 "dispatcher would execute." if judged else
                 "search refused: no judged command reached the dispatcher, so nothing "
                 "authorized this search."))
-        # THE DISPATCHER CONFINES TOO, on the verdict's own reach (as memory_read does): the law
-        # allowed this target, and a target no grant covers is refused here even if it did not.
+        # THE DISPATCHER CONFINES TOO, on the verdict's own reach plus the home, as memory_read
+        # does (reference_f1a._safe_path: the home is always all four): the law allowed this
+        # target, and a target neither the home nor a grant covers is refused here even if it did.
         target = reach_search_target(cmd)
         reach = _granted_reach_of(getattr(self, "_verdict", None))
-        inside = target is not None and any(
-            target == os.path.realpath(r) or (rec and target.startswith(os.path.realpath(r) + os.sep))
-            for r, rec, *md in reach if _mode_has(md, "r"))
+        home = os.path.realpath(self.memory_root) if getattr(self, "memory_root", None) else None
+        inside = target is not None and (
+            bool(home) and (target == home or target.startswith(home + os.sep))
+            or any(target == os.path.realpath(r) or (rec and target.startswith(os.path.realpath(r) + os.sep))
+                   for r, rec, *md in reach if _mode_has(md, "r")))
         if not inside:
             return ResultEnvelope(ok=False, error=(
-                f"search refused: {target or 'that path'} is outside the reach you hold. "
-                f"Your grants are listed under 'Reach you hold' in your state; search a folder "
-                f"inside one of them."))
+                f"search refused: {target or 'that path'} is outside the reach you hold, and not "
+                f"in your home. Your grants are listed under 'Reach you hold' in your state; "
+                f"search a folder inside one of them, or a file or folder in your home."))
         pattern = str(intent.args.get("pattern", ""))
         begin = self._call("hestia_begin_action", {"tool_name": "search", "target": pattern[:80]})
         err = _hestia_error(begin)
@@ -3830,7 +3987,8 @@ class HestiaF1aDispatcher:
         than universal."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, search_page, NO_WORKTREE_REFUSAL
+        from sage.gateway.being_gate_client import (search_command, search_page, NO_WORKTREE_REFUSAL,
+                                                    reach_search_target)
         if not self.worktree or not os.path.isdir(self.worktree):
             if str(intent.args.get("path", "") or "").strip():
                 return self._do_reach_search(intent)
@@ -3845,6 +4003,15 @@ class HestiaF1aDispatcher:
             context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
+        # An absolute path in the home searches the home even with a worktree (2026-12-10): the
+        # composer returned the reach grep, which has its own confinement and result shape.
+        # CARRY 2026-12-17: keyed on the PATH naming the home, not on the command's shape. On the
+        # carrier an absolute path into a granted sibling repo (workspace reach) also composes as
+        # a grep, and it belongs to this method, not to the home-or-grant reach search.
+        from sage.gateway.being_gate_client import _names_the_home
+        if _names_the_home(str(intent.args.get("path", "") or "").strip(),
+                           getattr(self, "memory_root", None)):
+            return self._do_reach_search(intent)
         judged = getattr(getattr(self, "_verdict", None), "command", None)
         if judged is not None and judged != cmd:
             return ResultEnvelope(ok=False, error=(
@@ -3912,9 +4079,10 @@ class HestiaF1aDispatcher:
                     f"conversations/ is read in your home; memory_read with a folder's path "
                     f"lists what is there." if in_home else
                     f"search found no file or folder at {where} in your worktree, so nothing was "
-                    f"listed. names lists what is inside your WORKTREE, by a path relative to it; "
-                    f"your instance home (notes/, scratch/) is not there: memory_read with a "
-                    f"folder's path lists that folder."))
+                    f"listed. With a worktree, a relative path names a place inside your WORKTREE; "
+                    f"your instance home (notes/, scratch/) is not there: search it by absolute "
+                    f"path ({self._home_or_word()}/...), or memory_read a folder's path to list "
+                    f"that folder."))
             if not answered:
                 stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
                 lister = "git ls-files" if in_git else "find"
@@ -3989,12 +4157,13 @@ class HestiaF1aDispatcher:
             if missing:
                 return ResultEnvelope(ok=False, witness_id=action_id, error=(
                     f"search found no file at {where} in your worktree, so this is NOT an "
-                    f"absence of {pattern!r} — nothing was searched. `search` runs inside "
-                    f"your WORKTREE and sees only files git tracks there. A relative path "
-                    f"here is not the same path `memory_read` takes: memory_read resolves "
-                    f"relative paths inside your instance home (todo.md, journal.md, "
-                    f"heartbeats.jsonl, notes/, scratch/), and `search` does not reach "
-                    f"them." + self._home_find_door(str(intent.args.get("path") or ""), pattern)))
+                    f"absence of {pattern!r} — nothing was searched. With a worktree, a "
+                    f"relative path in `search` names a file git tracks in your WORKTREE. It is "
+                    f"not the same path `memory_read` takes: memory_read resolves relative "
+                    f"paths inside your instance home (todo.md, journal.md, heartbeats.jsonl, "
+                    f"notes/, scratch/), and `search` reaches those by absolute path "
+                    f"({self._home_or_word()}/{where})."
+                    + self._home_find_door(str(intent.args.get("path") or ""), pattern)))
             return ResultEnvelope(ok=True, witness_id=action_id, result={
                 "pattern": pattern, **_literal_key(pattern), "searched": where, "matches": 0,
                 "searched_a_real_file": True,
@@ -4010,6 +4179,11 @@ class HestiaF1aDispatcher:
             **_shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=in_git,
                              one_file=(not in_git and os.path.isfile(shlex.split(cmd)[-1])))})
 
+
+    def _home_or_word(self) -> str:
+        """The home's absolute path for a refusal to name, or the words when this seat has none."""
+        root = getattr(self, "memory_root", None)
+        return os.path.realpath(root) if root else "<your home>"
 
     def _home_find_door(self, rel: str, pattern: str) -> str:
         """The way to find text in a home file, for a search that missed the worktree (SAGE #781).

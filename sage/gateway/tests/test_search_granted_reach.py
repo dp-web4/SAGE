@@ -6,7 +6,13 @@ there -- `GateDecision(` across governance/hestia, `StateGuard` across its plugi
 step, and memory_read find only looks inside one file the being already knows. Now, with no
 worktree, a search given an absolute path outside the home is a fixed read-only grep over it:
 judged by the law like git grep, confined by the dispatcher to the verdict's reach, witnessed.
-The home stays memory_read find's. Hermetic: real grep on temp dirs, a fake witness chain."""
+
+The home too, since 2026-12-10 (dp: "let's fix the tool"). #505 left the home to memory_read find;
+cbp-being then needed one line of its own scratch/test_bceloss.py and was refused twice in one beat
+(05:23 UTC): the relative path was "not an absolute path", the absolute one "inside your home". A
+relative path now resolves against the home, as memory_read resolves it, and an absolute path in
+the home is searched; `..`, a leading `-` and a link out of the home are refused. Paths outside
+the home still need a grant. Hermetic: real grep on temp dirs, a fake witness chain."""
 import os
 import subprocess
 import sys
@@ -72,20 +78,96 @@ def test_no_path_still_refuses_and_says_where_search_reads_here(tree):
     assert "absolute path" in msg and "Reach you hold" in msg and "memory_read" in msg
 
 
-@pytest.mark.parametrize("path,says", [
-    ("notes", "not an absolute path"),
-    ("governance/hestia", "not an absolute path"),
-])
-def test_a_relative_path_is_refused_with_the_absolute_form_named(tree, path, says):
+@pytest.mark.parametrize("path", ["notes", "notes/n.md", "./notes", "notes/"])
+def test_a_relative_path_resolves_against_the_home(tree, path):
+    # cbp-being's first call (2026-12-10 05:23Z) was `scratch/test_bceloss.py`: the heartbeat
+    # tells it to name its files bare, and memory_read resolves them inside the home.
+    cmd = _cmd({"pattern": "x", "path": path}, tree)
+    assert B.reach_search_target(cmd) == os.path.realpath(os.path.join(tree.home, path))
+
+
+def test_an_absolute_path_in_the_home_is_searched(tree):
+    cmd = _cmd({"pattern": "x", "path": os.path.join(tree.home, "notes")}, tree)
+    assert B.reach_search_target(cmd) == os.path.realpath(os.path.join(tree.home, "notes"))
+    whole = _cmd({"pattern": "x", "path": tree.home}, tree)
+    assert B.reach_search_target(whole) == os.path.realpath(tree.home)
+
+
+def test_a_relative_path_the_home_does_not_hold_says_so_and_how_to_name_one(tree):
+    # it is the home's, not a guess at a grant: a grant is named by its absolute path
+    with pytest.raises(ValueError) as e:
+        _cmd({"pattern": "x", "path": "governance/hestia"}, tree)
+    msg = str(e.value)
+    assert "does not exist in your home" in msg and "relative to your home" in msg
+
+
+@pytest.mark.parametrize("path", ["../other", "notes/../../other", "-notes", "--include=x",
+                                  "notes/../n.md"])
+def test_dotdot_and_a_leading_dash_are_refused(tree, path):
     with pytest.raises(ValueError) as e:
         _cmd({"pattern": "x", "path": path}, tree)
-    assert says in str(e.value) and "memory_read" in str(e.value)
+    assert "plain path" in str(e.value)
 
 
-def test_the_home_stays_memory_read_finds(tree):
+def test_an_absolute_dotdot_out_of_the_home_is_refused(tree):
     with pytest.raises(ValueError) as e:
-        _cmd({"pattern": "x", "path": os.path.join(tree.home, "notes")}, tree)
-    assert "does not read your home" in str(e.value) and "and find" in str(e.value)
+        _cmd({"pattern": "x", "path": os.path.join(tree.home, "..", "other")}, tree)
+    assert "plain path" in str(e.value)
+
+
+def test_a_link_out_of_the_home_is_refused_by_either_spelling(tree):
+    os.symlink(tree.other, os.path.join(tree.home, "notes", "out"))
+    for path in ("notes/out", os.path.join(tree.home, "notes", "out"),
+                 "notes/out/secret.py", os.path.join(tree.home, "notes", "out", "secret.py")):
+        with pytest.raises(ValueError) as e:
+            _cmd({"pattern": "x", "path": path}, tree)
+        assert "leads outside it" in str(e.value), path
+
+
+def test_a_link_inside_a_searched_home_folder_is_not_followed(tree):
+    # grep -r (not -R) does not enter a link it meets while walking: the law judged the home
+    os.symlink(tree.other, os.path.join(tree.home, "notes", "out"))
+    d = _disp(tree, [])
+    r = _search(d, tree, {"pattern": "GateDecision", "path": "notes"})
+    assert r.ok, r.error
+    assert r.result["matches"] == 1 and r.result["lines"][0].endswith("n.md:1:GateDecision in my notes")
+
+
+def test_the_home_is_searched_with_no_grant_in_the_verdict(tree):
+    # the law judged the target against the member's grants (its standing home grant); the
+    # dispatcher admits the home as memory_read's own confinement does
+    d = _disp(tree, [])
+    rel = _search(d, tree, {"pattern": "GateDecision", "path": "notes/n.md"})
+    assert rel.ok and rel.result["matches"] == 1 and rel.result["lines"] == ["1:GateDecision in my notes"]
+    ab = _search(d, tree, {"pattern": "GateDecision", "path": os.path.join(tree.home, "notes")})
+    assert ab.ok and ab.result["matches"] == 1 and ab.witness_id == "act-r"
+
+
+def test_outside_the_home_a_path_with_no_grant_is_still_refused(tree):
+    d = _disp(tree, [])
+    calls = _recording(d)
+    r = _search(d, tree, {"pattern": "GateDecision", "path": tree.other})
+    assert not r.ok and "outside the reach you hold" in r.error
+    assert calls == [], "no witness opened, no grep run"
+
+
+def test_the_literal_y_onehot_search_finds_its_line(tree):
+    """The third refusal cbp-being recorded at 05:23Z ("no line contains that literal text") was
+    not search's: no search text says that (it is memory_read find's wording), and search never
+    reached the file that beat, refused on the path both times. The pattern itself runs as an
+    ERE unchanged and finds the def, plain and with the trailing paren (literal fallback)."""
+    scratch = os.path.join(tree.home, "scratch")
+    os.mkdir(scratch)
+    with open(os.path.join(scratch, "test_bceloss.py"), "w") as f:
+        f.write("import torch\n\nx = y_onehot(y)\n\ndef y_onehot(y, n=2):\n    return y\n")
+    assert B.search_regex("def y_onehot") == ("-E", "def y_onehot", "")
+    d = _disp(tree, [])
+    for pattern in ("def y_onehot", "def y_onehot("):
+        r = _search(d, tree, {"pattern": pattern, "path": "scratch/test_bceloss.py"})
+        assert r.ok, r.error
+        assert r.result["lines"] == ["5:def y_onehot(y, n=2):"], (pattern, r.result)
+    whole = _search(d, tree, {"pattern": "y_onehot", "path": "scratch"})
+    assert whole.ok and whole.result["matches"] == 2
 
 
 def test_a_path_that_does_not_exist_is_said_so_not_searched(tree):
@@ -180,3 +262,79 @@ def test_the_gate_composes_a_reach_search_for_a_seat_with_no_worktree(tree):
     c.memory_root = tree.home
     ev_cmd = B._REGISTRY["search"]["compose"]({"pattern": "x", "path": tree.gov}, c._compose_ctx())
     assert B.reach_search_target(ev_cmd) == os.path.realpath(tree.gov)
+
+
+# -- what the law is handed: one target, in the command and in `path` (Nova on #974) -----------------
+
+def _gated(tree, args, worktree=None):
+    """(tool_input the single gate received, verdict) for a search through the real gate adapter, with the
+    code workspace, the home and any worktree all distinct."""
+    from sage.gateway.tests.test_being_gate_client import _sg_client
+    c, calls = _sg_client("allow")
+    c.memory_root, c.worktree = tree.home, worktree
+    c._core = types.SimpleNamespace(NormalizedEvent=lambda **kw: types.SimpleNamespace(**kw))
+    v = c.gate(BeingIntent("search", args))
+    return (calls[-1][0]["tool_input"] if calls else None), v
+
+
+@pytest.fixture
+def worktree(tmp_path):
+    wt = tmp_path / "wt dir"                    # a space: the target is read from argv, not from text
+    (wt / "notes").mkdir(parents=True)
+    (wt / "notes" / "n.md").write_text("x in the worktree\n")
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    return str(wt)
+
+
+@pytest.mark.parametrize("extra", [{}, {"names": True}, {"context": 2}])
+def test_the_law_is_handed_the_path_the_command_reads(tree, worktree, extra):
+    """The pair is compared for every form of path, so a later change that resolves one and not the other
+    fails here, whichever side it is on."""
+    home_file, wt_file = (os.path.realpath(os.path.join(r, "notes", "n.md")) for r in (tree.home, worktree))
+    gov = os.path.realpath(tree.gov)
+    for wt, path, want in (
+            (None, "notes/n.md", home_file), (None, "./notes/n.md", home_file),
+            (None, home_file, home_file), (None, tree.gov, gov),
+            # CARRIER DIVERGENCE (carry 2026-12-17): on legion/mission-artifact a home-rooted RELATIVE name (notes/, scratch/, conversations/) is the home's even with a worktree (being_gate_client.search_command, HOME_ROOTED, measured 09-15/16); main reads it as the worktree's.
+            (worktree, "notes/n.md", home_file), (worktree, home_file, home_file)):
+        ti, v = _gated(tree, {"pattern": "n*", "path": path, **extra}, wt)
+        assert not v.blocks, (wt, path, v)
+        read = B.search_judged_path(ti["command"])
+        assert ti["path"] == read == want, (wt, path, ti)
+        assert ti["command"] == v.command, "and that command is the one the dispatcher will run"
+
+
+def test_a_home_search_is_allowed_on_the_home_grant_alone_by_the_real_path_normalizer(tree, tmp_path):
+    """hestia's own normalized_event, fed by the real adapter: distinct workspace and home, no worktree,
+    only the home granted. Relative and absolute spellings must ask for the same reach, none of it under
+    the workspace."""
+    import importlib
+    shared = os.path.join(os.environ.get("HESTIA_HOME", os.path.expanduser("~/.hestia")), "shared")
+    if os.path.isdir(shared) and shared not in sys.path:
+        sys.path.insert(0, shared)
+    try:
+        sg = importlib.import_module("hestia_single_gate")
+    except Exception:
+        pytest.skip("hestia_single_gate not importable here")
+    ws = tmp_path / "code"; (ws / "notes").mkdir(parents=True)
+    (ws / "notes" / "n.md").write_text("a decoy of the same name\n")
+    home = os.path.realpath(tree.home)
+    seen = []
+    for path in ("notes/n.md", os.path.join(tree.home, "notes", "n.md")):
+        ti, v = _gated(tree, {"pattern": "GateDecision", "path": path})
+        assert not v.blocks, v
+        ev = sg.normalized_event(sg.GateEvent(tool="search", tool_input=ti, cwd=str(ws), raw={}))
+        rooted = [os.path.realpath(os.path.join(str(ws), p)) for p in ev.paths]
+        assert rooted and all(p == home or p.startswith(home + os.sep) for p in rooted), (path, ev.paths)
+        seen.append((rooted, ev.command))
+    assert seen[0] == seen[1], "the two spellings are one act to the law"
+
+
+def test_a_search_command_whose_target_cannot_be_read_back_is_refused(tree, monkeypatch):
+    for cmd in ("grep -r -e x -- /a /b", "git grep -e x", "grep -r -e x -- notes/n.md", ""):
+        with pytest.raises(ValueError):
+            B.search_judged_path(cmd)
+    spec = dict(B._REGISTRY["search"], compose=lambda args, ctx: "git grep -e x")
+    monkeypatch.setitem(B._REGISTRY, "search", spec)
+    ti, v = _gated(tree, {"pattern": "x", "path": "notes/n.md"})
+    assert ti is None and v.blocks and v.rule == "gate.raised", "refused before the law is asked"

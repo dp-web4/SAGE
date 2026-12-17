@@ -398,7 +398,64 @@ def _two_programs(src: str) -> str:
         more = f" ({len(twice) - 3} more names too)" if len(twice) > 3 else ""
         out += (f" Defined more than once: {named}{more}. A call uses whichever definition ran last before "
                 f"the call, not the one you edited.")
-    return out
+    return out + _starts_over(body)
+
+
+def _starts_over(body) -> str:
+    """A module imported a second time at top level, below other code: what a whole second script pasted
+    below a first one leaves behind when neither has a main block and no def name is shared.
+
+    WHAT #287'S TWO SIGNALS MISSED. cbp-being, 2026-12-03: scratch/xor-2d-visualization.py held a torch
+    script and, from line 102, a numpy script. Every receipt said only "Python can parse it now", and the
+    being edited the first script to fix a crash in the second. 2026-12-15: memory_write put a corrected
+    test_straight_line_xor.py below the old one. Both printed under the same banner, and the being
+    journaled the OLD program's accuracy as the result of the new one.
+
+    THE RECEIPT STATES WHAT THE PARSE SHOWS AND NO MORE (NOVA's review of #923). A repeated import does
+    not prove two programs: a single program may import again later and depend on everything above it. So
+    the repeat, its lines, the code between and a bare string above it are said as facts, two programs is
+    said as a possibility, and no crash or output is assigned to either half. An import under another
+    name (`import math as m`) binds something new and is not a repeat."""
+    import ast
+    first: dict = {}    # (module, bound name) -> (line, top-level code statements seen before it)
+    again: list = []    # (line, module, first line, statements between, line of a bare string above or 0)
+    code = 0            # top-level statements so far that are neither imports nor bare strings
+    above = 0           # line of a bare string with only imports between it and here, else 0
+    for n in body:
+        if isinstance(n, ast.Import):
+            mods = [(a.name, a.asname) for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            mods = [(f"{n.module}.{a.name}", a.asname) for a in n.names]
+        else:
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                above = n.lineno
+            else:
+                code, above = code + 1, 0
+            continue
+        for key in mods:
+            if key not in first:
+                first[key] = (n.lineno, code)
+                continue
+            line, before = first[key]
+            between = code - before
+            # an import header that names a module twice is untidy, not a second start
+            if between >= 3 or (above and between):
+                again.append((n.lineno, key[0], line, between, above))
+    if not again:
+        return ""
+    start, _, _, between, string = again[0]
+    seen: dict = {}
+    for _, m, line, _, _ in again:
+        seen.setdefault(m, line)
+    names = list(seen.items())
+    shown = ", ".join(f"{m} (first at line {line})" for m, line in names[:3])
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    text = f", with a bare string above it at line {string}" if string else ""
+    return (f" From line {start} it imports again what it already imported: {shown}{more}. {between} other "
+            f"top-level statement{'s' if between != 1 else ''} come{'' if between != 1 else 's'} between{text}. "
+            f"That can be one program, or a second program below a first. If it is two, a run goes through both "
+            f"from the top, so the upper one prints first and its output is not the lower one's; keep the one "
+            f"you mean.")
 
 
 

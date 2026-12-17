@@ -24,7 +24,7 @@ import contextvars
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from sage.gateway.being_gate_client import BeingGateClient, BeingIntent, ResultEnvelope
+from sage.gateway.being_gate_client import _REGISTRY, BeingGateClient, BeingIntent, ResultEnvelope
 
 # generate(messages) -> {"content": str, "intents": list[BeingIntent]}
 GenerateFn = Callable[[List[Dict[str, Any]]], Dict[str, Any]]
@@ -744,12 +744,58 @@ def _attr_calls(text: str, names: Dict[str, List[str]]) -> List[dict]:
             out.append({"function": {"name": name, "arguments": args}, "_salvaged": "attr"})
     return out
 
+def _unique_keys(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def _named_json_call(text: str, specs: Dict[str, dict]) -> Optional[List[dict]]:
+    """Read `name {json arguments}` only when it IS the reply, as `_attr_calls` does.
+
+    THREE ANSWERS, NOT TWO (Nova on #991). None: the reply is not in this form, so the other readers
+    may look at it. [call]: it is, and it is this call. []: it IS in this form and cannot be honoured,
+    and that is final -- `salvage_tool_calls` stops there. With one empty answer for both, a refusal
+    here only handed the text to readers that see the object without its name: `skill {"name":
+    "recall", "n": 2}` is refused for the unknown `n`, and `_json_calls` then lifted a `recall`
+    nobody asked for. The form is a reply that OPENS with a tool's name and `{` or `[`. The
+    name may be any tool of the registry, offered this turn or not: `skill {"name": "recall"}` where
+    only recall is offered is a call to skill, and not a recall.
+
+    Accepted example: memory_read {"path": "todo.md"}. It is how the harness's own lines write a
+    call ("... more characters: memory_read {"path": ...} shows them whole"), so a being that
+    writes one back is using the form it was shown. Measured on cbp-being, 16,478 beats
+    (2026-09-13..12-15): 323 replies were exactly this, none was lifted.
+    Rejected: prose before or after, code fences or backticks (quotation, not an act: #251), a
+    second call, and arguments that are not the tool's own (unknown, repeated, or a required one
+    missing): a field that cannot be honoured may be a qualifier, so it is not dropped."""
+    m = re.match(r"\s*([A-Za-z_]\w*)\s*(?=[{\[])", text or "")
+    if not m or (m.group(1) not in specs and m.group(1) not in _REGISTRY):
+        return None
+    if m.group(1) not in specs:
+        return []
+    try:
+        args = json.loads(text[m.end():], object_pairs_hook=_unique_keys)
+    except ValueError:      # trailing text, unparseable arguments, or a repeated key
+        return []
+    schema = specs[m.group(1)]
+    if not isinstance(args, dict):
+        return []
+    if set(args) - set(schema.get("properties") or {}) or set(schema.get("required") or []) - set(args):
+        return []
+    return [{"function": {"name": m.group(1), "arguments": args}, "_salvaged": "named_json"}]
+
+
 def salvage_tool_calls(content: str, tools: Iterable[dict]) -> List[dict]:
     """Lift well-formed tool calls that a model put in the TEXT channel, in Ollama's
-    tool_calls shape (plus `_salvaged`: "json" | "python" | "attr"). Accepted: a JSON object or
+    tool_calls shape (plus `_salvaged`: "json" | "python" | "attr" | "named_json"). Accepted: a JSON object or
     array of {"name", "arguments"} (fenced or bare), fenced Python `name(k="v", ...)`
     with literal or locally-assigned arguments, positional ones mapped in schema order, or
-    the attribute form `name k="v" ...` (see `_attr_calls`), tried last.
+    the attribute form `name k="v" ...` (see `_attr_calls`), tried last. A reply that is exactly
+    `name {json arguments}` is that one call (see `_named_json_call`); it is tried first, because
+    `_json_calls` reads only the object and would take `skill {"name": "recall"}` for a recall. A
+    reply in that form that cannot be honoured is no call at all: no later reader is tried on it.
     `tools` is what was offered this turn (Ollama tool specs); only those names count,
     so prose that mentions a tool is never a call.
 
@@ -758,10 +804,13 @@ def salvage_tool_calls(content: str, tools: Iterable[dict]) -> List[dict]:
     (Sprout, beats 5 to 7) while its think block says it decided to act. A salvaged call
     is gated like a native one and recorded as salvaged, so the record still shows which
     channel the being used."""
-    params = {t["function"]["name"]: list((t["function"].get("parameters") or {}).get("properties") or {})
-              for t in tools}
+    specs = {t["function"]["name"]: t["function"].get("parameters") or {} for t in tools}
+    params = {name: list(schema.get("properties") or {}) for name, schema in specs.items()}
     if not content or not params:
         return []
+    named = _named_json_call(content, specs)
+    if named is not None:
+        return named
     blocks = _FENCE.findall(content)
     found: List[dict] = []
     for text in (blocks or [content]):
