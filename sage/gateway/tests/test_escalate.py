@@ -86,12 +86,48 @@ def test_a_listed_argument_with_the_wrong_shape_is_withheld():
         assert secret not in t, (eff, list(args))
 
 
-def test_the_verdict_does_not_repeat_what_the_arguments_withheld():
+def test_the_verdict_line_never_copies_the_gates_sentence():
+    # kimi, SAGE #1012, second review: the deny quotes the RESOLVED target, so neither a short path nor a
+    # `../` one is found by looking for the argument's own spelling.
     e.NOTE_DIR = tempfile.mkdtemp()
-    secret = "MADE-UP PRIVATE LINE"
-    ref = _ref("mrh.path", f"'write_note' -> /home/b/{secret} is outside your granted scope")
-    t = open(e.write_note("b", BeingIntent("memory_write", {"path": secret}), ref, "scope", {})).read()
-    assert secret not in t and "is outside your granted scope" in t
+    for path, reason, private in (
+            ("my diary", "'write_note' -> /home/b/my diary is outside your granted scope", "my diary"),
+            ("../my private diary", "'write_note' targets '/home/my private diary' outside", "my private diary"),
+            ("a b", "'a b' is not granted", "a b' is"),
+            ("journal.md", "ValueError: MADE-UP PRIVATE LINE", "PRIVATE"),
+            ("journal.md", "does not exist; did you mean /home/b/notes/made-up-name.md", "made-up-name")):
+        for kind, rule in (("scope", "mrh.path"), ("society", "society.unsafe"), ("society", "society.no_verdict")):
+            t = open(e.write_note("b", BeingIntent("memory_write", {"path": path}), _ref(rule, reason), kind, {})).read()
+            assert private not in t, (path, rule)
+            assert f"{rule} — reason: {len(reason)} chars, not copied here" in t, (path, rule)
+        # no verdict object: the line falls back to env.error, which is the same sentence
+        env = ResultEnvelope(ok=False, refused=True, error=reason, verdict=None)
+        assert private not in open(e.write_note("b", BeingIntent("memory_write", {"path": path}), env, "scope", {})).read()
+
+
+def test_the_verdict_line_keeps_the_escalation_id_and_the_no_verdict_cause():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    i = BeingIntent("memory_write", {"path": "journal.md"})
+    for said, shown in (("filed as esc-abc123def for x", "esc-abc123def"),
+                        ("refused; escalation_id: b8228e52 for x", "b8228e52")):
+        t = open(e.write_note("b", i, _ref("gate.escalated", said), "governance", {})).read()
+        assert shown in t and "for x" not in t
+    t = open(e.write_note("b", i, _ref("society.no_verdict", "no usable decision (x; cause=timeout)."), "society", {})).read()
+    assert "cause=timeout" in t
+
+
+def test_the_routing_line_withholds_the_daemons_sentences():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    i = BeingIntent("memory_write", {"path": "my diary"})
+    for req in ({"error": "cannot file /home/my diary"},
+                {"request_id": None, "status": "exact_grant", "root": "/home/my diary", "needs": "operator: x"},
+                {"request_id": "scope-1", "a_field_added_next_year": "my diary"}):
+        t = open(e.write_note("b", i, _ref("mrh.path", "x"), "scope", {"scope_request": req, "other": "my diary"})).read()
+        assert "my diary" not in t, req
+    t = open(e.write_note("b", i, _ref("mrh.path", "x"), "scope",
+                          {"scope_request": {"request_id": "scope-1", "status": "pending",
+                                             "expires_at": "2026-12-18T05:56:32+00:00"}})).read()
+    assert "scope-1" in t and "pending" in t and "2026-12-18T05:56:32+00:00" in t
 
 
 def test_every_listed_tool_exists():

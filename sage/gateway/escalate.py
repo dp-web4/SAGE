@@ -229,13 +229,40 @@ def _args_for_note(intent: BeingIntent) -> Dict[str, Any]:
     return out
 
 
-def _reason_for_note(intent: BeingIntent, reason: str) -> str:
-    """The verdict's own words. A deny quotes the path it judged, so a withheld argument that the law
-    read as a path is in there as well."""
-    for k, v in (intent.args or {}).items():
-        if isinstance(v, str) and len(v) >= 12 and not _may_show(intent.effector, k, v):
-            reason = reason.replace(v, "<not copied here>")
-    return reason
+# THE GATE'S SENTENCE IS NEVER COPIED (kimi, SAGE #1012, second review). It quotes the resolved target, a
+# composed command, the name of a nearby file, an exception's message: text of the call in spellings
+# `intent.args` does not hold, so removing the argument's own spelling leaves the others in. The line is
+# built instead from what the rule name and these fixed-form tokens say.
+_REASON_TOKENS = (
+    # the escalation a peer is asked to rule, in both forms `_ESC_ID` classifies on
+    re.compile(r"\b(?:esc-[0-9a-f]{6,}|escalation[-_ ]id[:= ]+[0-9a-f][0-9a-f-]{5,35})\b"),
+    re.compile(r"\bcause=(?:timeout|refused|unknown|superseded)\b"),    # why a referee gave no verdict
+)
+_ROUTING_WORD = re.compile(r"[\w.:+/~-]{1,200}")
+
+
+def _reason_for_note(reason: str) -> str:
+    """What the verdict line says in place of the gate's own sentence."""
+    found = [m.group(0) for rx in _REASON_TOKENS for m in [rx.search(reason or "")] if m]
+    said = f"reason: {len(reason or '')} chars, not copied here; the being's heartbeats.jsonl has it"
+    return "; ".join(found + [said])
+
+
+def _routing_for_note(extra: Dict[str, Any]) -> Dict[str, Any]:
+    """What was filed, without the daemon's sentences: an error can quote the path it was given."""
+    out: Dict[str, Any] = {k: extra[k] for k in ("kind", "effector") if k in extra}
+    req = extra.get("scope_request")
+    if isinstance(req, dict):
+        shown: Dict[str, Any] = {}
+        for k in ("request_id", "status", "expires_at", "origin", "root", "needs", "error"):
+            if k not in req:
+                continue
+            v = req[k]
+            ok = (v is None or isinstance(v, (int, float)) or k == "needs"      # `needs` is ours, in escalate()
+                  or (k != "error" and isinstance(v, str) and _ROUTING_WORD.fullmatch(v)))
+            shown[k] = v if ok else f"<{len(str(v))} chars, not copied here>"
+        out["scope_request"] = shown
+    return out
 
 
 def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str, extra: Dict[str, Any]) -> str:
@@ -256,8 +283,8 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
     body = (f"---\nkind: {kind}\nmember: {member}\neffector: {intent.effector}\nrule: {v.rule if v else ''}\n"
             f"stage: {v.stage if v else ''}\nts: {ts}\n---\n\n# {member}: {kind} — `{intent.effector}` refused\n\n"
             f"**intent**: `{intent.effector}({json.dumps(_args_for_note(intent))[:600]})`\n\n"
-            f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {_reason_for_note(intent, (v.reason if v else env.error) or '')[:500]}\n\n"
-            f"**routing**: {json.dumps(extra)[:600]}\n\n")
+            f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {_reason_for_note((v.reason if v else env.error) or '')}\n\n"
+            f"**routing**: {json.dumps(_routing_for_note(extra))[:600]}\n\n")
     how = {
         "scope": ("## What the seat can do now\n- Pre-review: is the path inside the being's own memory and does the protocol below hold?\n"
                   "- If yes, RULE it (hestia #952): `hestia scope arbitrate <request_id> --grant --reason '<why>' --as claude-code`\n"
@@ -272,7 +299,7 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
         "society": ("## What the seat can do now\n- A law verdict. If plainly wrong, open an appeal on the being's behalf and corroborate; never override.\n"),
     }.get(kind, "")
     if kind == "scope" and (extra.get("scope_request") or {}).get("status") == "exact_grant":
-        root = str((extra.get("scope_request") or {}).get("root"))
+        root = str(_routing_for_note(extra)["scope_request"].get("root"))
         how = ("## What the seat can do now\n"
                "- There is NO request_id to arbitrate: the being already holds `" + root + "`, EXACT, and the\n"
                "  refused path lies beneath it (hestia #1002: a bare grant reaches its path and nothing under it).\n"
