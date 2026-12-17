@@ -865,6 +865,56 @@ def _not_python(content: str, before: str) -> str:
 
 
 
+def _is_code_line(line: str) -> bool:
+    """Can Python read this one line as code, wherever it would have to stand (in a loop, after an `if`,
+    as a block header)? Prose such as "[remove these lines]" cannot be read in any of them."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return False
+    loop = "def _f():\n while 1:\n  "
+    return any(_parses(src) for src in (s, loop + s, loop + s + " pass", "if 1: pass\n" + s + " pass",
+                                        "try: pass\n" + s + " pass"))
+
+
+def _does_not_fit(text: str, new_text: str, replacement: str) -> str:
+    """Why an edit whose text IS code still cannot land, or "" when the line Python stops at is not code.
+
+    THE REFUSAL CALLED VALID CODE UNREADABLE. Over 955 beats (2026-12-13 to 12-17) 55 memory_edit
+    refusals said "Python cannot read line N of your text as code", and 34 of them quoted a line Python
+    reads without trouble. The compiler's complaint was nearly always the indentation of a block judged
+    on its own, or a bracket the file's next line already closes, and the refusal said neither. It went
+    on to say how to DELETE the lines, and 3 times the next act was that deletion. So say where the
+    FILE would stop, and show the lines as they would have stood."""
+    changed = _changed_lines(text, new_text) or replacement
+    alone = _first_syntax_error(changed)
+    mine = changed.splitlines()
+    n = (alone.lineno or 1) if alone else 0
+    if not 1 <= n <= len(mine) or not _is_code_line(mine[n - 1]):
+        return ""
+    lines, at = new_text.splitlines(), _first_changed_line(text, new_text)
+    end = at + len(mine) - 1
+    was, now = _first_syntax_error(text), _first_syntax_error(new_text)
+    if was is None and now is not None:
+        stop = min(max(now.lineno or at, 1), len(lines))
+        said = (f"With this edit Python would stop at line {stop} of the file, {lines[stop - 1].strip()[:100]!r}: "
+                f"{now.msg}.")
+    else:
+        stop = at + n - 1
+        above = lines[stop - 2] if stop >= 2 else ""
+        said = (f"The file already does not parse without this edit (line {was.lineno}: {was.msg}), so Python "
+                f"cannot check your text in place. " if was else "")
+        said += f"Read alone, your text stops at its line {n}, {mine[n - 1].strip()[:100]!r}: {alone.msg}."
+        if above.strip():
+            said += (f" That line starts with {_leading_spaces(mine[n - 1])} spaces; the line above it would be "
+                     f"{above.strip()[:100]!r}, which starts with {_leading_spaces(above)}.")
+    lo, hi = max(at - 2, 1), min(end + 2, len(lines))
+    if hi - lo >= 12:
+        lo, hi = max(stop - 5, 1), min(stop + 2, len(lines))
+    shown = "\n".join(ln[:200] for ln in lines[lo - 1:hi])
+    return (f"Your text is code, but it does not fit the lines around it. {said} Lines {lo}-{hi} of the file "
+            f"would have read:\n{shown}")
+
+
 def _inside_a_string_literal(before: str, edit_line: int) -> bool:
     """Is the line this edit replaces inside a string literal (a docstring) already?
 
@@ -2842,6 +2892,10 @@ class ReferenceF1aDispatcher:
                 return ResultEnvelope(ok=False, error=(
                     f"memory_edit refused, nothing was changed in {p.name}. {splice}With the "
                     f"splice, the file would have read:\n{after}"))
+            fit = _does_not_fit(text, new_text, replacement) if why else ""
+            if fit:
+                return ResultEnvelope(ok=False, error=(
+                    f"memory_edit refused, nothing was changed in {p.name}. {fit}"))
             if why:
                 return ResultEnvelope(ok=False, error=(
                     f"memory_edit refused, nothing was changed in {p.name}. {why} A note about "

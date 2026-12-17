@@ -1964,6 +1964,48 @@ def test_memory_edit_refuses_a_prose_replacement_but_never_a_deletion():
     assert "a = 42" in (home / "notes" / "s.py").read_text()
 
 
+def _refused_edit(src, **args):
+    disp, root = _disp()
+    f = Path(root) / "scratch" / "n.py"
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(src)
+    r = disp(BeingIntent("memory_edit", {"path": "scratch/n.py", **args}), _ALLOW)
+    assert not r.ok and "memory_edit refused" in (r.error or ""), r
+    assert f.read_text() == src, "a refusal must leave the file untouched"
+    return r.error
+
+
+def test_code_that_does_not_fit_is_not_called_unreadable():
+    """34 of 55 refusals quoted a valid line as one Python cannot read (2026-12-13 to 12-17). The shape:
+    the last argument is replaced together with a `)` that the file's next line already holds."""
+    err = _refused_edit("layers = list(\n    range(3),\n)\nprint(layers)\n",
+                        start_line=2, end_line=2, new="    range(4)\n)")
+    assert "Python cannot read" not in err and "DELETE" not in err, err
+    assert "would stop at line 4 of the file, ')': unmatched ')'" in err, err
+    assert "layers = list(\n    range(4)\n)\n)" in err, "both brackets must be in view: " + err
+
+
+def test_an_indentation_clash_is_named_as_one():
+    err = _refused_edit("for i in range(3):\n    a = i\n    b = i\nprint(a)\n",
+                        start_line=2, end_line=2, new="    a = 2\n        c = i")
+    assert "would stop at line 3 of the file, 'c = i': unexpected indent" in err, err
+    assert "DELETE" not in err, err
+
+
+def test_a_clash_in_a_file_that_already_does_not_parse_gives_both_space_counts():
+    err = _refused_edit("def f(:\n    pass\nx = 1\ny = 2\n", start_line=4, end_line=4,
+                        new="y = 3\n    z = 4")
+    assert "already does not parse without this edit (line 1" in err, err
+    assert "stops at its line 2, 'z = 4': unexpected indent" in err, err
+    assert "starts with 4 spaces; the line above it would be 'y = 3', which starts with 0" in err, err
+
+
+def test_prose_keeps_the_prose_refusal_however_it_is_indented():
+    for new in ("[remove these lines]", "    [remove these lines]", "Applying fix 1 to this line"):
+        err = _refused_edit("a = 1\nb = 2\n", start_line=2, end_line=2, new=new)
+        assert "Python cannot read line 1 of your text as code" in err and "DELETE" in err, err
+
+
 def test_memory_edit_in_a_non_python_file_takes_any_text():
     disp, root = _disp()
     home = Path(root)
