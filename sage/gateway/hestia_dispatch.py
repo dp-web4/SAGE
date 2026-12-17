@@ -6677,6 +6677,27 @@ RUN_HEADLINE_EXC_MAX = 300
 RUN_HEADLINE_SRC_MAX = 160
 
 
+def _json_clip(s: str, cap: int) -> str:
+    """`s`, cut so that its JSON-escaped text is at most `cap` characters, with " …" when cut.
+
+    THE CAP IS ON WHAT COMPACTION MEASURES (kimi-code on SAGE #1017). The result goes out as
+    `json.dumps`, which escapes every non-ASCII character: one emoji is 12 characters there. A
+    headline is kept whole only while its serialized length is under HEADLINE_KEEP_MAX
+    (being_tool_loop), so a cap on raw characters let 140 emoji in a quoted line turn a 433-character
+    headline into 1,991, and the whole headline was cut. Plain ASCII without quotes or backslashes
+    measures the same both ways."""
+    if len(json.dumps(s)) - 2 <= cap:
+        return s
+    out, n = [], 0
+    for ch in s:
+        w = len(json.dumps(ch)) - 2
+        if n + w > cap:
+            break
+        out.append(ch)
+        n += w
+    return "".join(out) + " …"
+
+
 def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     """A failed run's verdict, quoted from its own traceback, to lead the result: the exception
     line and the deepest frame in one of the run's own files. "" when there is no traceback.
@@ -6777,15 +6798,12 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
         return ""
     if any(ln.strip() and not ln[:1].isspace() for ln in lines[at + 1:]):
         return ""
-    if len(exc) > RUN_HEADLINE_EXC_MAX:
-        exc = exc[:RUN_HEADLINE_EXC_MAX] + " …"
+    exc = _json_clip(exc, RUN_HEADLINE_EXC_MAX)
     where = (f" It was raised at line {own[1]} of {own[0]}, in {own[2]}: the last frame of the "
              f"traceback that is in your own file." if own else
              " No frame of the traceback is in a file this run staged.")
     if own and src:
-        if len(src) > RUN_HEADLINE_SRC_MAX:
-            src = src[:RUN_HEADLINE_SRC_MAX] + " …"
-        where += f" Line {own[1]} reads: `{src}`."
+        where += f" Line {own[1]} reads: `{_json_clip(src, RUN_HEADLINE_SRC_MAX)}`."
     if own and caller:
         where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
                   f"in {caller[2]}: that line made the call.")

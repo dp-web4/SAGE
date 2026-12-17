@@ -7,6 +7,7 @@ grants paragraph of `note`. The traceback's last line sat in the cut middle. The
 the warning for exit 1, and at 18:24Z asked its seat "what's the traceback?" about a run whose
 receipt held it.
 """
+import json
 import os
 import subprocess
 import sys
@@ -294,3 +295,43 @@ def test_a_real_run_quotes_its_own_line():
     r = subprocess.run([sys.executable, "r.py"], cwd=d, capture_output=True, text=True)
     h = _run_headline(r.returncode, r.stderr, ["r.py"], stage=d)
     assert 'Line 2 reads: `return x["k"] + 1`.' in h, h
+
+
+def _kept_headline(err, files, stage=""):
+    """The tool message after compaction cut it: what a reader of the cut result still sees."""
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    for _ in range(2):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": []})
+        msgs.append({"role": "tool", "content": _run_message(1, "", err, files, stage=stage)})
+    msgs.append({"role": "tool", "content": "x" * 60000})
+    out, elided = compact_convo(msgs, _LLM16k())
+    assert elided and _ELIDED_SIGIL in out[3]["content"]
+    return out[3]["content"]
+
+
+def test_a_non_ascii_source_line_is_cut_by_its_serialized_length():
+    """kimi-code on #1017: 140 emoji in the quoted line made a 433-character headline 1,991
+    characters of JSON, past HEADLINE_KEEP_MAX, so compaction cut the whole headline."""
+    err = _LINE31_TB.replace("(names) * 2", "(names) * 2  # " + "\U0001F600" * 140)
+    h = _run_headline(1, err, ["fit.py"])
+    assert "Line 31 reads: `height = lib.measure(names) * 2  # \U0001F600" in h and " …`." in h, h
+    assert len(json.dumps({"headline": h})) < HEADLINE_KEEP_MAX
+    kept = _kept_headline(err, ["fit.py"])
+    assert "Line 31 reads: `height = lib.measure(names) * 2" in kept, kept
+
+
+def test_a_non_ascii_exception_message_is_cut_by_its_serialized_length():
+    err = _LINE31_TB.replace("not list", "not list " + "é" * 300)
+    h = _run_headline(1, err, ["fit.py"])
+    assert len(json.dumps({"headline": h})) < HEADLINE_KEEP_MAX
+    assert "Line 31 reads: `height = lib.measure(names) * 2`." in _kept_headline(err, ["fit.py"])
+
+
+def test_a_real_run_with_a_non_ascii_line_keeps_its_headline():
+    d = tempfile.mkdtemp(prefix="run-headline-")
+    open(os.path.join(d, "a.py"), "w", encoding="utf-8").write(
+        'x = "' + "\U0001F600" * 140 + '"; 1/0\n')
+    r = subprocess.run([sys.executable, "a.py"], cwd=d, capture_output=True, text=True,
+                       encoding="utf-8")
+    kept = _kept_headline(r.stderr, ["a.py"], stage=d)
+    assert "ZeroDivisionError" in kept and "Line 1 reads: `x = " in kept, kept
