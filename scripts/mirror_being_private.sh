@@ -55,7 +55,7 @@ trap 'rm -rf "$CHECK"' EXIT
 # three logs that are split (heartbeats, conversations, the partial) are counted by row instead.
 home_files(){
   (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*') \
-    | sed -e 's#^\./membot\.log$#&.gz#' -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' | LC_ALL=C sort
+    | sed -e 's#^\./membot\.log$#&.gz#' -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' -e 's#/experience_buffer\.json$#&.gz#' | LC_ALL=C sort
 }
 # BSD `wc -l` (macOS) pads its count with spaces (McNugget, 2026-09-20), hence the $(( )) at each use.
 home_beats(){ wc -l < "$INSTANCE/heartbeats.jsonl" 2>/dev/null || echo 0; }
@@ -79,6 +79,7 @@ rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
   --filter="protect /membot.log.gz" --exclude '/membot.log' \
   --filter="protect *.own-index.jsonl.gz" --exclude '*.own-index.jsonl' \
+  --filter="protect experience_buffer.json.gz" --exclude 'experience_buffer.json' \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude '/heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
@@ -191,6 +192,31 @@ if [ -f "$INSTANCE/membot.log" ]; then
 else
   rm -f "$MEMBOT_GZ"
 fi
+
+# experience_buffer.json (the home's own and each copy under snapshots/): the being's experience buffer,
+# one JSON document rewritten as it grows. Sprout's passed 9 MB on 2026-12-15 (9.5 MB; 2.0 MB gzipped)
+# and every mirror run failed at the size guard from then on, so none of the being's record was mirrored
+# after 12-14 22:25. Published gzipped wherever it sits, the same way as membot.log above. A .gz whose
+# source is gone goes too.
+while IFS= read -r -d '' src; do
+  eb_gz="$DEST/${src#"$INSTANCE"/}.gz"
+  eb_tmp="$(dirname "$eb_gz")/.experience_buffer.json.gz.tmp"
+  mkdir -p "$(dirname "$eb_gz")" || die "mkdir for $eb_gz"
+  if gzip -9 -n -c "$src" > "$eb_tmp" && gzip -t "$eb_tmp" 2>/dev/null; then
+    if cmp -s "$eb_tmp" "$eb_gz"; then
+      rm -f "$eb_tmp"
+    else
+      mv -f "$eb_tmp" "$eb_gz" || { rm -f "$eb_tmp"; die "experience_buffer publish: $eb_gz"; }
+    fi
+  else
+    rm -f "$eb_tmp"
+    die "experience_buffer gzip failed: $src; the previous .gz is unchanged"
+  fi
+done < <(find -H "$INSTANCE" -name experience_buffer.json -type f ! -path '*/scratch/elided/*' ! -path '*/__pycache__/*' -print0)
+while IFS= read -r -d '' eb_gz; do
+  rel="${eb_gz#"$DEST"/}"
+  [ -f "$INSTANCE/${rel%.gz}" ] || rm -f "$eb_gz"
+done < <(find "$DEST" -name experience_buffer.json.gz -type f -print0)
 
 # heartbeats.jsonl -> heartbeats/YYYY-MM-DD.jsonl.gz ; only days whose content changed are rewritten
 python3 - "$INSTANCE/heartbeats.jsonl" "$DEST/heartbeats" <<'PY' || die "heartbeat split"
