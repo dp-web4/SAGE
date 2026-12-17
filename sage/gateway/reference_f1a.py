@@ -871,9 +871,70 @@ def _is_code_line(line: str) -> bool:
     s = line.strip()
     if not s or s.startswith("#"):
         return False
+    # The body goes on its own line: after "else:  # why", a " pass" on the same line is in the comment.
     loop = "def _f():\n while 1:\n  "
-    return any(_parses(src) for src in (s, loop + s, loop + s + " pass", "if 1: pass\n" + s + " pass",
-                                        "try: pass\n" + s + " pass"))
+    return any(_parses(src) for src in (
+        s, loop + s, loop + s + "\n   pass", "async " + loop + s, "async " + loop + s + "\n   pass",
+        "if 1: pass\n" + s + "\n pass", "try: pass\n" + s + "\n pass", s + "\n pass\nfinally: pass",
+        "match 1:\n " + s + "\n  pass", s + "\ndef _f(): pass"))
+
+
+# Where a line can stand inside brackets ("@" is the line): an argument, a dict entry, a parameter, and
+# the start, middle or end of an expression or a comprehension.
+_IN_BRACKETS = ("f(@\n)", "{@\n}", "{@\n a}", "def f(@\n): 0", "(a @\n)", "(@\n a)", "(a @\n a)",
+                "(a if b @\n)", "(a if b @\n a)", "[0 for _ in a @\n]", "{0: a if b @\n}")
+
+
+def _prose_line(src: str) -> int:
+    """The first line of `src` that is prose, or 0. One readable line does not make the rest code:
+    "else:" above "[remove these lines]" is still a description of an edit (kimi's review of #1014).
+
+    Says "prose" only when no reading as code is left: the line cannot stand alone, nor as an argument,
+    a dict entry, or the middle of an expression in brackets. A line with unbalanced brackets, or text
+    with a triple quote in it, is not judged, because what it means depends on other lines."""
+    if '"""' in src or "'" * 3 in src:
+        return 0
+    for i, line in enumerate(src.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#") or s.endswith("\\") or _is_code_line(s):
+            continue
+        if any(s.count(o) != s.count(c) for o, c in ("()", "[]", "{}")):
+            continue
+        if not any(_parses("async def _f():\n " + form.replace("@", s, 1)) for form in _IN_BRACKETS):
+            return i
+    return 0
+
+
+def _stop_at_the_edit(text: str, new_text: str) -> tuple:
+    """(where Python stops above the changed lines, where it stops by the line after them): a SyntaxError
+    or None each, read from the file only that far.
+
+    Not from the whole file: CPython reports a later stray bracket or bad dedent BEFORE an earlier
+    grammar error, so an error further down can hide the one this edit makes. The line after counts as
+    the edit's, because a bracket closed twice stops Python there."""
+    def stop(upto):
+        state, e = _file_state("\n".join(lines[:upto]) + "\n")
+        return e if state == "invalid" else None
+    lines, at = new_text.splitlines(), _first_changed_line(text, new_text)
+    after = at + len(_changed_lines(text, new_text).splitlines())
+    while after <= len(lines) and not lines[after - 1].strip():
+        after += 1
+    return stop(at - 1), stop(after)
+
+
+def _fits_a_broken_file(text: str, new_text: str) -> bool:
+    """The file was broken before, and Python reads it through the changed lines without a stop. Then the
+    text is code that fits where it stands, whatever it looks like alone: "else:" put right in a file
+    with a second error further down was refused as text Python cannot read (found while answering
+    kimi's review of #1014).
+
+    Lines that end inside an open string are not vouched for: there Python reads anything, including
+    prose put in place of a docstring's closing quotes."""
+    if _parses(text) or _stop_at_the_edit(text, new_text) != (None, None):
+        return False
+    end = _first_changed_line(text, new_text) - 1 + len(_changed_lines(text, new_text).splitlines())
+    e = _first_syntax_error("\n".join(new_text.splitlines()[:end]) + "\n")
+    return e is None or "unterminated" not in str(e.msg)
 
 
 def _does_not_fit(text: str, new_text: str, replacement: str) -> str:
@@ -893,12 +954,18 @@ def _does_not_fit(text: str, new_text: str, replacement: str) -> str:
         return ""
     lines, at = new_text.splitlines(), _first_changed_line(text, new_text)
     end = at + len(mine) - 1
-    was, now = _first_syntax_error(text), _first_syntax_error(new_text)
-    if was is None and now is not None:
+    was, (above, now) = _first_syntax_error(text), _stop_at_the_edit(text, new_text)
+    now = now or _first_syntax_error(new_text)
+    # An old error hides a new one only from above: if Python gets as far as these lines, where it stops
+    # in the edited file is the thing to report (kimi's review of #1014).
+    if now is not None and (was is None or (above is None and (now.lineno or 1) >= at)):
         stop = min(max(now.lineno or at, 1), len(lines))
         said = (f"With this edit Python would stop at line {stop} of the file, {lines[stop - 1].strip()[:100]!r}: "
                 f"{now.msg}.")
+        if was:
+            said += f" (Without it, Python stops at line {was.lineno}: {was.msg}.)"
     else:
+        was = above or was
         stop = at + n - 1
         above = lines[stop - 2] if stop >= 2 else ""
         said = (f"The file already does not parse without this edit (line {was.lineno}: {was.msg}), so Python "
@@ -2892,7 +2959,14 @@ class ReferenceF1aDispatcher:
                 return ResultEnvelope(ok=False, error=(
                     f"memory_edit refused, nothing was changed in {p.name}. {splice}With the "
                     f"splice, the file would have read:\n{after}"))
-            fit = _does_not_fit(text, new_text, replacement) if why else ""
+            if why and _fits_a_broken_file(text, new_text):
+                why = ""
+            changed = _changed_lines(text, new_text) or replacement
+            prose = _prose_line(changed) if why else 0
+            if prose:
+                why = (f"Python cannot read line {prose} of your text as code: "
+                       f"{changed.splitlines()[prose - 1].strip()[:100]!r}.")
+            fit = _does_not_fit(text, new_text, replacement) if why and not prose else ""
             if fit:
                 return ResultEnvelope(ok=False, error=(
                     f"memory_edit refused, nothing was changed in {p.name}. {fit}"))

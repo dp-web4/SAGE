@@ -2000,6 +2000,73 @@ def test_a_clash_in_a_file_that_already_does_not_parse_gives_both_space_counts()
     assert "starts with 4 spaces; the line above it would be 'y = 3', which starts with 0" in err, err
 
 
+def test_prose_below_a_line_of_code_is_still_called_prose():
+    """kimi's review of #1014: "else:" reads as code, so the whole text was called code."""
+    for new in ("else:\n    [remove these lines]", "    b = f(1,\n          k=2)\n[remove these lines]"):
+        n = len(new.splitlines())
+        err = _refused_edit("a = 1\nb = 2\n", start_line=2, end_line=2, new=new)
+        assert f"Python cannot read line {n} of your text as code: '[remove these lines]'" in err, err
+        assert "DELETE" in err and "Your text is code" not in err, err
+
+
+def test_lines_inside_brackets_are_not_called_prose():
+    from sage.gateway.reference_f1a import _prose_line
+    for src in ("f(\n  lr=0.1, n=2,\n  **kw\n)", "d = {\n  'a': 1,\n  'b': 2\n}",
+                "x = (a\n  .view(3)\n  and b\n)", "y = [i\n  for i in z\n  if i\n]", "else:",
+                's = """\nplain words here\n"""'):
+        assert _prose_line(src) == 0, src
+
+
+def test_a_new_error_above_an_old_one_is_the_one_reported():
+    """kimi's review of #1014: the old error is at line 4, and this edit stops Python at line 3."""
+    err = _refused_edit("for i in range(2):\n    a = i\nb = 2\ndef f(:\n", start_line=2, end_line=2,
+                        new="    a = 2\n        c = i")
+    assert "would stop at line 3 of the file, 'c = i': unexpected indent" in err, err
+    assert "Without it, Python stops at line 4" in err and "cannot check" not in err, err
+
+
+def test_a_later_stray_bracket_does_not_hide_the_new_error():
+    err = _refused_edit("for i in range(2):\n    a = i\nb = 2\nc = 3\n))\n", start_line=2, end_line=2,
+                        new="    a = 2\n        c = i")
+    assert "would stop at line 3 of the file, 'c = i': unexpected indent" in err, err
+
+
+def test_a_new_error_just_below_the_edit_and_above_an_old_one_is_reported():
+    err = _refused_edit("x = f(\n    1,\n)\ny = 2\ndef g(:\n", start_line=2, end_line=2, new="    2\n)")
+    assert "would stop at line 4 of the file, ')': unmatched ')'" in err, err
+
+
+def _edit_broken(src, line, new):
+    disp, root = _disp()
+    f = Path(root) / "scratch" / "n.py"
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(src)
+    return disp(BeingIntent("memory_edit", {"path": "scratch/n.py", "start_line": line, "end_line": line,
+                                            "new": new}), _ALLOW), f
+
+
+def test_a_repair_lands_when_the_file_has_another_error_further_down():
+    for src, line, new in (("if a:\n    x = 1\nelse\n    x = 2\ny = 3\ndef f(:\n", 3, "else:"),
+                           ("try:\n    x = 1\nexcept E as:\n    pass\ny = 3\ndef f(:\n", 3, "except E as e:")):
+        r, f = _edit_broken(src, line, new)
+        assert r.ok, r.error
+        assert f.read_text().splitlines()[line - 1] == new
+
+
+def test_a_broken_file_does_not_let_prose_or_a_second_bracket_in():
+    tail = "y = 3\nz = 4\ndef f(:\n"
+    for src, line, new in (("if a:\n    x = 1\nelse\n    x = 2\n" + tail, 3, "[remove these lines]"),
+                           ("if a:\n    x = 1\nelse\n    x = 2\n" + tail, 3, "else:\n    [remove these lines]"),
+                           ("x = f(\n    1 2\n)\n" + tail, 2, "    1, 2\n)"),
+                           ("def f(:\n    pass\nx = 1\nz = 2\n", 3, "[remove these lines]"),
+                           # the docstring's closing quotes are gone: Python reads anything there
+                           ('def g():\n    """Doc.\n    ))\n    return 1\n', 3, "[remove these lines]"),
+                           # CPython names the stray bracket on line 4, not the prose on line 2
+                           ("a = 1\nb = 2\nc = 3\n))\n", 2, "[remove these lines]")):
+        r, f = _edit_broken(src, line, new)
+        assert not r.ok and f.read_text() == src, (new, r)
+
+
 def test_prose_keeps_the_prose_refusal_however_it_is_indented():
     for new in ("[remove these lines]", "    [remove these lines]", "Applying fix 1 to this line"):
         err = _refused_edit("a = 1\nb = 2\n", start_line=2, end_line=2, new=new)
