@@ -227,3 +227,70 @@ def test_one_omitted_copy_is_said_in_the_singular():
            + '  [Previous line repeated 1 more time]\nRecursionError: x\n')
     h = _run_headline(1, err, ["a.py"])
     assert 'is in the traceback 4 times in a row' in h and 'repeated 1 more time]"' in h, h
+
+
+# A made-up script. Two warnings quote lines 12 and 30; the line that raised, 31, is quoted once,
+# above the library's frames.
+_LINE31_TB = ('/work/fit.py:12: UserWarning: this call copies its input\n'
+              '  table = lib.copy(rows)\n'
+              '/work/fit.py:30: UserWarning: this call copies its input\n'
+              '  width = lib.measure(lib.copy(table), unit="mm")\n'
+              'Traceback (most recent call last):\n'
+              '  File "/work/fit.py", line 44, in main\n'
+              '    report = summarise(table, names,\n'
+              '             ^^^^^^^^^^^^^^^^^^^^^^^\n'
+              '  File "/work/fit.py", line 31, in summarise\n'
+              '    height = lib.measure(names) * 2\n'
+              '             ^^^^^^^^^^^^^^^^^^\n'
+              + f'  File "{_LIB_MOD}", line 1739, in _wrapped_call_impl\n'
+                '    return self._call_impl(*args, **kwargs)\n' * 6
+              + "TypeError: measure(): argument 'input' must be Table, not list\n")
+
+
+def test_the_line_that_raised_is_quoted():
+    h = _run_headline(1, _LINE31_TB, ["fit.py"])
+    assert "Line 31 reads: `height = lib.measure(names) * 2`." in h, h
+    assert "width" not in h and "_call_impl" not in h and "report" not in h, h
+
+
+def test_the_quoted_line_survives_compaction():
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    for _ in range(2):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": []})
+        msgs.append({"role": "tool", "content": _run_message(1, "", _LINE31_TB, ["fit.py"])})
+    msgs.append({"role": "tool", "content": "x" * 60000})
+    out, elided = compact_convo(msgs, _LLM16k())
+    assert elided and _ELIDED_SIGIL in out[3]["content"]
+    assert "Line 31 reads: `height = lib.measure(names) * 2`." in out[3]["content"], out[3]["content"]
+
+
+def test_no_line_is_quoted_when_python_printed_none():
+    """Code run from a string has no source text: the next line is a frame, or the exception."""
+    err = ('Traceback (most recent call last):\n  File "/work/a.py", line 3, in <module>\n'
+           '  File "/work/a.py", line 9, in f\nValueError: x\n')
+    h = _run_headline(1, err, ["a.py"])
+    assert "line 9 of a.py, in f" in h and "reads:" not in h, h
+
+
+def test_a_chained_tracebacks_line_is_not_quoted_as_the_last_ones():
+    err = ('Traceback (most recent call last):\n  File "/work/a.py", line 3, in f\n    first()\n'
+           'KeyError: 1\n\nDuring handling of the above exception, another exception occurred:\n\n'
+           f'Traceback (most recent call last):\n  File "{_LIB_MOD}", line 7, in g\n    lib()\n'
+           'ValueError: x\n')
+    h = _run_headline(1, err, ["a.py"])
+    assert "No frame of the traceback is in a file this run staged." in h and "first()" not in h, h
+
+
+def test_a_long_source_line_is_cut_and_the_headline_stays_whole():
+    err = _LINE31_TB.replace("(names) * 2", "(names)" + " + 0" * 900)
+    h = _run_headline(1, err, ["fit.py"])
+    assert "Line 31 reads: `height = lib.measure(names) + 0" in h and " …`." in h, h
+    assert len(h) < HEADLINE_KEEP_MAX
+
+
+def test_a_real_run_quotes_its_own_line():
+    d = tempfile.mkdtemp(prefix="run-headline-")
+    open(os.path.join(d, "r.py"), "w").write("def f(x):\n    return x[\"k\"] + 1\n\nf({})\n")
+    r = subprocess.run([sys.executable, "r.py"], cwd=d, capture_output=True, text=True)
+    h = _run_headline(r.returncode, r.stderr, ["r.py"], stage=d)
+    assert 'Line 2 reads: `return x["k"] + 1`.' in h, h

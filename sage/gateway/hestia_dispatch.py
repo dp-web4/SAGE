@@ -6674,6 +6674,7 @@ def _run_ended(rc: int, stderr: str) -> str:
 _TB_FRAME = re.compile(r'^  File "([^"]+)", line (\d+), in (.+)$')
 _TB_REPEAT = re.compile(r'^\s*\[Previous line repeated (\d+) more times?\]\s*$')
 RUN_HEADLINE_EXC_MAX = 300
+RUN_HEADLINE_SRC_MAX = 160
 
 
 def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
@@ -6722,13 +6723,20 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     "[Previous line repeated 964 more times]", in the middle of a 6 KB traceback that the being's
     window cuts. Its next record called the RecursionError "a separate issue" and named no line.
     So when Python prints that marker under a frame in the run's own file, the headline quotes
-    the frame and the count: both are printed in stderr, so this is not an inferred cause."""
+    the frame and the count: both are printed in stderr, so this is not an inferred cause.
+
+    THE LINE'S OWN TEXT IS QUOTED (2026-12-17). The headline gave only the number of the line that
+    raised. Its text was in the middle of stderr, under warnings that quote other lines and above
+    the library's frames: the part compaction cuts. A reader of the cut result had a number and
+    someone else's code. Python prints the text under the frame, so it is quoted as printed, one
+    line, and left out when Python printed none."""
     if rc == 0 or "Traceback (most recent call last)" not in (stderr or ""):
         return ""
     lines = stderr.splitlines()
     last_frame = -1
     own = None
     caller = None
+    src = ""             # the text of own's line, as the traceback prints it
     repeat = None        # (base, line, func, copies printed, copies Python left out): own frame
     run_key, run_n = None, 0
     names = {os.path.basename(f) for f in (files or ())}
@@ -6751,6 +6759,9 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
             run_key = key
             if mine:
                 caller, own = own, (base, m.group(2), m.group(3).strip())
+                # the source text Python prints under a frame: four spaces in, never a marker row
+                nxt = lines[i + 1] if i + 1 < len(lines) else ""
+                src = nxt.strip() if nxt.startswith("    ") and nxt.strip(" ~^") else ""
     if last_frame < 0:
         return ""
     # The exception line is the first line after the last frame that is not the frame's
@@ -6771,6 +6782,10 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     where = (f" It was raised at line {own[1]} of {own[0]}, in {own[2]}: the last frame of the "
              f"traceback that is in your own file." if own else
              " No frame of the traceback is in a file this run staged.")
+    if own and src:
+        if len(src) > RUN_HEADLINE_SRC_MAX:
+            src = src[:RUN_HEADLINE_SRC_MAX] + " …"
+        where += f" Line {own[1]} reads: `{src}`."
     if own and caller:
         where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
                   f"in {caller[2]}: that line made the call.")
