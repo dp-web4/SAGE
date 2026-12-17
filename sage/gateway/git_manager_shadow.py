@@ -12,6 +12,11 @@ THE ASK COMES BEFORE THE PUSH. The manager refreshes its copy of the repository 
 "new" means unreachable from every branch that copy holds. Asked after the push, every commit is
 already on the remote branch and the answer is always `nothing_to_publish`.
 
+FETCHES ARE ASKED ABOUT TOO (`ask_checkout`). pr_open and pr_sync fetch their base from origin; the
+manager's `checkout` verb (hestia #1862) answers whether the law would let this being take that branch
+through it, and how much it would send. Asked before the fetch, from what the worktree holds; the bundle
+is counted and dropped, and the fetch still goes to origin.
+
 NEVER IN THE WAY. Off unless SAGE_GIT_MANAGER_SOCKET names the socket. Any failure (no socket, a slow
 manager, a bundle git will not make) is an answer of its own, `asked: false`, and never fails the verb.
 SAGE_GIT_MANAGER_TIMEOUT is ONE deadline for the whole ask, packaging included: the bundle and every
@@ -80,10 +85,12 @@ def _bundle(worktree: str, base_ref: str, bundle: Path, env: Optional[dict], dea
     return None
 
 
-def _request(sock_path: str, header: dict, bundle: Path, deadline: float) -> dict:
-    """One request: a JSON header line, the bundle bytes, then the manager's one JSON answer line. Every socket
-    operation gets only what is left of `deadline`, never a fresh timeout of its own."""
-    header = dict(header, bundle_bytes=bundle.stat().st_size)
+def _request(sock_path: str, header: dict, bundle: Optional[Path], deadline: float) -> dict:
+    """One request: a JSON header line, the bundle bytes (a push), then the manager's JSON answer line, then
+    for a checkout the `bundle_bytes` bytes of bundle the answer announced. Those are drained and counted
+    (`received_bytes`), never written anywhere: a shadow takes nothing. Every socket operation gets only what
+    is left of `deadline`, never a fresh timeout of its own."""
+    header = dict(header, bundle_bytes=bundle.stat().st_size if bundle else 0)
 
     def budget(stage: str) -> None:
         s.settimeout(_remaining(deadline, stage))
@@ -94,27 +101,42 @@ def _request(sock_path: str, header: dict, bundle: Path, deadline: float) -> dic
         try:
             budget("sending the request")
             s.sendall((json.dumps(header) + "\n").encode())
-            with open(bundle, "rb") as f:
-                while chunk := f.read(1 << 20):
-                    budget("sending the bundle")
-                    s.sendall(chunk)
+            if bundle:
+                with open(bundle, "rb") as f:
+                    while chunk := f.read(1 << 20):
+                        budget("sending the bundle")
+                        s.sendall(chunk)
             s.shutdown(socket.SHUT_WR)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the manager answered early (a refusal before reading the bundle): read it
-        data = b""
+        data, answer, rest = b"", None, 0
         try:
             while True:
-                budget("waiting for the manager's answer")
+                budget("waiting for the manager's answer" if answer is None else "draining the bundle")
                 chunk = s.recv(65536)
                 if not chunk:
                     break
-                data += chunk
+                if answer is None:
+                    data += chunk
+                    if b"\n" in data:
+                        line, _, tail = data.partition(b"\n")
+                        answer = json.loads(line.decode("utf-8", "replace"))
+                        rest = len(tail)
+                else:
+                    rest += len(chunk)
         except ConnectionResetError:
             pass
-    text = data.decode("utf-8", "replace").strip()
-    if not text:
-        raise RuntimeError("the manager closed without answering")
-    return json.loads(text.splitlines()[-1])
+    if answer is None:
+        text = data.decode("utf-8", "replace").strip()
+        if not text:
+            raise RuntimeError("the manager closed without answering")
+        answer = json.loads(text)
+    if answer.get("bundle_bytes"):
+        answer["received_bytes"] = rest
+    return answer
+
+
+ADVISORY_FETCH = "advisory: the fetch still went to origin"
 
 
 def summarize(answer: dict) -> str:
@@ -123,6 +145,11 @@ def summarize(answer: dict) -> str:
         return f"not asked: {answer.get('why', '?')}"
     a = answer.get("answer") or {}
     if a.get("ok"):
+        if answer.get("kind") == "checkout":
+            if a.get("up_to_date"):
+                return f"would answer: already up to date ({ADVISORY_FETCH})"
+            return (f"would serve {a.get('commits', '?')} commit(s), {a.get('bundle_bytes', '?')} bytes "
+                    f"({ADVISORY_FETCH})")
         return "would publish (advisory: the manager published nothing)"
     if a.get("code") == "law.unavailable":
         # not a refusal: the law gave no answer either way (NOVA, SAGE #973)
@@ -140,28 +167,14 @@ def summarize(answer: dict) -> str:
     return line
 
 
-def ask(worktree: str, branch: str, base_ref: str, verb: str, *, memory_root: Optional[str] = None,
-        env: Optional[dict] = None, force: bool = False) -> Optional[dict]:
-    """Ask the manager about pushing `base_ref..HEAD` of `worktree` to `branch`. None when not configured.
-
-    Returns {"asked": bool, "answer"|"why", "summary", "ms", ...}. Never raises."""
-    sock = configured()
-    if not sock:
-        return None
+def _shadow(out: dict, memory_root: Optional[str], work) -> dict:
+    """Run one ask under ONE deadline (packaging and every socket operation draw on it; NOVA, SAGE #973),
+    turn any failure into `asked: false`, and journal the full answer. Never raises."""
     started = time.monotonic()
     budget = _timeout()
-    deadline = started + budget   # ONE deadline for packaging and every socket operation (NOVA, SAGE #973)
-    out: dict = {"verb": verb, "branch": branch, "base": base_ref, "socket": sock}
+    deadline = started + budget
     try:
-        with tempfile.TemporaryDirectory(prefix="sage-gm-") as td:
-            bundle = Path(td) / "push.bundle"
-            failed = _bundle(worktree, base_ref, bundle, env, deadline)
-            if failed:
-                out.update(asked=False, why=failed)
-            else:
-                header = {"verb": "push", "repo": os.environ.get(REPO_ENV) or "SAGE", "branch": branch,
-                          "force": bool(force)}
-                out.update(asked=True, answer=_request(sock, header, bundle, deadline))
+        work(out, deadline)
     except (_BudgetSpent, socket.timeout) as e:
         stage = str(e) if isinstance(e, _BudgetSpent) else "waiting on the manager"
         out.update(asked=False, why=f"timeout: the {budget:g} s budget ran out {stage}")
@@ -177,3 +190,63 @@ def ask(worktree: str, branch: str, base_ref: str, verb: str, *, memory_root: Op
         except OSError:
             pass  # the answer still reaches the verb's result
     return out
+
+
+def ask(worktree: str, branch: str, base_ref: str, verb: str, *, memory_root: Optional[str] = None,
+        env: Optional[dict] = None, force: bool = False) -> Optional[dict]:
+    """Ask the manager about pushing `base_ref..HEAD` of `worktree` to `branch`. None when not configured.
+
+    Returns {"asked": bool, "answer"|"why", "summary", "ms", ...}. Never raises."""
+    sock = configured()
+    if not sock:
+        return None
+
+    def work(out: dict, deadline: float) -> None:
+        with tempfile.TemporaryDirectory(prefix="sage-gm-") as td:
+            bundle = Path(td) / "push.bundle"
+            failed = _bundle(worktree, base_ref, bundle, env, deadline)
+            if failed:
+                out.update(asked=False, why=failed)
+            else:
+                header = {"verb": "push", "repo": os.environ.get(REPO_ENV) or "SAGE", "branch": branch,
+                          "force": bool(force)}
+                out.update(asked=True, answer=_request(sock, header, bundle, deadline))
+
+    return _shadow({"verb": verb, "branch": branch, "base": base_ref, "socket": sock}, memory_root, work)
+
+
+HAVES_MAX = 256    # the manager's own bound on the commits a checkout may say it holds
+
+
+def _haves(worktree: str, env: Optional[dict], deadline: float) -> list:
+    """What this worktree holds, as the manager's client sends it: HEAD, then the newest branch and
+    remote-tracking heads. Full SHAs only: the manager refuses an abbreviation."""
+    def run(*args: str) -> str:
+        r = subprocess.run(["git", *args], cwd=worktree, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=_remaining(deadline, "listing what it holds"))
+        return r.stdout if r.returncode == 0 else ""
+    head = run("rev-parse", "-q", "--verify", "HEAD^{commit}").strip()
+    refs = [ln.split()[0] for ln in run("for-each-ref", "--sort=-committerdate", f"--count={HAVES_MAX}",
+                                        "--format=%(objectname) %(objecttype)", "refs/heads",
+                                        "refs/remotes").splitlines() if ln.endswith(" commit")]
+    return list(dict.fromkeys(([head] if head else []) + refs))[:HAVES_MAX]
+
+
+def ask_checkout(worktree: str, ref: str, verb: str, *, memory_root: Optional[str] = None,
+                 env: Optional[dict] = None) -> Optional[dict]:
+    """Ask the manager what it WOULD answer to a checkout of `ref`, the branch this verb is about to fetch
+    from origin. None when not configured. Returns the same shape as `ask`, with kind "checkout". Never
+    raises, and takes nothing: the bundle the manager sends is counted and dropped.
+
+    THE ASK COMES BEFORE THE FETCH, as a push's comes before the push: the worktree's heads are what it
+    holds, and after the fetch it holds the branch's head, so the answer would always be "up to date"."""
+    sock = configured()
+    if not sock:
+        return None
+
+    def work(out: dict, deadline: float) -> None:
+        header = {"verb": "checkout", "repo": os.environ.get(REPO_ENV) or "SAGE", "ref": ref,
+                  "haves": _haves(worktree, env, deadline)}
+        out.update(asked=True, haves=len(header["haves"]), answer=_request(sock, header, None, deadline))
+
+    return _shadow({"kind": "checkout", "verb": verb, "ref": ref, "socket": sock}, memory_root, work)
