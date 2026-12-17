@@ -60,6 +60,44 @@ def test_the_note_says_where_the_call_pointed_and_never_what_it_would_have_writt
             assert all(x in intent for x in shown), (kind, eff, intent)
 
 
+def test_an_argument_is_shown_only_on_the_tool_it_locates_something_for():
+    # kimi, SAGE #1012: one list for every tool let a memory_write carry private text out in `context`.
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    every_name = sorted({a for shown in e._NOTE_ARGS.values() for a in shown})
+    for eff in sorted(set(e._REGISTRY) | set(e._NOTE_ARGS)):
+        shown = e._NOTE_ARGS.get(eff, {})
+        args = {a: secret for a in every_name if shown.get(a) != "said"}
+        t = open(e.write_note("b", BeingIntent(eff, args), _ref("society.unreachable", "x"), "society", {})).read()
+        assert secret not in t, eff
+        assert t.count(f"<{len(secret)} chars") >= 10, eff
+
+
+def test_a_listed_argument_with_the_wrong_shape_is_withheld():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    for eff, args in (("search", {"pattern": "x", "context": secret, "names": [secret], "n": {"a": secret}}),
+                      ("search", {"pattern": [secret]}),
+                      ("request_scope", {"path": "/o/d", "reason": {"why": secret}}),
+                      ("memory_read", {"path": [secret], "start_line": secret}),
+                      ("memory_write", {"path": "journal.md\n" + secret}),
+                      ("memory_write", {secret: "x"})):
+        t = open(e.write_note("b", BeingIntent(eff, args), _ref("mrh.path", "outside"), "scope", {})).read()
+        assert secret not in t, (eff, list(args))
+
+
+def test_the_verdict_does_not_repeat_what_the_arguments_withheld():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    ref = _ref("mrh.path", f"'write_note' -> /home/b/{secret} is outside your granted scope")
+    t = open(e.write_note("b", BeingIntent("memory_write", {"path": secret}), ref, "scope", {})).read()
+    assert secret not in t and "is outside your granted scope" in t
+
+
+def test_every_listed_tool_exists():
+    assert not set(e._NOTE_ARGS) - set(e._REGISTRY)
+
+
 def test_the_note_keeps_what_the_arbiter_rules_on():
     e.NOTE_DIR = tempfile.mkdtemp()
     for eff, args in (("request_scope", {"path": "/o/d", "reason": "to read the build log"}),

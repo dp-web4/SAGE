@@ -167,27 +167,75 @@ def _file_scope_request(member: str, path: str, why: str, endpoint: str,
 # every value in it leaves the being's machine, while a being's journal, todo and notes stay on it
 # (dp, 2026-12-16). Until that day the note carried `json.dumps(intent.args)[:300]`, which for a refused
 # memory_write is the opening of the very entry the being tried to keep. A ruling needs WHERE the call
-# pointed, never what it would have written, so this lists what may be shown: an argument nobody has
-# thought about yet is withheld.
-_NOTE_ARGS = frozenset({"path", "file_path", "root", "start_line", "end_line", "from_line", "lines", "n",
-                        "context", "top_k", "op", "to", "names", "deny_hash"})
-# Words the being addressed to whoever rules, and what it searched for (a search is a witnessed act).
-_NOTE_ARGS_BY_EFFECTOR = {"request_scope": {"reason"}, "request_run": {"why"}, "appeal": {"reason"},
-                          "search": {"pattern"}}
+# pointed, never what it would have written.
+#
+# Each (tool, argument) pair is listed with the shape its value must have. A pair nobody has listed is
+# withheld, and so is a listed one whose value has another shape: nothing upstream checks either, so
+# `context` is a line count on `search` and could be a paragraph on `memory_write` (kimi, SAGE #1012).
+_SHAPES = {
+    "path": re.compile(r"\S{1,200}"),                     # prose has spaces; a path here almost never does
+    "word": re.compile(r"[\w.:/~^@-]{1,80}"),
+    "count": re.compile(r"-?\d{1,9}"),
+    "flag": re.compile(r"(?i:true|false|yes|no|0|1)"),
+    "said": re.compile(r"(?s:.*)"),                       # words for whoever rules, or a search pattern
+}
+_NOTE_ARGS = {
+    "memory_read": {"path": "path", "start_line": "count", "end_line": "count", "from_line": "count",
+                    "lines": "count"},
+    "memory_write": {"path": "path", "file_path": "path"},
+    "memory_edit": {"path": "path", "start_line": "count", "end_line": "count"},
+    "retire_note": {"path": "path"},
+    "run": {"path": "path"},
+    "request_run": {"path": "path", "file_path": "path", "why": "said"},
+    "request_scope": {"path": "path", "reason": "said"},
+    "appeal": {"deny_hash": "word", "reason": "said"},
+    "search": {"path": "path", "pattern": "said", "n": "count", "context": "count", "skip": "count",
+               "names": "flag"},
+    "git_read": {"op": "word", "path": "path", "rev": "word", "rev2": "word", "n": "count",
+                 "start_line": "count"},
+    "git_restore": {"path": "path", "rev": "word"},
+    "git_clean": {"path": "path"},
+    "check": {"target": "path"},
+    "camera": {"out_path": "path", "device": "path"},
+    "pr_sync": {"op": "word"},
+    "pr_read": {"repo": "word", "number": "count", "last": "count"},
+    "pr_review": {"repo": "word", "number": "count"},
+    "recall": {"top_k": "count", "idx": "count"},
+    "peer_ask": {"to": "word"},
+    "say": {"to": "word"},
+    "mesh": {"to": "word", "kind": "word"},
+    "channel_egress": {"channel": "word"},
+}
+_ARG_NAME = re.compile(r"[A-Za-z_]\w{0,39}")
+
+
+def _may_show(effector: str, name: str, value: Any) -> bool:
+    shape = _NOTE_ARGS.get(effector, {}).get(name)
+    return bool(shape) and isinstance(value, (str, int)) and bool(_SHAPES[shape].fullmatch(str(value)))
 
 
 def _args_for_note(intent: BeingIntent) -> Dict[str, Any]:
-    """The refused call's arguments, safe to leave the machine: locators as they were, any other value
-    as its size."""
-    shown = _NOTE_ARGS | _NOTE_ARGS_BY_EFFECTOR.get(intent.effector, set())
+    """The refused call's arguments, safe to leave the machine: what `_NOTE_ARGS` lists as it was, any
+    other value as its size."""
     out: Dict[str, Any] = {}
-    for k, v in (intent.args or {}).items():
-        if k in shown:
+    for i, (k, v) in enumerate((intent.args or {}).items()):
+        if _may_show(intent.effector, k, v):
             out[k] = v[:200] if isinstance(v, str) else v
         else:
             size = len(v if isinstance(v, str) else json.dumps(v, default=str))
-            out[k] = f"<{size} chars, not copied here>"
+            # the NAME is the being's text too when a call is malformed
+            name = k if _ARG_NAME.fullmatch(str(k)) else f"<argument {i + 1}, name not copied here>"
+            out[name] = f"<{size} chars, not copied here>"
     return out
+
+
+def _reason_for_note(intent: BeingIntent, reason: str) -> str:
+    """The verdict's own words. A deny quotes the path it judged, so a withheld argument that the law
+    read as a path is in there as well."""
+    for k, v in (intent.args or {}).items():
+        if isinstance(v, str) and len(v) >= 12 and not _may_show(intent.effector, k, v):
+            reason = reason.replace(v, "<not copied here>")
+    return reason
 
 
 def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str, extra: Dict[str, Any]) -> str:
@@ -208,7 +256,7 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
     body = (f"---\nkind: {kind}\nmember: {member}\neffector: {intent.effector}\nrule: {v.rule if v else ''}\n"
             f"stage: {v.stage if v else ''}\nts: {ts}\n---\n\n# {member}: {kind} — `{intent.effector}` refused\n\n"
             f"**intent**: `{intent.effector}({json.dumps(_args_for_note(intent))[:600]})`\n\n"
-            f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {(v.reason if v else env.error or '')[:500]}\n\n"
+            f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {_reason_for_note(intent, (v.reason if v else env.error) or '')[:500]}\n\n"
             f"**routing**: {json.dumps(extra)[:600]}\n\n")
     how = {
         "scope": ("## What the seat can do now\n- Pre-review: is the path inside the being's own memory and does the protocol below hold?\n"
