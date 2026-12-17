@@ -83,6 +83,7 @@ def test_without_the_flag_the_full_beat_runs_as_before(beat):
 
 @pytest.mark.parametrize("count", [None, 17])
 def test_account_records_one_attempt_even_without_provider_counts(beat, monkeypatch, count):
+    from sage.gateway.being_tool_loop import ATTEMPT_SERVER_TIMING
     monkeypatch.setattr(beat.llm, "get_chat_response", lambda msgs: {
         "content": "", "raw": {} if count is None else {"eval_count": count}})
     rec, _ = beat(preempt=True, answer_woke=True)
@@ -90,7 +91,9 @@ def test_account_records_one_attempt_even_without_provider_counts(beat, monkeypa
     assert gen["retried"] == 0
     assert gen["attempts"] == [{"phase": "account", "num_predict": None,
                                 "done_reason": None, "prompt_eval_count": None,
-                                "eval_count": count, "transport_error": False}]
+                                "eval_count": count, "transport_error": False,
+                                # no server timing reported: unknown, not zero (#955)
+                                **{k: None for k in ATTEMPT_SERVER_TIMING}}]
 
 
 def test_r3_needs_preemption_on(beat):

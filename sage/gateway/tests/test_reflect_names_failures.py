@@ -29,12 +29,12 @@ def test_the_745_beat_names_both_failed_edits_and_does_not_say_clean_alone():
     explore = SimpleNamespace(trace=[_edit(), _edit(), RUN_OK, RUN_OK])
     assert refused_this_beat(explore, None) is False
     failed = failed_this_beat(explore, None)
-    assert failed == ["memory_edit scratch/xor_numpy_only.py: that text is not in "
+    assert failed == ["memory_edit scratch/xor_numpy_only.py (old began 'a'): that text is not in "
                       "'scratch/xor_numpy_only.py', so nothing was changed"], failed
     p = reflect_prompt(refused=False, failed=failed, **KW)
     assert "No act of yours this beat is recorded as refused" in p
     assert "FAILED and did not do what you asked, so do not record them as done" in p
-    assert "memory_edit scratch/xor_numpy_only.py: that text is not in" in p
+    assert "memory_edit scratch/xor_numpy_only.py (old began 'a'): that text is not in" in p
     assert "da1 is assigned" not in p, "the first line of the error only"
 
 
@@ -52,7 +52,7 @@ def test_a_failure_fixed_later_in_the_beat_is_not_named():
     other = SimpleNamespace(trace=[_edit(), _edit(path="other.py", ok=True)])
     assert len(failed_this_beat(other, None)) == 1
     again = SimpleNamespace(trace=[_edit(), _edit(ok=True), _edit(error="again")])
-    assert failed_this_beat(again, None) == ["memory_edit scratch/xor_numpy_only.py: again"]
+    assert failed_this_beat(again, None) == ["memory_edit scratch/xor_numpy_only.py (old began 'a'): again"]
 
 
 def test_a_refusal_is_not_a_failure_and_keeps_its_question():
@@ -60,11 +60,11 @@ def test_a_refusal_is_not_a_failure_and_keeps_its_question():
     beat = SimpleNamespace(trace=[denied, _edit(path="b.py")])
     assert refused_this_beat(beat, None) is True
     failed = failed_this_beat(beat, None)
-    assert failed == ["memory_edit b.py: " + NOT_IN.splitlines()[0]]
+    assert failed == ["memory_edit b.py (old began 'a'): " + NOT_IN.splitlines()[0]]
     p = reflect_prompt(refused=True, failed=failed, **KW)
-    assert "what was refused and why you think so" in p and "memory_edit b.py:" in p
+    assert "what was refused and why you think so" in p and "memory_edit b.py (old began 'a'):" in p
     # unknown refusal state keeps the question too, failures still named
-    assert "memory_edit b.py:" in reflect_prompt(refused=None, failed=failed, **KW)
+    assert "memory_edit b.py (old began 'a'):" in reflect_prompt(refused=None, failed=failed, **KW)
     assert reflect_prompt(refused=True, **KW) == REFLECT.format(**KW)
 
 

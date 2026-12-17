@@ -136,6 +136,20 @@ def raising_num_ctx(model: str, instance_root) -> int:
         return 8192
 
 
+def _RAISING_IMAGE_REFUSAL():
+    """A raising session is not a heartbeat: a picture read here is never attached to a beat
+    (heartbeat.looked_file_paths reads only the previous BEAT's record), so memory_read must not
+    promise it (SAGE #850 follow-up, 2026-11-30)."""
+    return ("this is a raising session, not a heartbeat, and only a heartbeat's next beat carries a "
+            "picture you read; read it during a beat to see it")
+
+
+# The consolidator writes a block as bold that opens on the keyword: `**BLOCK: text.**`, `**BLOCKER:** text`,
+# `**HARD BLOCKER: text**` (legion S4-S15). The gate and the resolver read this one pattern, so a resolution can
+# only clear a block the gate would have raised (SAGE #1002).
+_BLOCK_DIRECTIVE = r'\*\*(?:HARD )?(BLOCK|BLOCKER):'
+
+
 class OllamaRaisingSession:
     """
     Raising session for any SAGE instance using OllamaIRP.
@@ -346,7 +360,7 @@ class OllamaRaisingSession:
         if re.search(r'## Block Resolution.*?UNBLOCKED', log_text, re.DOTALL | re.IGNORECASE):
             # Find if resolution is AFTER the last block
             last_block_pos = max(
-                (m.end() for m in re.finditer(r'\*\*(BLOCK|BLOCKER):', log_text, re.IGNORECASE)),
+                (m.end() for m in re.finditer(_BLOCK_DIRECTIVE, log_text, re.IGNORECASE)),
                 default=0
             )
             last_resolution_pos = max(
@@ -364,15 +378,13 @@ class OllamaRaisingSession:
 
         latest = sessions[-1]
 
-        # Check for BLOCK/BLOCKER keywords
-        if re.search(r'\b(BLOCK|BLOCKER):', latest, re.IGNORECASE):
-            # Extract the blocker message (everything after BLOCK: or BLOCKER:)
-            match = re.search(r'\*\*(BLOCK|BLOCKER):\*\*\s*(.*?)(?=\n\n|\Z)', latest, re.DOTALL | re.IGNORECASE)
-            if match:
-                blocker_text = match.group(2).strip()
-                return f"Consolidation has set a BLOCK directive:\n\n{blocker_text[:500]}"
-            else:
-                return "Consolidation has set a BLOCK directive. Check raising_log.md for details."
+        # A BLOCK DIRECTIVE IS THE BOLD FORM ONLY, read by the same _BLOCK_DIRECTIVE as the resolver above. The bare
+        # `\b(BLOCK|BLOCKER):` matched session prose: "a code block: S-P-R-O-U-T ..." stopped pub's raising from
+        # 2026-12-02 (52 refused runs), and "It produced a JSON block: ..." stopped HUB's from 2026-07-29 (SAGE #934).
+        match = re.search(_BLOCK_DIRECTIVE + r'(?:\*\*)?\s*(.*?)(?=\n\n|\Z)', latest, re.DOTALL | re.IGNORECASE)
+        if match:
+            blocker_text = match.group(2).strip().rstrip('*').strip()
+            return f"Consolidation has set a BLOCK directive:\n\n{blocker_text[:500]}"
 
         return None
 
@@ -1587,7 +1599,8 @@ RESPONSE STYLE:
                 dispatcher = HestiaF1aDispatcher(
                     _pid, memory_root=str(self.instance.root),
                     publish_fn=make_forum_publisher(_ppd, _pid) if os.path.isdir(_ppd) else None,
-                    worktree=worktree, camera_source=camera_source)
+                    worktree=worktree, camera_source=camera_source,
+                    image_refusal=_RAISING_IMAGE_REFUSAL)
             except Exception as _e:
                 print(f"[tools] real F1a unavailable ({type(_e).__name__}); using reference dispatcher")
                 from sage.gateway.hestia_witness import make_hestia_witness_fn
@@ -1598,7 +1611,8 @@ RESPONSE STYLE:
                 # being sees the same verdict on both dispatchers.
                 dispatcher = ReferenceF1aDispatcher(
                     memory_root=str(self.instance.root),
-                    witness_fn=make_hestia_witness_fn(f"{getattr(self, 'machine', 'sprout')}-being"))
+                    witness_fn=make_hestia_witness_fn(f"{getattr(self, 'machine', 'sprout')}-being"),
+                    image_refusal=_RAISING_IMAGE_REFUSAL)
             client = BeingGateClient(
                 member_id=f"{getattr(self, 'machine', 'sprout')}-being",
                 identity_path=str(self.instance.identity),

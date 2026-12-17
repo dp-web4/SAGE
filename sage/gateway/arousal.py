@@ -129,7 +129,79 @@ def _gui(label: str) -> str:
     return f"gui/{os.getuid()}/{label}"
 
 
+# The feeder (the machine's account) and the beat (the being's, once it has one) both write this file, and each
+# has its own "~". The default is unchanged; a being's own units are given SAGE_PENDING_EVENTS explicitly
+# (entity_units), and after a cutover the machine's side is given the same value. It does not follow
+# SAGE_BODY_DIR by itself: on a machine that sets that variable for some units and not others, two processes
+# would then keep two pending sets, and events written to one would never be read (nomad and hub on #879).
 PENDING_PATH = os.path.expanduser(os.getenv("SAGE_PENDING_EVENTS", "~/.sprout/pending_events.json"))
+
+# THE WAKE DOOR (SAGE #834). A beat is started by asking the user manager that owns the beat unit. While the
+# being runs as the operator, every waker (the presence feeder, a seat answering, the daemon) asks its own
+# manager and that is the right one. Once the being has its own account the unit is in ITS manager, and a waker
+# of another account cannot ask it: `systemctl --user` reaches only the caller's own.
+# So a waker outside the being's account is given SAGE_WAKE_DOOR, a directory in the being's home that the
+# being's manager watches. Waking is then creating an empty file there. The being's side (`arousal door`)
+# empties the directory and does what the waker would have done itself: start a beat, or arm the next one if a
+# beat is running. A knock carries nothing: no words, no sender, no authority. What happened is in the pending
+# set, as before. Unset, nothing here changes.
+WAKE_DOOR = os.environ.get("SAGE_WAKE_DOOR", "").strip()
+
+
+def _knock() -> dict:
+    """Ask the being's own manager for a beat by leaving a file at its door. Never raises."""
+    try:
+        fd = os.open(os.path.join(WAKE_DOOR, f"wake-{os.getpid()}-{time.time_ns()}"),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
+        os.close(fd)
+    except OSError as e:
+        return {"knocked": False, "wake_error": f"the wake door {WAKE_DOOR} could not be written ({e.strerror or e})"}
+    return {"knocked": True}
+
+
+def answer_door(door: str) -> dict:
+    """The being's side: empty the door, then start a beat or queue one behind the running beat.
+
+    EVERYTHING IS REMOVED, NOT ONLY THE KNOCKS (nomad and hub on #879). The being's manager runs this whenever
+    the directory is not empty, and checks again the moment it finishes. An entry left behind (a stray file, a
+    subdirectory, a knock that could not be unlinked) would start it again at once, with nothing to do, until
+    systemd's start limit failed the watcher and the door stayed shut with nothing to say so. So every entry
+    goes, only `wake-*` files count as knocks, and what could not be removed is named in the reply.
+    Knocks that land while this runs are taken in the same run (a few passes), so a burst is one start.
+    """
+    import shutil
+    n, stuck = 0, []
+    for _ in range(DOOR_PASSES):
+        try:
+            names = os.listdir(door)
+        except OSError as e:
+            return {"knocks": n, "error": f"{type(e).__name__}: {e}"}
+        if not names:
+            break
+        stuck = []
+        for name in names:
+            path = os.path.join(door, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+                n += name.startswith("wake-")
+            except OSError:
+                stuck.append(name)
+        if stuck:
+            break
+        time.sleep(DOOR_SETTLE_S)
+    out = {"knocks": n}
+    if stuck:
+        out["could_not_remove"] = sorted(stuck)[:8]
+    if n:
+        out.update({"next": arm_next()} if beat_running() else _start_wake())
+    return out
+
+
+DOOR_PASSES = 5
+DOOR_SETTLE_S = 0.2
 
 # How long the successor may take to be collected after it fired, before a new one is armed.
 # Firing is a single `systemctl start --no-block`; it is gone in well under a second.
@@ -169,6 +241,10 @@ def _start_wake() -> dict:
     leaves acceptance unknown; it must not cause an automatic retry of an uncertain request.
     """
     evidence = {"wake_evidence_version": 2, "started": None}
+    if WAKE_DOOR:      # accepted means the knock was left; whether a beat follows is the being's manager's
+        k = _knock()
+        return {**evidence, "start_accepted": True if k["knocked"] else False, "via": "wake door",
+                **({"wake_error": k["wake_error"]} if not k["knocked"] else {})}
     if _backend() == "launchd":
         return {**evidence, **_start_wake_launchd()}
     try:
@@ -235,7 +311,32 @@ def delivery_text(woke: dict) -> str:
     return "recorded; awaiting the next beat"
 
 
+# WHETHER A BEAT IS RUNNING, ASKED FROM OUTSIDE THE BEING'S ACCOUNT. A waker given SAGE_WAKE_DOOR cannot ask the
+# being's manager (see WAKE_DOOR), and asking its own answers "inactive" every time: the beat is not there. On
+# Sprout after the sage-01 cutover (2026-12-03) that made the presence feeder voice a noticing through /chat/raw
+# during every beat, so the two generations shared the GPU and beats ran past their timeout (4 of the first 43,
+# none in the 57 before). The being's daemon knows: each beat reports its phases to it, and `beats.current` is the
+# beat whose last report is still within its bound. Unreachable daemon: False, as the operator's manager said.
+DAEMON_STATUS = f"http://127.0.0.1:{os.environ.get('SAGE_PORT', '8760')}/status"
+
+
+def _daemon_status(timeout: float = 2.0) -> Optional[dict]:
+    """The being's daemon's /status, or None. Never asked under SAGE_NO_SYSTEMD (set for every test), so no
+    suite reads this machine's live daemon; a test replaces this function instead."""
+    if _systemd_disabled():
+        return None
+    import urllib.request
+    try:
+        with urllib.request.urlopen(DAEMON_STATUS, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
 def beat_running() -> bool:
+    if WAKE_DOOR:
+        st = _daemon_status()
+        return bool(isinstance(st, dict) and isinstance(st.get("beats"), dict) and st["beats"].get("current"))
     if _backend() == "launchd":
         label = heartbeat_label()
         return bool(label) and _launchd_state(label) == "running"
@@ -254,6 +355,9 @@ def arm_next(*, _retry: bool = True) -> dict:
     {"armed": True} when a successor is waiting on the beat unit, including one that was already
     waiting ("already_armed": the requests coalesced). A successor that has already fired but not
     yet been collected is not a waiting one: wait for it to go (bounded), then arm a new one."""
+    if WAKE_DOOR:      # the being's side decides between now and next; a knock is the whole request
+        k = _knock()
+        return {"armed": k["knocked"], "via": "wake door", **({"error": k["wake_error"]} if not k["knocked"] else {})}
     if _backend() == "launchd":
         return _arm_next_launchd()
     cmd = ["systemd-run", "--user", "--no-block", "--collect", f"--unit={NEXT_UNIT}",

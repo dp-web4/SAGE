@@ -47,12 +47,14 @@ from typing import Any, Callable, Dict, List, Optional
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope, camera_command,
                                             copy_alternative, same_path_in_reach)
 from sage.gateway.hestia_witness import _ENDPOINT, _Mcp, _unwrap, make_hestia_witness_fn
+from sage.gateway.pytest_verdict import report_sentence, run_report
 from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
 
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
 _RUN_MARKER = "[request_run]"
 # The first line of a seat run/decline receipt (seat_run_requests.py): the verb and the path.
-_SEAT_RUN_LINE = re.compile(r"\[request_run\] I (ran|did not run) (\S+)")
+# "The seat did not run" is the third-person decline head (heartbeat.decline_head_for, per instance).
+_SEAT_RUN_LINE = re.compile(r"\[request_run\] (?:I|The seat) (ran|did not run) (\S+)")
 # The window for the seat-quiet fact (_seat_quiet): how many recent seat-conversation turns it reads.
 _PENDING_SCAN = 80
 #: How far back an ANSWER to these bytes is looked for (the request scan). Wider than _PENDING_SCAN, which
@@ -324,6 +326,123 @@ SEARCH_LINES_SHOWN = 40
 # nothing a few hundred characters do not; the cut says how much was left out.
 SEARCH_LINE_CHARS = 400
 
+
+def _cut_line(ln: str) -> str:
+    return (ln if len(ln) <= SEARCH_LINE_CHARS else
+            ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]")
+
+
+def _page_note(total: int, skip: int, shown: int, what: str = "matches") -> Optional[str]:
+    """Which part of the answer this is and the call that gets the next part; None when it is all
+    here. A being asked for this on 2026-11-27: the 40 shown were the end of the road, and the
+    receipt said only how many more there were."""
+    if shown <= 0:
+        return f"skip={skip} is past the last of {total} {what}; send a smaller skip"
+    if not skip and shown >= total:
+        return None
+    last = skip + shown
+    return (f"showing {what} {skip + 1}-{last} of {total}; "
+            + (f"send skip={last} for the next, or narrow the path or the pattern" if last < total
+               else "these are the last"))
+
+
+def _shape_matches(cmd: str, lines: list, stdout: str, context: int, skip: int,
+                   heading: bool, one_file: bool = False) -> dict:
+    """The page of a content search the being is shown: `skip` matches passed over, then at most
+    SEARCH_LINES_SHOWN lines. Paging happens HERE, on the output of the command the law judged.
+
+    With context the page is counted in matches, as many as fit the same line budget with their
+    context, and each line is rebuilt from the parsed output: `file:12:text` is a match,
+    `file-12-text` a context line, `--` stands between places that are not adjacent. `heading`
+    is git grep's form (the path on its own line, a blank line between files); the grep form
+    carries the path before a NUL. A match beside the page's edge can show on two pages.
+
+    --max-count caps each FILE before any of this, so skip cannot reach past it; the cap is read
+    from the command that ran, and a file that reached it is named."""
+    import collections
+    import shlex
+    from sage.gateway.being_gate_client import SEARCH_MAX_N
+    if context:
+        entries, path, want_heading = [], "", heading
+        for ln in stdout.splitlines():
+            if heading and not ln:
+                want_heading = True
+            elif ln == "--":
+                continue
+            elif want_heading:
+                path, want_heading = ln, False
+            else:
+                if not heading:
+                    path, _, ln = ln.rpartition("\0")
+                m = re.match(r"(\d+)([:-])(.*)", ln, re.S)
+                if m:
+                    entries.append((path, int(m.group(1)), m.group(2) == ":", m.group(3)))
+        matches = [e for e in entries if e[2]]
+        page = matches[skip:skip + max(1, SEARCH_LINES_SHOWN // (2 * context + 1))]
+        near = {(p, n + d) for p, n, _, _ in page for d in range(-context, context + 1)}
+        shown, prev = [], None
+        for p, n, hit, text in entries:
+            if (p, n) not in near:
+                continue
+            if prev is not None and prev != (p, n - 1):
+                shown.append("--")
+            sep = ":" if hit else "-"
+            shown.append(_cut_line((f"{p}{sep}" if p else "") + f"{n}{sep}{text}"))
+            prev = (p, n)
+        total, n_shown = len(matches), len(page)
+        per_file = collections.Counter(e[0] for e in matches)
+    else:
+        shown = [_cut_line(ln) for ln in lines[skip:skip + SEARCH_LINES_SHOWN]]
+        total, n_shown = len(lines), len(shown)
+        per_file = collections.Counter(
+            "" if one_file else (re.match(r"(.+?):\d+:", ln) or re.match("()", ln)).group(1)
+            for ln in lines)
+    cap = next((int(a.split("=", 1)[1]) for a in shlex.split(cmd) if a.startswith("--max-count=")), 0)
+    full = sorted(p for p, c in per_file.items() if cap and c >= cap)
+    out = {"matches": total, "shown": n_shown, "truncated": _page_note(total, skip, n_shown)}
+    if full:
+        out["per_file_cap"] = (
+            f"{len(full)} file(s) reached the cap of {cap} matches per file and may hold more, "
+            f"which skip cannot reach (first: {full[0] or 'the file searched'}); send a larger n "
+            f"(up to {SEARCH_MAX_N}) or narrow the pattern")
+    if context:
+        out["context"] = (f"{context} lines around each match: file:LINE:text is a match, "
+                          f"file-LINE-text is context, -- separates places")
+    return {**out, "lines": shown}
+
+
+def _shape_names(stdout: str, target: str, pattern: str, skip: int, root: Optional[str]) -> dict:
+    """The page of a names search: the files the judged command listed under `target`, plus the
+    folders they sit in (a folder ends in /), matched against `pattern` as a GLOB, shallowest
+    first so that `*` reads as a listing of the folder itself.
+
+    A glob and not a regex: `*.py` is how a file name is asked for. It is matched against the
+    name alone, or against the path below `target` when the pattern has a / in it; a pattern
+    with no * ? [ matches any name containing it; `.` means `*`. The pattern is applied here,
+    in Python, and is never part of a command. `root` is the worktree for git's listing
+    (NUL-separated, worktree-relative, and so is the answer); None for find's (absolute)."""
+    import fnmatch
+    base = target if os.path.isdir(target) else os.path.dirname(target)
+    names = set()
+    for item in (stdout.split("\0") if root else stdout.splitlines()):
+        if not item:
+            continue
+        parts = os.path.relpath(os.path.join(root or "/", item), base).split(os.sep)
+        names.add("/".join(parts))
+        names.update("/".join(parts[:i]) + "/" for i in range(1, len(parts)))
+    glob = pattern.strip()
+    glob = "*" if glob == "." else glob if any(c in glob for c in "*?[") else f"*{glob}*"
+    hits = sorted((r for r in names
+                   if fnmatch.fnmatchcase(r.rstrip("/") if "/" in glob
+                                          else os.path.basename(r.rstrip("/")), glob)),
+                  key=lambda r: (r.rstrip("/").count("/"), r))
+    shown = [_cut_line(os.path.relpath(os.path.join(base, r), root) + ("/" if r.endswith("/") else "")
+                       if root else os.path.join(base, r))
+             for r in hits[skip:skip + SEARCH_LINES_SHOWN]]
+    return {"names": glob, "looked_at": len(names), "matches": len(hits), "shown": len(shown),
+            "truncated": _page_note(len(hits), skip, len(shown), "names") if hits else None,
+            "lines": shown}
+
 # How much of the seat's last answer an unchanged-file receipt carries back verbatim.
 # Enough for a traceback's last frames and its exception line; not the whole transcript.
 RUN_ANSWER_CARRIED = 900
@@ -475,7 +594,10 @@ class HestiaF1aDispatcher:
                  # game_stepper); both composition sites carry it, so judged == run.
                  game_stepper: Optional[str] = None,
                  # instance.json camera_source; "cortex" = frames from the running cortex (look.py)
-                 camera_source: Optional[str] = None):
+                 camera_source: Optional[str] = None,
+                 # () -> None when the being's model reads images, else why not (heartbeat.image_refusal_for).
+                 # memory_read of a picture promises it only when this says yes (cbp-being, 2026-11-30).
+                 image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.plugin_id = plugin_id
         self.game_stepper = game_stepper
         self.camera_source = camera_source
@@ -518,7 +640,8 @@ class HestiaF1aDispatcher:
         self._mcp_factory = mcp_factory or _Mcp
         self._local = ReferenceF1aDispatcher(
             memory_root=memory_root,
-            witness_fn=make_hestia_witness_fn(plugin_id, endpoint) if mcp_factory is None else None)
+            witness_fn=make_hestia_witness_fn(plugin_id, endpoint) if mcp_factory is None else None,
+            image_refusal=image_refusal)
         self._c = None
         self._session_id: Optional[str] = None
 
@@ -1733,6 +1856,20 @@ class HestiaF1aDispatcher:
         return {"worktree": self.worktree, "memory_root": getattr(self, "memory_root", None),
                 "member": getattr(self, "plugin_id", None)}
 
+    def _git_manager_shadow(self, branch: str, base_ref: str, verb: str) -> Optional[str]:
+        """git-manager M2: ask the manager what it WOULD do with this push, before the push runs
+        (afterwards every commit is on the remote and the answer is always nothing_to_publish).
+        Advisory: the answer never changes or fails the verb. None when no manager is configured.
+        The one-line summary goes into the verb's result; the full answer to the local journal."""
+        try:
+            from sage.gateway import git_manager_shadow
+            out = git_manager_shadow.ask(self.worktree, branch, base_ref, verb,
+                                         memory_root=getattr(self, "memory_root", None),
+                                         env=_worktree_env())
+        except Exception as e:  # a shadow must never be the reason a verb failed
+            return f"not asked: {type(e).__name__}: {e}"[:200]
+        return out["summary"] if out else None
+
     def _do_git_restore(self, intent: BeingIntent) -> ResultEnvelope:
         """Put one file back to a committed state. Same composed shape as check/git_read:
         the being names a rev and a path, the SEAT builds the command, the law judges that
@@ -1895,6 +2032,7 @@ class HestiaF1aDispatcher:
                                   result={"steps": steps, "branch": branch})
 
         sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
+        manager = None   # the git manager's advisory answer, when a push was asked about (M2)
         if st.stdout.strip():
             r = git("add", "-A")
             if r.returncode != 0:
@@ -1906,6 +2044,7 @@ class HestiaF1aDispatcher:
                 return fail("commit", r)
             sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
             steps.append(f"commit {sha}")
+            manager = self._git_manager_shadow(branch, f"origin/{branch}", "pr_amend")
             r = git("push", "-q", "origin", branch)
             if r.returncode != 0:
                 return fail("push", r)
@@ -1934,6 +2073,7 @@ class HestiaF1aDispatcher:
         return ResultEnvelope(ok=True, witness_id=action_id,
                               result={"branch": branch, "commit": sha, "body_replaced": edited,
                                       "steps": steps, "action_id": action_id,
+                                      **({"git_manager": manager} if manager else {}),
                                       "note": "the reviewer sees the revision; they decide. "
                                               "You still cannot merge it."})
 
@@ -2033,10 +2173,16 @@ class HestiaF1aDispatcher:
             if r.returncode != 0:
                 return None, f"commit: {(r.stderr or r.stdout).strip()[:300]}"
             sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
+            shadow["git_manager"] = self._git_manager_shadow(branch, f"origin/{branch}", "pr_sync")
             p = git("push", "-q", "origin", branch)
             if p.returncode != 0:
                 return sha, f"push: {(p.stderr or p.stdout).strip()[:300]}"
             return sha, ""
+
+        shadow: dict = {}   # the manager's advisory answer, when one was asked (M2)
+
+        def with_shadow(result: dict) -> dict:
+            return {**result, "git_manager": shadow["git_manager"]} if shadow.get("git_manager") else result
 
         if op == "abort":
             r = subprocess.run(shlex.split(cmd), cwd=self.worktree, env=_worktree_env(),
@@ -2063,9 +2209,9 @@ class HestiaF1aDispatcher:
             if ferr:
                 return ResultEnvelope(ok=False, witness_id=action_id,
                                       error=f"pr_sync failed at {ferr}", result={"commit": sha})
-            return ResultEnvelope(ok=True, witness_id=action_id, result={
+            return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
                 "state": "merged", "branch": branch, "commit": sha, "pushed": True,
-                "note": "your PR now contains its base; re-run check, then ask for review"})
+                "note": "your PR now contains its base; re-run check, then ask for review"}))
 
         # op == start
         base = proposal_base(self.worktree, self._git_ctx())
@@ -2103,9 +2249,9 @@ class HestiaF1aDispatcher:
         if ferr:
             return ResultEnvelope(ok=False, witness_id=action_id,
                                   error=f"pr_sync failed at {ferr}", result={"commit": sha})
-        return ResultEnvelope(ok=True, witness_id=action_id, result={
+        return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
             "state": "merged", "branch": branch, "base": base, "commit": sha, "pushed": True,
-            "note": "clean merge, committed and pushed; re-run check before asking for review"})
+            "note": "clean merge, committed and pushed; re-run check before asking for review"}))
 
     def _do_pr_open(self, intent: BeingIntent) -> ResultEnvelope:
         """The being's worktree changes become a pull request, attributed to it.
@@ -2240,6 +2386,7 @@ class HestiaF1aDispatcher:
         carry = _carry_vs_main(git)
         sha = git("rev-parse", "--short=9", "HEAD").stdout.strip()
         steps.append(f"commit {sha}")
+        manager = self._git_manager_shadow(branch, f"origin/{base}", "pr_open")
         r = git("push", "-q", "-u", "origin", branch)
         if r.returncode != 0:
             return fail("push", r)
@@ -2293,6 +2440,7 @@ class HestiaF1aDispatcher:
                               result={"pr": url, "branch": branch, "commit": sha,
                                       "steps": steps, "action_id": action_id,
                                       "review_queued": queued, "carries": carry,
+                                      **({"git_manager": manager} if manager else {}),
                                       "note": "your worktree is now on this branch; a reviewer "
                                               "who is not you decides. You cannot merge it."
                                               + ("" if carry.get("mine_only") or not carry.get("known") else
@@ -2626,6 +2774,50 @@ class HestiaF1aDispatcher:
     # 13.4k tokens of a 24.5k window: a query searches, an idx reads one result in full.
     _PASSAGE_MAX = 6000
 
+    # MEMBOT'S COVERAGE LINE (Waving Cat, 2026-12-05, answering dp's 12-03 ask). Every search
+    # reply may open with one machine-readable line, the prose unchanged beneath it:
+    #   MEMBOT-META {"v":1,"op":"search","status":"ok","looked":true,"cartridge":"x",
+    #                "searched":4213,"returned":3,"ms":41,"results":[{"id":912,...}]}
+    # `status` is an enum (ok, no_match, no_visible_match, not_mounted, empty_cart, bad_query,
+    # busy, error, and since 12-06 stale_mount); `looked: false` means NOTHING WAS SEARCHED;
+    # `searched: null` means "looked, cannot say how many", never 0.
+    # Two reasons to read it here rather than pass it on:
+    # recall pastes the reply into the being's context verbatim, so the being would read a
+    # line of JSON; and it is the first reply shape that says "didn't look" as a field instead
+    # of a sentence we have to recognise (9-08: an unnoticed mount failure lost 223 memories).
+    # A reply without the line (an older membot) is returned unchanged.
+    _MEMBOT_META = "MEMBOT-META"
+    #: looked:true statuses that mean the whole mounted cartridge was searched as it is on disk.
+    _MEMBOT_CLEAN = frozenset({"ok", "no_match", "no_visible_match"})
+
+    @classmethod
+    def _split_membot_meta(cls, reply: str):
+        """(meta, the reply without its MEMBOT-META line, unreadable). raw_decode, not one line:
+        the JSON may be wrapped.
+
+        NO LINE IS NOT A LINE THAT CANNOT BE READ (Nova on #963). An older membot sends none:
+        (None, reply, False), and its prose is shown as it always was. A line that is there and
+        does not say what was covered -- broken JSON, not an object, no true/false `looked`, no
+        `status` -- is unreadable=True: it may have said that nothing was searched, so what
+        follows must not be shown as a plain result. The line is stripped either way, since it
+        is never memory content."""
+        text = (reply or "").lstrip()
+        if not text.startswith(cls._MEMBOT_META):
+            return None, reply or "", False
+        start = len(cls._MEMBOT_META)
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        try:
+            meta, end = json.JSONDecoder().raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return None, text.partition("\n")[2].lstrip("\r\n"), True
+        rest = text[end:].lstrip("\r\n")
+        if not isinstance(meta, dict):
+            return None, rest, True
+        status = meta.get("status")
+        readable = isinstance(meta.get("looked"), bool) and isinstance(status, str) and bool(status)
+        return meta, rest, not readable
+
     def _do_recall(self, intent: BeingIntent) -> ResultEnvelope:
         raw_idx = intent.args.get("idx", intent.args.get("index"))
         if raw_idx is not None and str(raw_idx).strip():
@@ -2650,16 +2842,54 @@ class HestiaF1aDispatcher:
         except Exception as e:                      # never let the home search take recall down
             home = f"(home search failed: {type(e).__name__})"
         try:
-            lt = self._membot_call("memory_search", {"query": q, "top_k": max(1, min(k, 20))})
-            if self._NOT_MOUNTED in lt:
+            meta, lt, unreadable = self._split_membot_meta(
+                self._membot_call("memory_search", {"query": q, "top_k": max(1, min(k, 20))}))
+            status = str((meta or {}).get("status") or "")
+            if status == "not_mounted" or self._NOT_MOUNTED in lt:
                 # "no cartridge" is not "nothing remembered": reporting this as an empty
                 # result would teach the being its past is gone when the store is merely
                 # unreachable. Say it was not searched, and say it in the answer text,
                 # since home_recall may still have matched and carried ok=True.
                 lt = ("(long-term memory NOT searched: membot has no cartridge mounted for "
                       f"{self.membot_cartridge!r}. This is not an empty past.)")
+            elif meta is not None and meta.get("looked") is False:
+                # Membot says in a field that it did not look (empty_cart, bad_query, busy,
+                # error). Same rule as above: not searched is never an empty past.
+                why = {"busy": "membot was busy; this is temporary, so recall again",
+                       "empty_cart": "the cartridge holds nothing searchable yet",
+                       "bad_query": "membot refused the query before searching"}.get(
+                           status, f"membot answered {status or 'without a status'}")
+                note = str(meta.get("note") or "").strip()
+                lt = (f"(long-term memory NOT searched: {why}"
+                      + (f" ({note[:160]})" if note else "") + ". This is not an empty past.)")
+            elif unreadable:
+                # The line that says what was searched is there and cannot be read. It is not known
+                # whether membot looked, so neither the prose nor its absence is a plain answer.
+                lt = ("From long-term memory (the line saying what was searched could not be read, so "
+                      "it is not known whether all of it, or any of it, was searched. Finding nothing "
+                      "here is not an empty past):\n" + (lt.strip() or "(no text came with it)"))
+            elif (lt and lt.strip()) or (meta is not None and status not in self._MEMBOT_CLEAN):
+                searched = (meta or {}).get("searched")
+                head = ("From long-term memory "
+                        f"({searched} memories searched):" if isinstance(searched, int)
+                        and not isinstance(searched, bool) else "From long-term memory:")
+                # LOOKED IS NECESSARY, NOT SUFFICIENT (Waving Cat, 12-06). `stale_mount` carries
+                # looked:true: it searched, but the mounted view is behind the file on disk
+                # (another process, a sync, a second seat wrote it), so the answer may be
+                # incomplete. Only the statuses that mean "a full search" read as clean; any
+                # other looked:true status, including ones added after this was written, is
+                # shown with a caveat rather than as the whole of what is remembered. Not
+                # remounted here: a remount reloads from disk and would drop unsaved stores.
+                if meta is not None and status not in self._MEMBOT_CLEAN:
+                    if status == "stale_mount":
+                        why = ("searched, but this view of long-term memory is behind what is on "
+                               "disk, so newer memories may be missing")
+                    else:
+                        why = f"membot answered {status or 'without a status'}, so this may be incomplete"
+                    head = head[:-1] + f" ({why}):"
+                lt = head + "\n" + (lt if lt.strip() else "(nothing matched)")
             else:
-                lt = "From long-term memory:\n" + lt if lt and lt.strip() else ""
+                lt = ""
         except Exception as e:
             lt = f"(long-term memory unreachable: {type(e).__name__})"
             if not home:
@@ -2951,6 +3181,67 @@ class HestiaF1aDispatcher:
     #: An earlier subject this often asked about, with nothing settled on it, gets one line naming settle.
     SUBJECT_SETTLE_HINT_AT = 5
 
+    #: A path-shaped word, and the endings that make its last part a script file. A backup or copy
+    #: (`plot.py.bak`, `plot.py.old`, `plot.py~`) is a script file too, and a different one from `plot.py`.
+    _PATH_WORD = re.compile(r"[\w.~+/-]+")
+    _SCRIPT_FILE = re.compile(r".+\.(?:py|sh|ipynb)(?:\.[\w-]+)*~?")
+
+    @classmethod
+    def _scripts_named(cls, text: str) -> list:
+        """The script files a text names, each as the path it gives ('plot.py', 'scratch/plot.py',
+        '/home/x/plot.py'), whole: never a prefix of a longer name."""
+        found = []
+        for word in cls._PATH_WORD.findall(text):
+            word = word.rstrip(".-/")                          # a sentence's full stop, a dash after the name
+            parts, cur = word.split("/"), []
+            for part in parts:                                 # "a.py/b.py" names two files, not a path
+                cur.append(part)
+                if cls._SCRIPT_FILE.fullmatch(part):
+                    found.append("/".join(cur))
+                    cur = []
+        return found
+
+    def _settled_script_match(self, entry: dict, rel: str) -> str:
+        """How a settled entry's script names bear on the requested script: 'same' (it names this file by
+        its path), 'name_only' (it gives the bare file name, or too little of a path to tell), 'other' (it
+        names scripts and none can be this one), '' (it names no script).
+
+        cbp 2026-12-06 (heartbeat 10:20:31Z, seq 20043/20045): the only entry the ranker attached to a
+        request_run of xor-2d-visualization.py was s986, a success settled about xor-3d-visualization.py
+        ("runs successfully ... png (140043 bytes)"). The beat read the pending receipt, wrote a "complete
+        and running" note for the 2D file citing "140043 bytes", and said it ran, while the real run (seq
+        20044) exited 1.
+
+        A FILE NAME IS NOT A FILE (Nova on #964): `other/plot.py` is not `scratch/plot.py`, and
+        `plot.py.bak` is not `plot.py`. A relative path is read as home-relative, as the being's tools
+        read one; a longer one (from a checkout's root, say) matches when it ends in the whole of `rel`."""
+        root = os.path.realpath(self.memory_root)
+        asked = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(root, rel))
+        # the file's own name is kept: a link is asked for, and settled about, by the link's name
+        want = os.path.join(os.path.realpath(os.path.dirname(asked)), os.path.basename(asked))
+        want_rel = os.path.relpath(want, root) if want.startswith(root + os.sep) else want
+        name, found = os.path.basename(want), ""
+        text = f"{entry.get('question', '')} {entry.get('answer', '')} {entry.get('evidence', '')}"
+        for said in self._scripts_named(text):
+            path = os.path.normpath(os.path.expanduser(said))
+            if os.path.basename(path) != name:
+                kind = "other"
+            elif os.path.isabs(path):
+                kind = "same" if os.path.realpath(path) == os.path.realpath(want) else "other"
+            elif os.sep not in path:
+                kind = "name_only"
+            elif path == want_rel or (os.sep in want_rel and want.endswith(os.sep + path)
+                                      and path.endswith(os.sep + want_rel)):
+                kind = "same"
+            else:
+                # part of this file's own path (`b/plot.py` for `a/b/plot.py`) could be either file
+                kind = "name_only" if want.endswith(os.sep + path) else "other"
+            if kind == "same":
+                return kind
+            if kind == "name_only" or not found:
+                found = kind
+        return found
+
     def _request_subject(self, seat_conv: str, rel: str, why: str, p: Path) -> dict:
         """For a request_run receipt: earlier requests on the same subject and how they were answered
         (`earlier_on_this`), and what the being has settled that bears on it (`you_settled`). Either key
@@ -2967,10 +3258,15 @@ class HestiaF1aDispatcher:
             conv.recent(self.memory_root, seat_conv, limit=relevance.EARLIER_LOOKBACK_TURNS),
             self.member, query)
         entries, _, err = being_settled.read(self.memory_root)
-        mine = []
+        mine, match = [], {}
         if entries and not err:
+            # An entry that names scripts, none of them this one, is about another file and is not attached.
+            # One that names no script (a device, a question about the subject) still comes back: dp
+            # 2026-10-27, a subject spans many files.
+            match = {id(e): self._settled_script_match(e, rel) for e in entries}
             rk = relevance.Ranker([f"{e['question']} {e.get('answer', '')}" for e in entries])
-            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))][:3]
+            mine = [entries[i] for _, i in rk.related(relevance.request_subject(query))
+                    if match[id(entries[i])] != "other"][:3]
         notes = being_settled.seat_notes(self.memory_root, entries) if mine else {}
         if mine:
             out["you_settled"] = ("You settled this, or something close to it, in your own words. These are "
@@ -2978,6 +3274,9 @@ class HestiaF1aDispatcher:
                                   + "\n".join("- " + being_settled._line(e, being_settled.RENDER_ENTRY_CHARS, notes=notes)
                                               + ("" if e.get("evidence") else
                                                  " (no evidence given: nothing run or read is behind it)")
+                                              + (f" (this gives the file name {os.path.basename(rel)} without "
+                                                 f"its folder, so it may be about a different file than {rel})"
+                                                 if match[id(e)] == "name_only" else "")
                                               for e in mine))
         if found:
             said = relevance.earlier_requests_said(found)
@@ -3209,8 +3508,8 @@ class HestiaF1aDispatcher:
                 "note": (("one frame from YOUR OPEN EYE, as your cortex sees it right now (not any game or file "
                           "the seat drops). " if cortex else
                           "one frame captured FROM THE WEBCAM (this device, not any game or file the seat drops). ")
-                         + "It is a JPEG, so memory_read will hand you "
-                         "binary, not a picture — it returns ok and you learn nothing. "
+                         + "memory_read cannot show it to you THIS beat: a picture is never "
+                         "returned as text. "
                          # STALE UNTIL 2026-09-16: this said "a vision-capable reader is not
                          # wired yet" for two days after heartbeat.py joined both ends
                          # (frames ride the beat after a camera act). legion-being read it as
@@ -3356,15 +3655,19 @@ class HestiaF1aDispatcher:
 
     # -- search: find a symbol without reading the file it is in -----------------
     def _do_reach_search(self, intent: BeingIntent) -> ResultEnvelope:
-        """search with no worktree: a read-only grep over a grant outside the home
+        """search outside a worktree: a read-only grep over the being's home or a grant outside it
         (being_gate_client._reach_search_command). Same contract as the worktree search: the
         string the law judged is the string that runs, the act is witnessed, rc>1 with no match
-        is a failure and never an absence, and absence names what was searched."""
+        is a failure and never an absence, and absence names what was searched. Reached with no
+        worktree, and with one when the path is an absolute path in the home."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, reach_search_target
+        from sage.gateway.being_gate_client import search_command, reach_search_target, search_page
+        wt = self.worktree if self.worktree and os.path.isdir(self.worktree) else None
         try:
-            cmd = search_command(intent.args, {"worktree": None, "memory_root": self.memory_root})
+            cmd = search_command(intent.args, {"worktree": wt,
+                                               "memory_root": getattr(self, "memory_root", None)})
+            context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         # FAIL-CLOSED ON THE AUTHORIZATION, not only on a mismatch (review hold on #505): a verdict
@@ -3377,18 +3680,21 @@ class HestiaF1aDispatcher:
                 "dispatcher would execute." if judged else
                 "search refused: no judged command reached the dispatcher, so nothing "
                 "authorized this search."))
-        # THE DISPATCHER CONFINES TOO, on the verdict's own reach (as memory_read does): the law
-        # allowed this target, and a target no grant covers is refused here even if it did not.
+        # THE DISPATCHER CONFINES TOO, on the verdict's own reach plus the home, as memory_read
+        # does (reference_f1a._safe_path: the home is always all four): the law allowed this
+        # target, and a target neither the home nor a grant covers is refused here even if it did.
         target = reach_search_target(cmd)
         reach = _granted_reach_of(getattr(self, "_verdict", None))
-        inside = target is not None and any(
-            target == os.path.realpath(r) or (rec and target.startswith(os.path.realpath(r) + os.sep))
-            for r, rec, *md in reach if _mode_has(md, "r"))
+        home = os.path.realpath(self.memory_root) if getattr(self, "memory_root", None) else None
+        inside = target is not None and (
+            bool(home) and (target == home or target.startswith(home + os.sep))
+            or any(target == os.path.realpath(r) or (rec and target.startswith(os.path.realpath(r) + os.sep))
+                   for r, rec, *md in reach if _mode_has(md, "r")))
         if not inside:
             return ResultEnvelope(ok=False, error=(
-                f"search refused: {target or 'that path'} is outside the reach you hold. "
-                f"Your grants are listed under 'Reach you hold' in your state; search a folder "
-                f"inside one of them."))
+                f"search refused: {target or 'that path'} is outside the reach you hold, and not "
+                f"in your home. Your grants are listed under 'Reach you hold' in your state; "
+                f"search a folder inside one of them, or a file or folder in your home."))
         pattern = str(intent.args.get("pattern", ""))
         begin = self._call("hestia_begin_action", {"tool_name": "search", "target": pattern[:80]})
         err = _hestia_error(begin)
@@ -3411,11 +3717,30 @@ class HestiaF1aDispatcher:
         # not reported but still makes it 2, so matches beside a 2 are an answer (said so below),
         # and a 2 with no match is a failure -- a bad regex must never read as an absence.
         answered = proc.returncode in (0, 1) or (proc.returncode == 2 and lines)
+        if names:
+            # find: 0 listed everything; non-zero beside names skipped something unreadable;
+            # non-zero with no name listed nothing, which is never an empty folder.
+            answered = proc.returncode == 0 or bool(lines)
         try:
             self._call("hestia_record_outcome",
                        {"action_id": action_id, "success": bool(answered), "magnitude": 0.0})
         except Exception:
             pass
+        if names and not answered:
+            stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
+            return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                f"search FAILED and this is not an empty folder: find exited {proc.returncode}, "
+                f"so nothing under {target} was listed. find said: {stderr_first[:200]}"))
+        if names:
+            got = _shape_names(proc.stdout or "", target, pattern, skip, None)
+            return ResultEnvelope(ok=True, witness_id=action_id, result={
+                "pattern": pattern, "searched": target, **got,
+                "skipped_unreadable": proc.returncode != 0 or None,
+                "note": (f"file and folder NAMES under {target} matching the glob {got['names']!r} "
+                         f"(a folder ends in /; .git is skipped), not file contents"
+                         if got["matches"] else
+                         f"no file or folder name under {target} matches the glob {got['names']!r}; "
+                         f"{got['looked_at']} names were looked at (.git is skipped)")})
         if not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
@@ -3433,17 +3758,11 @@ class HestiaF1aDispatcher:
                          f"— but an answer about WHAT WAS SEARCHED: widen the path, or check the "
                          f"pattern (it is an extended regex, so ( ) | + are special — searching "
                          f"for a literal one needs a backslash)")})
-        truncated = len(lines) > SEARCH_LINES_SHOWN
-        shown = [ln if len(ln) <= SEARCH_LINE_CHARS else
-                 ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]"
-                 for ln in lines[:SEARCH_LINES_SHOWN]]
+        got = _shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=False,
+                             one_file=os.path.isfile(target))
         return ResultEnvelope(ok=True, witness_id=action_id, result={
-            "pattern": pattern, **_literal_key(pattern), "searched": target, "matches": len(lines),
-            "shown": len(shown),
-            "truncated": (f"{len(lines) - len(shown)} further matches not shown; narrow the "
-                          f"path or the pattern" if truncated else None),
+            "pattern": pattern, **_literal_key(pattern), "searched": target, **got,
             "skipped_unreadable": proc.returncode == 2 or None,
-            "lines": shown,
             "next": "read the lines around a match with memory_read, its absolute path and start_line"})
 
     def _do_search(self, intent: BeingIntent) -> ResultEnvelope:
@@ -3456,15 +3775,22 @@ class HestiaF1aDispatcher:
         than universal."""
         import shlex
         import subprocess
-        from sage.gateway.being_gate_client import search_command, NO_WORKTREE_REFUSAL
+        from sage.gateway.being_gate_client import (search_command, search_page, NO_WORKTREE_REFUSAL,
+                                                    reach_search_target)
         if not self.worktree or not os.path.isdir(self.worktree):
             if str(intent.args.get("path", "") or "").strip():
                 return self._do_reach_search(intent)
             return ResultEnvelope(ok=False, pending=True, note=NO_WORKTREE_REFUSAL["search"])
         try:
-            cmd = search_command(intent.args, {"worktree": self.worktree})
+            cmd = search_command(intent.args, {"worktree": self.worktree,
+                                               "memory_root": getattr(self, "memory_root", None)})
+            context, skip, names = search_page(intent.args)
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
+        # An absolute path in the home searches the home even with a worktree (2026-12-10): the
+        # composer returned the reach grep, which has its own confinement and result shape.
+        if reach_search_target(cmd) is not None:
+            return self._do_reach_search(intent)
         judged = getattr(getattr(self, "_verdict", None), "command", None)
         if judged is not None and judged != cmd:
             return ResultEnvelope(ok=False, error=(
@@ -3499,7 +3825,7 @@ class HestiaF1aDispatcher:
         # that was never applied. The being would have read "not in this repo" from a typo
         # in a regex. (GPT, second pass on #83.) An unanswered search is also an unsuccessful
         # action, so the witness records it as one.
-        answered = ran and proc is not None and proc.returncode in (0, 1)
+        answered = ran and proc is not None and proc.returncode in ((0,) if names else (0, 1))
         try:
             self._call("hestia_record_outcome",
                        {"action_id": action_id, "success": answered, "magnitude": 0.0})
@@ -3507,6 +3833,28 @@ class HestiaF1aDispatcher:
             pass
         if not ran:
             return ResultEnvelope(ok=False, error=error, witness_id=action_id)
+        if names:
+            # The path THE LAW JUDGED, from the command that ran (as the missing-file probe below).
+            target = shlex.split(cmd)[-1]
+            if not answered or not os.path.exists(target):
+                stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
+                return ResultEnvelope(ok=False, witness_id=action_id, error=(
+                    f"search FAILED and this is not an empty folder: git ls-files exited "
+                    f"{proc.returncode}, so nothing was listed. git said: {stderr_first[:200]}"
+                    if not answered else
+                    f"search found no file or folder at {where} in your worktree, so nothing was "
+                    f"listed. With a worktree, a relative path names a place inside your WORKTREE; "
+                    f"your instance home (notes/, scratch/) is not there: search it by absolute "
+                    f"path ({self._home_or_word()}/...), or memory_read a folder's path to list "
+                    f"that folder."))
+            got = _shape_names(proc.stdout or "", target, pattern, skip, os.path.realpath(self.worktree))
+            return ResultEnvelope(ok=True, witness_id=action_id, result={
+                "pattern": pattern, "searched": where, **got,
+                "note": (f"file and folder NAMES in {where} matching the glob {got['names']!r} (a "
+                         f"folder ends in /; files git ignores are not listed), not file contents"
+                         if got["matches"] else
+                         f"no file or folder name in {where} matches the glob {got['names']!r}; "
+                         f"{got['looked_at']} names were looked at (files git ignores are not listed)")})
         if not answered:
             stderr_first = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[0]
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
@@ -3523,12 +3871,7 @@ class HestiaF1aDispatcher:
         # layout into its head.
         root = os.path.realpath(self.worktree) + os.sep
         lines = [ln.replace(root, "") for ln in lines]
-        truncated = len(lines) > SEARCH_LINES_SHOWN
-        shown = lines[:SEARCH_LINES_SHOWN]
-        shown = [ln if len(ln) <= SEARCH_LINE_CHARS else
-                 ln[:SEARCH_LINE_CHARS] + f" …[line cut here: {len(ln) - SEARCH_LINE_CHARS} more characters]"
-                 for ln in shown]
-        if not shown:
+        if not lines:
             # "THE PATTERN IS NOT IN THAT FILE" AND "THERE IS NO SUCH FILE" ARE THE SAME
             # EXIT CODE, and only one of them is an answer. `git grep` returns 1 for both,
             # so a search whose pathspec matched nothing came back as a confident, bounded
@@ -3564,12 +3907,13 @@ class HestiaF1aDispatcher:
             if missing:
                 return ResultEnvelope(ok=False, witness_id=action_id, error=(
                     f"search found no file at {where} in your worktree, so this is NOT an "
-                    f"absence of {pattern!r} — nothing was searched. `search` runs inside "
-                    f"your WORKTREE and sees only files git tracks there. A relative path "
-                    f"here is not the same path `memory_read` takes: memory_read resolves "
-                    f"relative paths inside your instance home (todo.md, journal.md, "
-                    f"heartbeats.jsonl, notes/, scratch/), and `search` does not reach "
-                    f"them." + self._home_find_door(str(intent.args.get("path") or ""), pattern)))
+                    f"absence of {pattern!r} — nothing was searched. With a worktree, a "
+                    f"relative path in `search` names a file git tracks in your WORKTREE. It is "
+                    f"not the same path `memory_read` takes: memory_read resolves relative "
+                    f"paths inside your instance home (todo.md, journal.md, heartbeats.jsonl, "
+                    f"notes/, scratch/), and `search` reaches those by absolute path "
+                    f"({self._home_or_word()}/{where})."
+                    + self._home_find_door(str(intent.args.get("path") or ""), pattern)))
             return ResultEnvelope(ok=True, witness_id=action_id, result={
                 "pattern": pattern, **_literal_key(pattern), "searched": where, "matches": 0,
                 "searched_a_real_file": True,
@@ -3579,12 +3923,14 @@ class HestiaF1aDispatcher:
                          f"check the pattern (it is an extended regex, so ( ) | + are "
                          f"special — searching for a literal one needs a backslash)")})
         return ResultEnvelope(ok=True, witness_id=action_id, result={
-            "pattern": pattern, **_literal_key(pattern), "searched": where, "matches": len(lines),
-            "shown": len(shown),
-            "truncated": (f"{len(lines) - len(shown)} further matches not shown; narrow the "
-                          f"path or the pattern" if truncated else None),
-            "lines": shown})
+            "pattern": pattern, **_literal_key(pattern), "searched": where,
+            **_shape_matches(cmd, lines, proc.stdout or "", context, skip, heading=True)})
 
+
+    def _home_or_word(self) -> str:
+        """The home's absolute path for a refusal to name, or the words when this seat has none."""
+        root = getattr(self, "memory_root", None)
+        return os.path.realpath(root) if root else "<your home>"
 
     def _home_find_door(self, rel: str, pattern: str) -> str:
         """The way to find text in a home file, for a search that missed the worktree (SAGE #781).
@@ -3968,14 +4314,29 @@ class HestiaF1aDispatcher:
                 said = ""
             if said:
                 outside.append(said)
-        result = {"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc}
+        # The traceback's verdict leads, so window compaction keeps it (_run_headline).
+        headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
+        # outcome above stays the process result. The report is read only when the output holds a pytest
+        # session block and the staged script invokes pytest; it is labelled as read from the output, not
+        # verified, and it leads the result so compaction keeps it (pytest_verdict).
+        report = run_report(rc, out, errtxt, staged[0][1][:RUN_SOURCE_SCAN_BYTES].decode("utf-8", "replace"),
+                            staged[0][0]) if staged else {}
+        tests_said = report_sentence(report)
+        if tests_said and not headline:
+            headline = f"Exit 0: the process succeeded. {tests_said}"
+        result = {"headline": headline} if headline else {}
+        result.update({"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc})
+        if report:
+            result["test_report"] = report
         if outside:
             result["outside_the_sandbox"] = " ".join(outside)
         result.update({"stdout": out.strip(), "stderr": errtxt.strip(),
-                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt)})
+                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt,
+                                         instance=self.memory_root)})
         if not seatbelt:
-            mounts, skipped, _mask = grant_mounts
-            result["note"] += _run_reach_note(mounts, skipped)
+            mounts, skipped, mask = grant_mounts
+            result["note"] += _run_reach_note(mounts, skipped, mask_home=bool(mask))
             writable = [p for p, _k, h in mounts if h == "rw"]
             if writable:
                 changed, complete = _changed_since(writable, started)
@@ -4498,6 +4859,12 @@ class HestiaF1aDispatcher:
         from sage.gateway import conversations as conv
         to = str(intent.args.get("to", "")).strip()
         text = str(intent.args.get("text", "")).strip()
+        # `body` IS peer_ask's NAME FOR THE SAME THING (pub-being 11-10..11-19: `say` sent {to, body} 32 times,
+        # 25 of them right after a peer_ask). The two sibling verbs share `to` and name the words differently;
+        # refusing the other verb's spelling teaches nothing (the memory_edit `old_text` precedent). Read only
+        # when `text` is absent, so an explicit `text` always wins.
+        if not text and "text" not in intent.args:
+            text = str(intent.args.get("body", "")).strip()
         if not to or not text:
             from sage.gateway.reference_f1a import missing_args
             return ResultEnvelope(ok=False, error=missing_args(
@@ -4657,8 +5024,15 @@ class HestiaF1aDispatcher:
         result = {"conversation": to, "seq": turn["seq"],
                   "said": said, "action_id": action_id, "answers": answers}
         # WHAT IS STILL WAITING, so an answer that did not name its turn is seen the same beat.
+        # IT POINTS AT A MOVE THE HARNESS TAKES (#898, open question 2). This used to say "the next say
+        # can name it". The next say in the same turn is refused by one-utterance-per-conversation-per-turn
+        # (being_tool_loop, dp 10-04). Legion's records, 11-26 to 11-30: 22 says carried answers and 20 of
+        # them were that refused second say, each one doing what this line told it to do. The next beat is
+        # where a say is accepted, so the line names the next beat.
         try:
-            still = conv.unanswered(self.memory_root, to, self.member)
+            # Superseded run results (#866, #988) are left out: the speaker has spoken since and the
+            # being has answered that, so listing them here invites restating an old run as news.
+            still = conv.unanswered(self.memory_root, to, self.member, drop_superseded=True)
         except Exception:
             still = []
         if still:
@@ -4666,7 +5040,8 @@ class HestiaF1aDispatcher:
                 f"{', '.join(str(t.get('seq')) for t in still)} in {to!r} "
                 f"{'is' if len(still) == 1 else 'are'} still waiting on you: this turn "
                 + (f"answered {', '.join(map(str, answers))}" if answers else "named no turn it answers")
-                + ". If it was your answer to one of them, the next say can name it with answers.")
+                + f". You have spoken in {to!r} this turn, so another say there now is not sent;"
+                + " if this was your answer to one of them, your say in the next beat can name it with answers.")
         _verbs = call_text_verbs(turn["text"])
         if _verbs:
             result["not_performed"] = _call_text_note(_verbs)
@@ -4807,12 +5182,7 @@ class HestiaF1aDispatcher:
 
         # The request goes where the seat already reads and can already answer: its own
         # conversation. No second queue to build, and dp can read it there too.
-        seat_conv = None
-        for m in conv.listing(self.memory_root):
-            parts = m.get("participants") or []
-            if self.member in parts and (m.get("notify") or {}):
-                seat_conv = m["id"]
-                break
+        seat_conv = conv.seat_conversation(self.memory_root, self.member)
         if not seat_conv:
             return ResultEnvelope(ok=False, pending=True, note=(
                 "no seat conversation is configured on this instance, so there is nobody to "
@@ -5766,13 +6136,20 @@ def _changed_since(roots: list, since: float) -> tuple:
     return out, complete
 
 
-def _run_reach_note(mounts: list, skipped: list) -> str:
+def _run_reach_note(mounts: list, skipped: list, mask_home: bool = False) -> str:
     """What the run could see beyond its own copies, said where it reads its result.
 
     A PATH THE SANDBOX CANNOT SEE READS AS ABSENT, AND THE NOTE SAYS SO. cbp-being, 2026-10-23:
     its check_file.py printed "File exists: False" for a file it had been reading with
     memory_read all morning, and it trusted the run. os.path.exists() inside a run answers about
-    the sandbox, never about the disk."""
+    the sandbox, never about the disk.
+
+    WHEN A GRANT COVERS THE HOME'S PARENT, THE HOME IS NOT ABSENT: IT IS AN EMPTY FOLDER, AND THE
+    NOTE MUST SAY THAT, AND SAY HOW TO BRING A FILE IN. cbp-being, 2026-11-27 15:39Z: its
+    copy_image_full.py printed "Home dir exists: True" and "Contents of home: []" under a note
+    that said the home "does not exist in there". It recorded the gap as "permission denied" (no
+    run printed that) and asked the seat twice to copy a home file "to /work". That is `data`, which
+    the note never named. mask_home is run_grant_mounts' third value: the home gets a tmpfs."""
     def _shown(how):
         return ", ".join(p + ("/" if k == "dir" else "") for p, k, h in mounts if h == how)
     rw, ro = _shown("rw"), _shown("ro")
@@ -5789,9 +6166,15 @@ def _run_reach_note(mounts: list, skipped: list) -> str:
                + "; ".join(parts) + ". "
                if mounts else "the system's own files: no grant of yours reaches a path a run "
                               "can mount. ")
-            + "Any other path, your home included, does not exist in there, so a check like "
+            + ("Your home shows in there as an EMPTY read-only folder: os.path.exists() on the "
+               "folder is True and os.listdir() of it is [], and every file in it reads as absent. "
+               "Any other path does not exist in there"
+               if mask_home else
+               "Any other path, your home included, does not exist in there")
+            + ", so a check like "
               "os.path.exists() is False for it whatever is on disk; memory_read answers about "
-              "the disk. Outside /tmp, /work and what is WRITABLE above, nothing in there can be "
+              "the disk. To use a file from your home in a run, name its path (relative to your "
+              "home) in run's data: inside the sandbox it appears in /work under its base name. Outside /tmp, /work and what is WRITABLE above, nothing in there can be "
               "written: a write elsewhere (/home/..., /opt/...) fails as 'Read-only file system', and to "
               "a system file mounted in there (/etc/passwd) as 'Permission denied', so a run cannot "
               "change those files on this machine.")
@@ -5800,7 +6183,8 @@ def _run_reach_note(mounts: list, skipped: list) -> str:
     return text
 
 
-def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: bool = False) -> str:
+def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: bool = False,
+              instance=None) -> str:
     """The run's note, plus one fact when its output names a hardware device (_device_note), and one when
     it reports on this machine's processes, services or ports (_host_note). `seatbelt`: the run was a
     macOS sandbox-exec run, which has no process namespace of its own (legion's review of #700)."""
@@ -5824,7 +6208,10 @@ def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: boo
     if rc == 0 and not said.strip():
         note += " " + _SILENT_NOTE
     if not seatbelt and _ACCOUNT_VIEW.search(said):
-        note += " " + _ACCOUNT_NOTE
+        # Looked up, as _account_fact is (#834 S2; legion's review of #835): the plan until the being's account is
+        # made, its fact from then on.
+        from sage.gateway.being_settled import account_state
+        note += " " + _ACCOUNT_NOTE + " " + account_state(instance)
     return note
 
 
@@ -6073,6 +6460,10 @@ def _module_note(name: str) -> str:
 
 #: Python's own open() failure, as the traceback's last line prints it; the name is the path it was given.
 _MISSING_FILE = re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'")
+#: numpy's loadtxt/genfromtxt open a file through numpy/lib/_datasource.py, which raises in its own words
+#: ("FileNotFoundError: eigenvalues_7.0.txt not found."), so _MISSING_FILE never saw it. Read only when
+#: that frame is in the traceback, so another library's "... not found." is not taken for a path.
+_MISSING_FILE_NUMPY = re.compile(r"FileNotFoundError: (\S+) not found\.")
 
 
 def _missing_file(stderr: str) -> str:
@@ -6085,6 +6476,8 @@ def _missing_file(stderr: str) -> str:
     /work/... IS NOT A GRANT: it is the sandbox's own working directory, so a miss there is as much a fact
     about the run as a relative miss is (_missing_file_note says what /work held)."""
     found = _MISSING_FILE.findall(stderr)
+    if not found and "_datasource.py" in stderr:
+        found = _MISSING_FILE_NUMPY.findall(stderr)
     if not found or "subprocess.py" in stderr:
         return ""
     if found[-1].startswith("/") and not found[-1].startswith(_RUN_WORK):
@@ -6134,6 +6527,20 @@ def _missing_file_note(path: str, files: list = ()) -> str:
                 f"names it in 'data', and it arrives under its base name: if it is data/{rest} in your home, "
                 f"data=[\"data/{rest}\"] puts it at /work/{rest}. This says nothing about your disk; "
                 f"memory_read answers where it is.")
+    if "/" not in path:
+        # A BARE FILE NAME IS WHAT 'data' MAKES. cbp-being, 2026-11-29 08:37Z: its script read
+        # np.loadtxt("eigenvalues_7.0.txt"), scratch/eigenvalues_7.0.txt was in its home, and the run had
+        # no data=. It then wrote a copy script four times, ran it six times, and sent request_run for it;
+        # data=["scratch/eigenvalues_7.0.txt"] was never tried. The branch below named only request_run for
+        # this case, and its "copying cannot make a path resolve" is true only for a path with a directory.
+        # Measured on its heartbeats 2026-10-19..11-29: 70 runs stopped on a bare relative name (68 in
+        # open()'s words, 2 in numpy's), and a later run in the same beat named data for 2 of them.
+        held = ", ".join(files) or "nothing"
+        return (f"'{path}' is a bare file name, so it was looked up in the sandbox's /work, which held only "
+                f"what this run named: {held}. A file from your home reaches /work only when the run call "
+                f"names it in 'data', and it arrives under its base name: if it is scratch/{path} in your "
+                f"home, data=[\"scratch/{path}\"] puts it at /work/{path}, where this open finds it. This "
+                f"says nothing about your disk; memory_read answers where it is.")
     return (f"'{path}' is a relative path, so it was looked up inside the sandbox's /work. /work holds only "
             f"the files this run named, and your home is not there, so this miss answers for the sandbox and "
             f"says nothing about your disk (memory_read answers whether '{path}' exists there). A file passed "
@@ -6262,6 +6669,119 @@ def _run_ended(rc: int, stderr: str) -> str:
         return (f"Exit {rc}: a run, or a shell inside it, reports signal {sig} "
                 f"({_signal_name(sig)}) as {rc}, unless your code chose {rc} itself{seen}")
     return f"Exit {rc}"
+
+
+_TB_FRAME = re.compile(r'^  File "([^"]+)", line (\d+), in (.+)$')
+_TB_REPEAT = re.compile(r'^\s*\[Previous line repeated (\d+) more times?\]\s*$')
+RUN_HEADLINE_EXC_MAX = 300
+
+
+def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
+    """A failed run's verdict, quoted from its own traceback, to lead the result: the exception
+    line and the deepest frame in one of the run's own files. "" when there is no traceback.
+
+    THE VERDICT WAS IN THE PART COMPACTION CUTS. A tool result squeezed out of the window keeps
+    its first 200 and last 200 characters (being_tool_loop compaction). A run's result is JSON in
+    key order: exit, stdout, stderr, then `note`, whose reach text runs ~1,300 characters. So the
+    kept head was `"exit": 1, ... "stderr": "Fontconfig error: Cannot load default config file`
+    (a warning matplotlib prints on every run in the box) and the kept tail was the grants
+    paragraph. The traceback's last line sat ~1,500 characters from the end, in the cut middle.
+    cbp-being, 2026-11-27: of 274 runs that day, 216 printed the Fontconfig line first and 201 of
+    those went on to a traceback in its own code. It blamed the Fontconfig line for exit 1 and
+    went looking for a matplotlibrc in a home it cannot reach; at 18:24Z it asked its seat
+    "the run still exits 1 -- what's the traceback?" about a run whose receipt held it. Both are
+    what that window showed. A leading `headline` is kept whole by compaction, so the verdict
+    goes there.
+
+    ONLY WHAT STDERR SAYS (the #474 rule for `note`): the exception line as printed, and the
+    frame as printed. No cause is inferred, and nothing is said when there is no traceback.
+
+    AT THE END MEANS AT THE END (legion-claude on #844). A traceback printed and survived (a
+    retry loop's `traceback.print_exc()`), then more output, then the wall-clock stop, would be
+    credited with ending the run. So the headline is said only when nothing but blank lines and
+    indented continuation lines follow the exception line. Anything else, a `[stopped: ...]`
+    notice included, means the traceback may not be the verdict, and the result stays as it was.
+
+    YOUR OWN FILE IS A PATH, NOT A NAME. A staged `utils.py` and a library's `.../lib/utils.py`
+    share a basename. A frame is the run's own only when its path is where the run put the file:
+    `/work/<name>` in the bwrap sandbox, `<stage>/<name>` under Seatbelt, or the bare name.
+
+    THE CALLING LINE IS NAMED TOO. cbp-being, 2026-11-30 18:43Z: `forward` was called from both
+    `train_model` and `plot_decision_boundary`. Training finished, the plot call at line 387 sent
+    an (11250, 16) grid, and the headline named only line 413 "in forward". The being edited
+    train_model's reshape, which was already right, and stored "X_tensor has shape (11250, 16)"
+    as memory #10335. The line that sent the bad input was in stderr, one own frame up. So when
+    the traceback holds an earlier frame in the run's own file, the headline names it as well.
+    That frame is printed in stderr, so the rule above still holds. Each `Traceback` header
+    starts afresh, so a chained exception's frames are never named as callers.
+
+    A REPEATED OWN FRAME IS NAMED (cbp-being, 2026-12-05 21:4xZ). Its xor script's `main()` ended
+    with a call to `main()` inside main's own body. The run died with RecursionError deep in
+    matplotlib, so the headline named line 82 "in visualize" and its caller, line 103 in main.
+    The line that recursed, line 105 in main, was printed in stderr followed by Python's own
+    "[Previous line repeated 964 more times]", in the middle of a 6 KB traceback that the being's
+    window cuts. Its next record called the RecursionError "a separate issue" and named no line.
+    So when Python prints that marker under a frame in the run's own file, the headline quotes
+    the frame and the count: both are printed in stderr, so this is not an inferred cause."""
+    if rc == 0 or "Traceback (most recent call last)" not in (stderr or ""):
+        return ""
+    lines = stderr.splitlines()
+    last_frame = -1
+    own = None
+    caller = None
+    repeat = None        # (base, line, func, copies printed, copies Python left out): own frame
+    run_key, run_n = None, 0
+    names = {os.path.basename(f) for f in (files or ())}
+    roots = {"/work"} | ({stage, os.path.realpath(stage)} if stage else set())
+    for i, ln in enumerate(lines):
+        if ln.startswith("Traceback (most recent call last)"):
+            own = caller = repeat = None   # a chained traceback's frames are not this one's
+            run_key, run_n = None, 0
+        r = _TB_REPEAT.match(ln)
+        if r and run_key and run_key[3]:
+            repeat = (run_key[0], run_key[1], run_key[2], run_n, int(r.group(1)))
+            continue
+        m = _TB_FRAME.match(ln)
+        if m:
+            last_frame = i
+            path, base = m.group(1), os.path.basename(m.group(1))
+            mine = base in names and (path == base or os.path.dirname(path) in roots)
+            key = (base, m.group(2), m.group(3).strip(), mine)
+            run_n = run_n + 1 if key == run_key else 1
+            run_key = key
+            if mine:
+                caller, own = own, (base, m.group(2), m.group(3).strip())
+    if last_frame < 0:
+        return ""
+    # The exception line is the first line after the last frame that is not the frame's
+    # indented source/caret lines. A message can run over several lines; the first carries
+    # the type, which is what a reader needs to tell it from a warning.
+    exc, at = "", -1
+    for j in range(last_frame + 1, len(lines)):
+        if lines[j].startswith("    ") or not lines[j].strip() or _TB_REPEAT.match(lines[j]):
+            continue   # source/caret lines, and Python's own "[Previous line repeated N ...]"
+        exc, at = lines[j].strip(), j
+        break
+    if not exc:
+        return ""
+    if any(ln.strip() and not ln[:1].isspace() for ln in lines[at + 1:]):
+        return ""
+    if len(exc) > RUN_HEADLINE_EXC_MAX:
+        exc = exc[:RUN_HEADLINE_EXC_MAX] + " …"
+    where = (f" It was raised at line {own[1]} of {own[0]}, in {own[2]}: the last frame of the "
+             f"traceback that is in your own file." if own else
+             " No frame of the traceback is in a file this run staged.")
+    if own and caller:
+        where += (f" The frame above it in your own file is line {caller[1]} of {caller[0]}, "
+                  f"in {caller[2]}: that line made the call.")
+    if repeat:
+        n = f"{repeat[4]} more time" + ("" if repeat[4] == 1 else "s")
+        where += (f" Line {repeat[1]} of {repeat[0]}, in {repeat[2]}, is in the traceback "
+                  f"{repeat[3] + repeat[4]} times in a row: stderr prints it {repeat[3]} "
+                  f"time{'' if repeat[3] == 1 else 's'}, then \"[Previous line repeated {n}]\".")
+    stop = "" if exc.endswith((".", ":", "…")) else "."
+    return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{where} "
+            f"Text printed above the traceback in stderr is not what ended the run.")
 
 
 def _run_note_core(rc: int, stderr: str, files: list) -> str:

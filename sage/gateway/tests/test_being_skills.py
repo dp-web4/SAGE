@@ -385,3 +385,29 @@ def test_reflection_names_skill_and_offers_it():
     from sage.gateway import heartbeat as hb
     assert "skill" in hb.REFLECT_TOOLS
     assert "keep the steps instead with skill" in hb.reflect_prompt(date="d", say_line="", say_first="")
+
+
+# 2026-11-30: the names cbp-being actually sent (heartbeats census, 30 refusals, 25 of them underscores). A refusal
+# names the character that broke the rule and gives the spelling that passes.
+@pytest.mark.parametrize("name,says,fixed", [
+    ("verify_component_decay", "'_'", "verify-component-decay"),
+    ("mechanism-training-script-clean.py", "file name", "mechanism-training-script-clean"),
+    ("verify-sklearn-make-classification-params", "41 characters", "verify-sklearn-make-classification-param"),
+    ("", "no name was given", ""),
+    ("Bad Name", "' '", "bad-name"),
+])
+def test_a_bad_name_is_told_what_broke_it_and_the_spelling(name, says, fixed):
+    why, f = sk.name_problem(name)
+    assert says in why and f == fixed, (why, f)
+    assert f == "" or sk.NAME.match(f)
+
+
+def test_the_gate_refusal_says_whether_the_fixed_spelling_is_one_of_its_skills(tmp_path):
+    from sage.gateway.being_gate_client import skill_paths
+    (tmp_path / "skills" / "power-iter-decay").mkdir(parents=True)
+    (tmp_path / "skills" / "power-iter-decay" / "SKILL.md").write_text("x")
+    for name, says in [("power_iter_decay", "which is one of your skills"),
+                       ("verify_component_decay", "you have no skill called 'verify-component-decay' either")]:
+        with pytest.raises(ValueError) as e:
+            skill_paths({"name": name, "retire": "true"}, {"memory_root": str(tmp_path)})
+        assert "'_'" in str(e.value) and says in str(e.value), str(e.value)

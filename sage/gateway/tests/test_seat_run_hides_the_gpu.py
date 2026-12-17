@@ -58,3 +58,17 @@ def test_jetson_gstreamer_elements_count_as_a_gpu_stack():
             "'video/x-raw(memory:NVMM)' ! nvvidconv ! jpegenc ! filesink location=x.jpg\n")
     assert srr.where_clause(False, pipe) == srr.WHERE_HIDDEN
     assert srr.where_clause(False, "gst-launch-1.0 v4l2src ! videoconvert ! jpegenc\n") == ""
+
+
+def test_a_framework_import_alone_is_not_an_ask_for_the_device():
+    # cbp-being 2026-12-06 (seq 20034-20037): a CPU-only torch script hit a NameError at its own
+    # line; the clause rode on `import torch` and the being blamed the hidden GPU for the stop.
+    cpu_torch = "import numpy as np\nimport torch\nW = torch.randn(2, 2)\nprint(np.zeros(2) @ W)\n"
+    assert srr.where_clause(False, cpu_torch) == ""
+    assert srr.where_clause(False, "import tensorflow as tf\nprint(tf.constant(1))\n") == ""
+    assert srr.where_clause(False, "import jax.numpy as jnp\nprint(jnp.ones(2))\n") == ""
+    # code that names the device still gets it, in any spelling the scan sees
+    dev = "import torch\ndevice = torch.device('cuda' if torch.cuda.is_available() else 'cpu')\n"
+    assert srr.where_clause(False, dev) == srr.WHERE_HIDDEN
+    assert srr.where_clause(False, "import torch\nm.to('CUDA:0')\n") == srr.WHERE_HIDDEN
+    assert srr.where_clause(False, "import cupy as cp\nprint(cp.ones(2))\n") == srr.WHERE_HIDDEN

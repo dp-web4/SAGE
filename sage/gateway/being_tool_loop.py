@@ -20,10 +20,11 @@ import json
 import os
 import re
 import time
+import contextvars
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from sage.gateway.being_gate_client import BeingGateClient, BeingIntent, ResultEnvelope
+from sage.gateway.being_gate_client import _REGISTRY, BeingGateClient, BeingIntent, ResultEnvelope
 
 # generate(messages) -> {"content": str, "intents": list[BeingIntent]}
 GenerateFn = Callable[[List[Dict[str, Any]]], Dict[str, Any]]
@@ -44,6 +45,7 @@ class ToolTurnResult:
     stay_awake: Optional[str] = None                       # the being asked for another beat right after this one; its reason
     looped: Optional[dict] = None                          # identical call repeated past the break: {effector, times}
     yielded: Optional[str] = None                          # the harness ended the turn for a higher-priority event: what
+    cut_mid_generate: bool = False                         # ...and it did so INSIDE a generate, cutting the model off mid-thought
     json_arg_failures: List[dict] = field(default_factory=list)  # act_form="json": chosen acts whose arguments failed (no act)
     placeholders: List[dict] = field(default_factory=list)   # a leaked-template reply retaken as a JSON act: original, basis, policy, retry-derived result
     window_full: Optional[dict] = None                     # the harness ended the tool phase: the next prompt would not fit the window
@@ -115,6 +117,37 @@ def _fingerprint(intents) -> Optional[str]:
         return None
 
 
+class _YieldWatch:
+    """A turn's should_yield, handed to the provider calls made inside one generate (generate_with_evidence
+    reads it from _YIELD_WATCH). `fired` keeps the first reason it gave there. `cut` says a provider call
+    actually came back interrupted (or was not sent): only that makes the generate a cut one. A stop that
+    fires after the whole reply arrived cuts nothing (legion + mcnugget on #849): the reply stands and the
+    turn's next yield point gives way to the person, as before #849."""
+
+    def __init__(self, should_yield: Callable[[], Optional[str]]):
+        self._should_yield = should_yield
+        self.fired: Optional[str] = None
+        self.cut = False
+
+    def check(self) -> Optional[str]:
+        if self.fired:
+            return self.fired
+        try:
+            why = self._should_yield()
+        except Exception:
+            why = None
+        if why:
+            self.fired = str(why)
+        return self.fired
+
+
+# THE YIELD REACHES INSIDE A GENERATE (dp 2026-11-28: "biology prioritizes response to noise/auditory input").
+# Before this, a person was seen only between generates: on Sprout 2026-11-29 03:26:48Z a voice arrived 1m41s
+# into an explore generate that ran until 03:29:35, and the answer was spoken at 03:30:19. Set by run_tool_turn
+# around each generate; generate_with_evidence passes it to an adapter that takes should_stop.
+_YIELD_WATCH: "contextvars.ContextVar[Optional[_YieldWatch]]" = contextvars.ContextVar("sage_yield_watch", default=None)
+
+
 def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
                   messages: List[Dict[str, Any]], max_steps: int = 3,
                   should_yield: Optional[Callable[[], Optional[str]]] = None) -> ToolTurnResult:
@@ -150,7 +183,17 @@ def run_tool_turn(client: BeingGateClient, generate: GenerateFn,
             if why:
                 return ToolTurnResult(reply="", trace=trace, steps=step, duplicates=duplicates,
                                       stay_awake=stay_awake, yielded=str(why))
-        out = generate(convo)
+        watch = _YieldWatch(should_yield) if should_yield is not None else None
+        token = _YIELD_WATCH.set(watch)
+        try:
+            out = generate(convo)
+        finally:
+            _YIELD_WATCH.reset(token)
+        if watch is not None and watch.cut:
+            # Cut mid-generate: its words never finished, so none of them is acted on or spoken. What this
+            # turn already executed stands, exactly as at the yield point above.
+            return ToolTurnResult(reply="", trace=trace, steps=step, duplicates=duplicates,
+                                  stay_awake=stay_awake, yielded=watch.fired, cut_mid_generate=True)
         content = out.get("content") or ""
         intents = out.get("intents") or []
 
@@ -452,12 +495,58 @@ def _resolve_routed(calls: List[dict], listed: Optional[set]) -> List[dict]:
     return out
 
 
+def _unique_keys(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def _named_json_call(text: str, specs: Dict[str, dict]) -> Optional[List[dict]]:
+    """Read `name {json arguments}` only when it IS the reply, as `_attr_calls` does.
+
+    THREE ANSWERS, NOT TWO (Nova on #991). None: the reply is not in this form, so the other readers
+    may look at it. [call]: it is, and it is this call. []: it IS in this form and cannot be honoured,
+    and that is final -- `salvage_tool_calls` stops there. With one empty answer for both, a refusal
+    here only handed the text to readers that see the object without its name: `skill {"name":
+    "recall", "n": 2}` is refused for the unknown `n`, and `_json_calls` then lifted a `recall`
+    nobody asked for. The form is a reply that OPENS with a tool's name and `{` or `[`. The
+    name may be any tool of the registry, offered this turn or not: `skill {"name": "recall"}` where
+    only recall is offered is a call to skill, and not a recall.
+
+    Accepted example: memory_read {"path": "todo.md"}. It is how the harness's own lines write a
+    call ("... more characters: memory_read {"path": ...} shows them whole"), so a being that
+    writes one back is using the form it was shown. Measured on cbp-being, 16,478 beats
+    (2026-09-13..12-15): 323 replies were exactly this, none was lifted.
+    Rejected: prose before or after, code fences or backticks (quotation, not an act: #251), a
+    second call, and arguments that are not the tool's own (unknown, repeated, or a required one
+    missing): a field that cannot be honoured may be a qualifier, so it is not dropped."""
+    m = re.match(r"\s*([A-Za-z_]\w*)\s*(?=[{\[])", text or "")
+    if not m or (m.group(1) not in specs and m.group(1) not in _REGISTRY):
+        return None
+    if m.group(1) not in specs:
+        return []
+    try:
+        args = json.loads(text[m.end():], object_pairs_hook=_unique_keys)
+    except ValueError:      # trailing text, unparseable arguments, or a repeated key
+        return []
+    schema = specs[m.group(1)]
+    if not isinstance(args, dict):
+        return []
+    if set(args) - set(schema.get("properties") or {}) or set(schema.get("required") or []) - set(args):
+        return []
+    return [{"function": {"name": m.group(1), "arguments": args}, "_salvaged": "named_json"}]
+
+
 def salvage_tool_calls(content: str, tools: Iterable[dict]) -> List[dict]:
     """Lift well-formed tool calls that a model put in the TEXT channel, in Ollama's
-    tool_calls shape (plus `_salvaged`: "json" | "python" | "attr"). Accepted: a JSON object or
+    tool_calls shape (plus `_salvaged`: "json" | "python" | "attr" | "named_json"). Accepted: a JSON object or
     array of {"name", "arguments"} (fenced or bare), fenced Python `name(k="v", ...)`
     with literal or locally-assigned arguments, positional ones mapped in schema order, or
-    the attribute form `name k="v" ...` (see `_attr_calls`), tried last.
+    the attribute form `name k="v" ...` (see `_attr_calls`), tried last. A reply that is exactly
+    `name {json arguments}` is that one call (see `_named_json_call`); it is tried first, because
+    `_json_calls` reads only the object and would take `skill {"name": "recall"}` for a recall. A
+    reply in that form that cannot be honoured is no call at all: no later reader is tried on it.
     `tools` is what was offered this turn (Ollama tool specs); only those names count,
     so prose that mentions a tool is never a call.
 
@@ -466,10 +555,13 @@ def salvage_tool_calls(content: str, tools: Iterable[dict]) -> List[dict]:
     (Sprout, beats 5 to 7) while its think block says it decided to act. A salvaged call
     is gated like a native one and recorded as salvaged, so the record still shows which
     channel the being used."""
-    params = {t["function"]["name"]: list((t["function"].get("parameters") or {}).get("properties") or {})
-              for t in tools}
+    specs = {t["function"]["name"]: t["function"].get("parameters") or {} for t in tools}
+    params = {name: list(schema.get("properties") or {}) for name, schema in specs.items()}
     if not content or not params:
         return []
+    named = _named_json_call(content, specs)
+    if named is not None:
+        return named
     blocks = _FENCE.findall(content)
     found: List[dict] = []
     for text in (blocks or [content]):
@@ -615,11 +707,32 @@ EMPTY_THINKING_NAME_MIN_CHARS = 4000
 # drafted", it was read, then journaled as "Results confirmed ... (exit code 0)" and stored as
 # remember #7968 -- the script had exited 1 at the seat 4 min earlier. legion-being's drafts
 # (smallest 7,203 chars) clear the size bar unaided, so size alone decides.
+# A REPEATED LINE IS NOT A DRAFT EITHER (2026-11-30). Size was counted with repeats in it. cbp-being
+# 19:43Z: a `length` cut of 7,880 chars was a premise list, then "The last run ... printed:" and
+# ~95 alternating `"Predicted: 0.0000000000000000"` / `"Predicted: 1.0000000000000000"` lines no
+# run ever printed (the script has no such print). Named as "what you drafted", it was read, and
+# the next say answered the seat's "what is the last line that run prints?" with that invented
+# line. Each distinct line once, it is 392 chars. Of the instance's 73 kept files at or over the
+# bar that day, 15 fall under it once repeated lines are dropped. So the bar is measured on the
+# distinct lines (first occurrence each, in order): a real draft repeats few whole lines.
+def _distinct_line_chars(text: str) -> int:
+    seen, total = set(), 0
+    for line in text.splitlines():
+        key = line.strip()
+        if key and key not in seen:
+            seen.add(key)
+            total += len(line) + 1
+    return total
+
+
 def empty_thinking_worth_naming(raw: dict, thinking: str) -> bool:
     """Whether the stopped-thinking nudge should point the being at its kept thinking:
-    only when the returned text is long enough to hold a draft. `raw` is unused, kept for
-    the call signature (a `length` cut with little text returned is a restatement)."""
-    return len(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
+    only when the returned text, each distinct line counted once, is long enough to hold a
+    draft. `raw` is unused, kept for the call signature (a `length` cut with little text
+    returned is a restatement; one that loops on a line is a loop, not a draft)."""
+    if len(thinking) < EMPTY_THINKING_NAME_MIN_CHARS:
+        return False
+    return _distinct_line_chars(thinking) >= EMPTY_THINKING_NAME_MIN_CHARS
 
 
 def keep_empty_thinking(root: Optional[str], raw: dict, msg: dict) -> Optional[str]:
@@ -1120,10 +1233,44 @@ def uncounted_chars(tools, act_form: str = "native") -> int:
     return (len(json.dumps(tools)) if (tools is not None and act_form != "json") else 0) + _TEMPLATE_CHARS
 
 
+#: What one attached image costs in prompt tokens before the server has counted anything. The same
+#: measurement as heartbeat.FRAME_TOKENS (an image capped at FRAME_MAX_EDGE, qwen38-heretic:q3km-vl,
+#: 2026-09-14); a test pins the two equal. Here rather than imported, because heartbeat imports this module.
+IMAGE_TOKENS = 591
+
+
+def prompt_images(msgs) -> int:
+    """How many images a message list carries (what `preflight_tokens` charges IMAGE_TOKENS for)."""
+    return sum(len(m.get("images") or ()) for m in msgs if isinstance(m, dict))
+
+
+def text_tokens(prompt_eval_count, images) -> Optional[int]:
+    """The server's count of a prompt less its images: the tokens its TEXT cost, or None if nothing is left.
+
+    CALIBRATION IS OF TEXT, BECAUSE THE PREFLIGHT CHARGES IMAGES ON TOP (Nova, post-merge on SAGE #850).
+    A ratio learned as text chars / WHOLE count already holds the images in its denominator; dividing a
+    seed's chars by it and then adding IMAGE_TOKENS per image charges them twice. Nova's fixture: 20,000
+    chars, two images, a whole count of 7,000, estimated at 8,399 against a send line of 7,936, so the
+    seed was refused and its pictures withheld though it fit. Taken out here, a seed shaped like the
+    sample estimates back to the server's own count (chars / (chars / text) + images * IMAGE_TOKENS)."""
+    try:
+        t = int(prompt_eval_count) - int(images or 0) * IMAGE_TOKENS
+    except (TypeError, ValueError):
+        return None
+    return t if t > 0 else None
+
+
 def preflight_tokens(msgs, uncounted: int, llm) -> float:
     """The step-1 preflight's estimate of a prompt with no server count yet: whole prompt over this
-    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN."""
-    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm)
+    model's preflight chars-per-token. The tool loop refuses to send above num_ctx - WINDOW_SEND_MARGIN.
+
+    AN IMAGE IS PROMPT TOO. `_convo_chars` counts text and tool arguments, so a seed carrying images
+    estimated the same with or without them: Nova on SAGE #850 measured 7,900 tokens either way for a
+    seed with two, at num_ctx 8,192, where the images add ~1,182. Each attached image is charged
+    IMAGE_TOKENS here, so the whole-seed fitter sees them; the server's count anchors every later step.
+    The ratio it divides by is therefore a TEXT ratio: both calibrators take the images out of the
+    server's count first (text_tokens)."""
+    return (_convo_chars(msgs) + uncounted) / preflight_cpt(llm) + prompt_images(msgs) * IMAGE_TOKENS
 
 
 def preflight_refuses(est: float, num_ctx) -> bool:
@@ -1149,6 +1296,80 @@ SERVER_CUT_RATIO = 0.75
 # reflect from 08:13Z ran exactly one act. Such a model (capabilities `tools_on_last_user_only`)
 # keeps one anchor per tail kind, and a count is called a cut only against its own kind.
 _TAIL_USER = "user"
+
+
+# A REPLY THAT RAN TO THE OUTPUT CAP REPEATING ITSELF (SAGE #275, pub 11-08..11-21). `looped` names identical
+# CALLS repeated; a generate that degenerates into one phrase until num_predict stops it set nothing. 19 such
+# cuts on pub-being in ten days (2-5 a day, 4-9% of beats), 17 of them one physical line, so a line count misses
+# them: 6 distinct words in 335; 11 in 998; 159 distinct word 8-grams in 1,518. Judged only on a reply the cap
+# cut, on the share of distinct 8-word sequences in its tail: prose and code sit near 1.0, these at 0.02-0.11.
+REPEAT_TAIL_WORDS = 600
+REPEAT_MIN_WORDS = 200
+REPEAT_DISTINCT_BELOW = 0.3
+
+
+def repeat_loop(text: str) -> Optional[dict]:
+    """{"words", "tail_ngrams", "distinct"} when `text`'s tail is mostly repeated 8-word sequences, else None."""
+    import re as _re
+    words = _re.findall(r"\w+", text or "")
+    if len(words) < REPEAT_MIN_WORDS:
+        return None
+    tail = [w.lower() for w in words[-REPEAT_TAIL_WORDS:]]
+    grams = [tuple(tail[i:i + 8]) for i in range(len(tail) - 7)]
+    if not grams:
+        return None
+    distinct = len(set(grams))
+    if distinct / len(grams) >= REPEAT_DISTINCT_BELOW:
+        return None
+    return {"words": len(words), "tail_ngrams": len(grams), "distinct": distinct}
+
+
+# THE ARGUMENT NAMES, RESTATED WHERE THE TEMPLATE DROPS THE SCHEMAS (#275 option b, pub 2026-11-29). On a
+# `tools_on_last_user_only` template (ollama's llama3.1) a prompt that ends in a tool result carries no tool
+# schemas at all, so from the second call of a phase the model names arguments from memory. Measured on
+# pub-being 11-10..11-19 (argument-shape failures only): memory_edit 0/6 at step 0 vs 212/465 at steps 1+, say
+# 0/27 vs 56/139; 25 of the say failures came right after a peer_ask and sent peer_ask's `body` (10-21 first
+# call 1.9% vs later 28.7%). Re-sending the schemas costs ~4.3k tokens a step; one line of names costs a few
+# hundred. Required names first, then optional ones; the two-mode verb says which names go together.
+_ARG_HINTS = {
+    "memory_edit": "path, new, and EITHER old (exact text) OR start_line and end_line",
+}
+
+
+def arg_reminder(tools) -> str:
+    """One compact line per offered verb: `name(required; optional: …)`. Empty when there are no tools."""
+    parts = []
+    for t in tools or []:
+        f = (t or {}).get("function") or {}
+        name = f.get("name")
+        if not name:
+            continue
+        if name in _ARG_HINTS:
+            parts.append(f"{name}({_ARG_HINTS[name]})")
+            continue
+        params = f.get("parameters") or {}
+        req = list(params.get("required") or [])
+        opt = [k for k in (params.get("properties") or {}) if k not in req]
+        sig = ", ".join(req) + (("; optional: " if req else "optional: ") + ", ".join(opt) if opt else "")
+        parts.append(f"{name}({sig})")
+    if not parts:
+        return ""
+    return ("[Tool argument names, restated because the full tool descriptions are not shown after a tool "
+            "result: " + " · ".join(parts) + "]")
+
+
+def _wants_arg_reminder(client) -> bool:
+    """Per instance, opt-out: instance.json `post_tool_arg_reminder: false` turns it off."""
+    root = getattr(client, "memory_root", None)
+    if not root:
+        return True
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        cfg = _json.loads((_P(root) / "instance.json").read_text())
+        return cfg.get("post_tool_arg_reminder", True) is not False
+    except Exception:
+        return True
 
 
 def _tail_kind(llm, msgs) -> Optional[str]:
@@ -1297,11 +1518,19 @@ def _sent_budget(llm) -> Optional[int]:
 
 def _takes_on_chunk(llm) -> bool:
     """Whether this adapter's get_chat_response streams (OllamaIRP does; a test fake or another backend may not)."""
+    return _takes(llm, "on_chunk")
+
+
+def _takes(llm, name: str) -> bool:
     import inspect
     try:
-        return "on_chunk" in inspect.signature(llm.get_chat_response).parameters
+        return name in inspect.signature(llm.get_chat_response).parameters
     except (TypeError, ValueError, AttributeError):
         return False
+
+
+ATTEMPT_SERVER_TIMING = ("prompt_eval_cached_count", "prompt_eval_duration", "load_duration",
+                         "eval_duration", "total_duration")
 
 
 def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
@@ -1319,18 +1548,41 @@ def generate_with_evidence(llm, messages, *, phase: str, **kwargs):
     # adapter that takes on_chunk is asked to; the response is the same either way.
     from sage.gateway import being_stream
     sink = being_stream.current()
-    if sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
+    watch = _YIELD_WATCH.get()
+    interruptible = (watch is not None and "on_chunk" not in kwargs and "should_stop" not in kwargs
+                     and _takes_on_chunk(llm) and _takes(llm, "should_stop"))
+    if watch is not None and watch.check():
+        # A person is already waiting: a retake or second call inside this generate is not sent at all.
+        response = {"content": "", "tool_calls": [], "role": "assistant", "interrupted": watch.fired,
+                    "raw": {"done": True, "done_reason": "interrupted", "sage_interrupted": watch.fired,
+                            "not_sent": True}}
+    elif sink is not None and "on_chunk" not in kwargs and _takes_on_chunk(llm):
+        if interruptible:
+            kwargs["should_stop"] = watch.check
         sink.begin_call(phase)
         response = llm.get_chat_response(messages, on_chunk=sink.chunk, **kwargs)
         sink.end_call((response or {}).get("raw"), str((response or {}).get("content") or ""))
+    elif interruptible:
+        # NO LIVE VIEW, STILL INTERRUPTIBLE (legion + mcnugget on #849): the stop rides a streamed call, so a
+        # beat whose output file could not be opened streams to nowhere rather than losing the interrupt.
+        response = llm.get_chat_response(messages, on_chunk=lambda m: None, should_stop=watch.check, **kwargs)
     else:
         response = llm.get_chat_response(messages, **kwargs)
+    if watch is not None and (response or {}).get("interrupted"):
+        watch.cut = True
     raw = (response or {}).get("raw") or {}
     attempt = {
         "phase": phase, "num_predict": budget,
         "done_reason": raw.get("done_reason"),
         "prompt_eval_count": raw.get("prompt_eval_count"),
         "eval_count": raw.get("eval_count"),
+        # PROMPT REUSE AND TIME, as the server reports them (SAGE #955). prompt_eval_count INCLUDES cached
+        # tokens, so without these a beat cannot tell a reused prompt from a re-read one (measured on
+        # cbp-being 12-05: an exact repeat reported the same count at 0.03 of the cold time). Ollama
+        # 0.40.19+ reports prompt_eval_cached_count; uncached input = prompt_eval_count - cached. Durations
+        # are nanoseconds, unconverted. Absent stays None (unknown), never 0: an older server or a
+        # transport failure reports nothing, and a 0 here would read as "nothing was reused".
+        **{k: raw.get(k) for k in ATTEMPT_SERVER_TIMING},
         "transport_error": bool(((response or {}).get("content") or "").startswith("[OllamaIRP:")
                                 and not (response or {}).get("tool_calls")),
     }
@@ -1489,6 +1741,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
     from sage.gateway.window_profile import listed_behind as _listed_behind
     _routed_names = _listed_behind(tools)
     _router_offered = _routed_names is not None
+    _reminder = (arg_reminder(tools) if getattr(llm, "tools_on_last_user_only", False)
+                 and _wants_arg_reminder(client) else "")
     # THE SCHEMAS THIS TURN ACTUALLY SENDS (#490). Step 1's preflight used _UNCOUNTED_CHARS, a constant
     # set when the schemas were ~11,700 chars; by 2026-10-19 the 35 verbs measured 26,649 (full) and
     # 17,781 (brief), so the preflight under-counted step 1 by up to ~4.9k tokens -- the direction the
@@ -1658,6 +1912,10 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
             compacted.append({"step": len(thoughts), "elisions": len(_elided),
                               "chars": sum(e["chars"] for e in _elided),
                               "after": convo_composition(msgs)})
+        # After compaction, so the line is never elided and the window arithmetic below counts it.
+        if (act_form == "tools" and _reminder and _tail_kind(llm, msgs) == "after_turn"
+                and msgs and msgs[-1].get("role") == "tool"):
+            msgs[-1] = {**msgs[-1], "content": f"{msgs[-1].get('content', '')}\n\n{_reminder}"}
         try:
             _ctx = int(getattr(llm, "num_ctx", None) or 0)
         except (TypeError, ValueError):
@@ -1918,6 +2176,13 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
                  "attempts": [dict(a) for a in attempts]}
         if retry_cause:
             entry["retry_cause"] = retry_cause   # what the FIRST attempt hit; the counts above are the retry's
+        if raw.get("done_reason") == "length":
+            _rep = repeat_loop(" ".join([str(resp.get("content") or "")] + [
+                json.dumps(c["function"].get("arguments"), default=str)
+                for c in (resp.get("tool_calls") or [])
+                if isinstance(c, dict) and isinstance(c.get("function"), dict)]))
+            if _rep:
+                entry["repeat_loop"] = _rep
         # WHAT WAS SENT, IN THE PREFLIGHT'S OWN UNITS (#582 part 2). Beside the server's count of the same
         # prompt it is a measured chars-per-token for this model on this being's real seed, which the next
         # beat's preflight calibrates from (heartbeat.measured_preflight_cpt). The phase's first generate
@@ -1928,6 +2193,8 @@ def run_ollama_tool_turn(client: BeingGateClient, llm, seed_messages: List[Dict[
                 and not retried and not response_from_json_act
                 and not generates and _tail in (None, _TAIL_USER)):
             entry["prompt_chars"] = _convo_chars(msgs) + uncounted
+            # the images in that same count, so calibration can take them out (text_tokens; Nova on #850)
+            entry["prompt_images"] = prompt_images(msgs)
         if _server_cut:
             entry["server_cut"] = _server_cut
             entry["window_full"] = "server_cut"

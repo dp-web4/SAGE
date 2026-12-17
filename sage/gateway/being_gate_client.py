@@ -323,15 +323,16 @@ _REV = (r"(?:[0-9a-fA-F]{7,40}|HEAD|[A-Za-z][A-Za-z0-9._/-]{0,60})"
 NO_WORKTREE_REFUSAL = {
     # #357 correctly avoided promising find before the tool could do it. #390 adds literal
     # per-file find; name its parameter explicitly, without suggesting worktree setup.
-    # Reached only with no path given (a path takes search to a grant outside the home, see
-    # _reach_search_command). It names where search DOES read here, so the next call can work.
+    # Reached only with no path given (a path takes search to the home or to a grant outside it,
+    # see _reach_search_command). It names where search DOES read here, so the next call can
+    # work. Since 2026-12-10 that includes the home (dp: "let's fix the tool").
     "search": (
-        "search reads code, not your home: a code-repository checkout (a worktree) when you have "
-        "one, and otherwise a folder or file OUTSIDE your home that you hold a grant for. Give "
-        "that folder's absolute path as path (your grants are listed under 'Reach you hold' in "
-        "your state), and search lists file:line:text for each match inside it. To find a line in "
-        "your own files (notes/, scratch/, todo.md, journal.md), use memory_read with the "
-        "file's path and find: it lists matching line numbers in that file. "
+        "search reads a code-repository checkout (a worktree) when you have one; here it needs a "
+        "path. Give a file or folder in your home as you name it, relative to your home (e.g. "
+        "'scratch' or 'notes/plan.md'), or the absolute path of a folder or file outside your "
+        "home that you hold a grant for (your grants are listed under 'Reach you hold' in your "
+        "state); search lists file:line:text for each match inside it. For one file, memory_read "
+        "with the file's path and find lists the line numbers that hold a literal text. "
         "Then memory_read with start_line and end_line reads the range you need."),
     "git_read": (
         "git_read reads the git history of a code-repository checkout (a worktree): its "
@@ -399,10 +400,18 @@ NO_WORKTREE_REFUSAL = {
         "you can take. No other tool captures a frame."),
 }
 
-# What a reach search says when pointed at the home: the home's own finder, by its real call.
+# Where search reads in the home, said in every reach-search refusal so the next call can work.
+# Until 2026-12-10 this pointed AWAY from search ("use memory_read with find"): the home was
+# memory_read find's alone (#505). cbp-being, 2026-12-10 05:23 UTC, needed one line of its own
+# scratch/test_bceloss.py and was refused twice in one beat (relative path, then absolute path
+# inside the home) before taking the detour; dp ruled (12-09) "let's fix the tool". search now
+# reads the home, so the pointer names the call that works, and keeps memory_read find as the
+# one-file alternative it still is.
 _SEARCH_HOME_POINTER = (
-    "To find a line in your own files (notes/, scratch/, todo.md, journal.md), use memory_read "
-    "with the file's path and find: it lists matching line numbers in that file.")
+    "To search your own files (notes/, scratch/, todo.md, journal.md), give path as you name "
+    "them, relative to your home, e.g. 'scratch' or 'scratch/x.py'. With a code-repository "
+    "checkout (a worktree) a relative path means the worktree, so name a home file by its "
+    "absolute path there.")
 
 GIT_OPS =("log", "show", "diff", "status", "blame", "cat")
 #: Ops a being reaches for that the grammar already serves under another name. `ls` on a
@@ -1030,6 +1039,28 @@ def pr_attribution(member_id: str, action_id: Optional[str], being_lct: Optional
 
 
 SEARCH_MAX_N = 60        # matches returned at most; a search is a pointer, not a read
+SEARCH_MAX_CONTEXT = 5   # lines shown each side of a match, at most
+
+
+def search_page(args: dict) -> tuple:
+    """(context, skip, names): the optional `search` arguments a being asked for on 2026-11-27
+    ("capped at 40 with no paging and no context", "I keep hunting for files via content search").
+
+    Handled like `n`: a value that is not a number is refused, one out of range is clamped. Every
+    schema value arrives as a string, and a small model fills optional slots with "", so an empty
+    value is the default. Only `context` and `names` change the composed command. `skip`, and the
+    name pattern, are applied by the dispatcher to the output of the command the law judged, so
+    paging never changes what is judged and nothing the being typed reaches a names command."""
+    out = []
+    for key, top in (("context", SEARCH_MAX_CONTEXT), ("skip", None)):
+        raw = args.get(key)
+        try:
+            v = int(raw) if str(raw if raw is not None else "").strip() else 0
+        except (TypeError, ValueError):
+            raise ValueError(f"search '{key}' must be a number, got {raw!r}")
+        out.append(max(0, v if top is None else min(v, top)))
+    names = str(args.get("names", "")).strip().lower() in ("true", "1", "yes")
+    return out[0], out[1], names
 
 
 
@@ -1240,7 +1271,16 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
     THE PATTERN IS QUOTED, not banned from having spaces. The judged string must
     shlex.split into exactly the argv that runs (GPT on #56, point 6) — the earlier verbs
     bought that invariant by rejecting whitespace, which would make a search verb useless.
-    shlex.quote round-trips instead, so `def compose(` is judged and run as ONE argv."""
+    shlex.quote round-trips instead, so `def compose(` is judged and run as ONE argv.
+
+    CONTEXT, SKIP, NAMES (see search_page). `context` adds `--context=N --heading --break`, only
+    when N > 0, so a plain search composes the string it always did. The heading form is there
+    because `file-12-text` cannot be told from a file named `file-12-...`; under a heading a
+    match is `12:text` and a context line `12-text`. `skip` is not in the command: the dispatcher
+    pages the output. `--max-count` caps each FILE, so skip pages across files and cannot reach
+    past n in one file; the receipt names a file that hit the cap. `names` lists the files git
+    tracks or would track (not ignored ones, never .git) under the path and the dispatcher
+    matches the pattern against them as a glob, so the pattern is not in the judged string."""
     import os
     import shlex
     worktree = (ctx or {}).get("worktree")
@@ -1258,10 +1298,14 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
     except (TypeError, ValueError):
         raise ValueError(f"search 'n' must be a number, got {args.get('n')!r}")
     n = max(1, min(n, SEARCH_MAX_N))
-    if not worktree:
-        return _reach_search_command(pattern, n, str(args.get("path", "")).strip(), ctx or {})
-
+    context, _, names = search_page(args)
     path = str(args.get("path", "")).strip()
+    # HOME VERSUS WORKTREE, when both exist (2026-12-10): a RELATIVE path means the worktree, as
+    # it always has; an ABSOLUTE path inside the home searches the home. With no worktree, every
+    # path goes to _reach_search_command, where a relative one means the home.
+    if not worktree or (path and _names_the_home(path, (ctx or {}).get("memory_root"))):
+        return _reach_search_command(pattern, n, path, ctx or {}, context, names)
+
     target = os.path.realpath(worktree)
     if path:
         if any(ch.isspace() for ch in path):
@@ -1278,9 +1322,18 @@ def search_command(args: dict, ctx: Optional[dict] = None) -> str:
     # directory names. A worktree path containing a space would split into two argv elements
     # and the law would have judged a command that is not the one executed (GPT review of
     # #83). Fleet paths are simple today; the invariant must not depend on that staying true.
+    if names:
+        return (f"git --no-pager -C {shlex.quote(worktree)} ls-files -z --cached --others "
+                f"--exclude-standard -- {shlex.quote(target)}")
     mode, ran, _ = search_regex(pattern)
-    return (f"git --no-pager -C {shlex.quote(worktree)} grep -n -I {mode} --max-count={n} "
+    around = f"--context={context} --heading --break " if context else ""
+    return (f"git --no-pager -C {shlex.quote(worktree)} grep -n -I {mode} --max-count={n} {around}"
             f"-e {shlex.quote(ran)} -- {shlex.quote(target)}")
+
+
+# A names listing outside a worktree: everything under the target that is not a directory, .git
+# pruned. find walks without following links, so a link is listed and never entered.
+_REACH_NAMES_EXPR = ("-name", ".git", "-prune", "-o", "-not", "-type", "d", "-print")
 
 
 def reach_search_target(cmd: str) -> Optional[str]:
@@ -1289,46 +1342,124 @@ def reach_search_target(cmd: str) -> Optional[str]:
     taken from the string the law judged rather than recomposed."""
     import shlex
     argv = shlex.split(cmd)
+    if argv[:1] == ["find"] and argv[2:] == list(_REACH_NAMES_EXPR):
+        return argv[1]
     if not argv or argv[0] != "grep" or "--" not in argv:
         return None
     rest = argv[argv.index("--") + 1:]
     return rest[0] if len(rest) == 1 else None
 
 
-def _reach_search_command(pattern: str, n: int, path: str, ctx: dict) -> str:
-    """SEARCH WITH NO WORKTREE READS A GRANT OUTSIDE THE HOME (CBP, 2026-10-21).
+def search_judged_path(cmd: str) -> str:
+    """The one path a composed search reads, whichever form search_command gave it: the reach form
+    (grep -r, find) or the worktree's (git grep, git ls-files), where it is the only pathspec after
+    `--`. This is what the gate hands the law as `path`. It is read OUT OF the command the law also
+    judges and the dispatcher runs, not resolved a second time, so the two cannot name different
+    places. Raises on any other shape: gate() turns that into a deny, never an act whose path and
+    command disagree."""
+    import shlex
+    target = reach_search_target(cmd or "")
+    if target is None:
+        argv = shlex.split(cmd or "")
+        rest = argv[argv.index("--") + 1:] if argv[:1] == ["git"] and "--" in argv else []
+        target = rest[0] if len(rest) == 1 else None
+    if not target or not os.path.isabs(target):
+        raise ValueError("search composed a command whose one target cannot be read back")
+    return target
 
-    cbp-being holds read grants on the governance snapshot and has no worktree, so `search` had
-    nothing to run on: 15 refusals in 12 beats (GateDecision( across governance/hestia,
-    StateGuard across its plugins), each costing an explore step, while memory_read find can only
-    look inside one file it already knows. Here the target is an ABSOLUTE path outside the home
-    (the home stays memory_read find's: search does not read the being's own files), and the
-    command is a fixed read-only grep over it. The law judges this string as it judges git grep:
-    the target token against the member's granted prefixes, so a path outside the grants is
-    refused by the gate, not by this function; the dispatcher confines on the verdict's reach too.
+
+def _inside(p: str, root: str) -> bool:
+    return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _home_roots(home) -> tuple:
+    """The home as written and as resolved (an instance dir reached through a symlink is the
+    same home under either spelling); () with no home."""
+    if not home:
+        return ()
+    h = os.path.normpath(os.path.abspath(os.path.expanduser(str(home))))
+    return tuple(dict.fromkeys((h, os.path.realpath(h))))
+
+
+def _names_the_home(path: str, home) -> bool:
+    """True when `path` is ABSOLUTE and lies in the home, by its spelling or by where it resolves.
+    A relative path never does here: with a worktree, a relative path is the worktree's."""
+    raw = os.path.expanduser(path)
+    if not os.path.isabs(raw):
+        return False
+    roots = _home_roots(home)
+    return any(_inside(os.path.normpath(raw), h) or _inside(os.path.realpath(raw), h) for h in roots)
+
+
+def _reach_search_command(pattern: str, n: int, path: str, ctx: dict,
+                          context: int = 0, names: bool = False) -> str:
+    """SEARCH OUTSIDE A WORKTREE: THE HOME, OR A GRANT OUTSIDE IT.
+
+    A grant outside the home (CBP, 2026-10-21): cbp-being holds read grants on the governance
+    snapshot and has no worktree, so `search` had nothing to run on: 15 refusals in 12 beats
+    (GateDecision( across governance/hestia, StateGuard across its plugins). The target is an
+    ABSOLUTE path, and the command is a fixed read-only grep over it.
+
+    The home (2026-12-10, dp: "let's fix the tool"). #505 left the home to memory_read find, by
+    design. cbp-being then needed one line of its own scratch/test_bceloss.py and was refused
+    twice in one beat: `scratch/test_bceloss.py` was "not an absolute path", and the same file by
+    its absolute path was "inside your home". The heartbeat tells it to name its files bare, so
+    the first call was the one it had been taught. Now a RELATIVE path (with no worktree) resolves
+    against the home, exactly as memory_read resolves one, and an absolute path inside the home is
+    searched too. Refused: whitespace, a leading `-`, any `..` segment, and a path in the home
+    whose real location is not (a symlink out). grep -r does not follow links it meets while
+    walking a folder, so a link inside a searched folder is never entered either.
+
+    THE LAW STILL JUDGES THE STRING THAT RUNS. The target in the command is the resolved absolute
+    path, judged as before: the target token against the member's granted prefixes, which hold
+    the standing grant on its home (the grant memory_read of the same file is judged by). Nothing
+    here allows anything; it only composes. The dispatcher confines on the verdict's reach plus
+    the home, as memory_read does (reference_f1a._safe_path: "the home is always all four").
     """
-    import os
     import shlex
     if any(ch.isspace() for ch in path):
         raise ValueError("search 'path' may not contain whitespace")
     raw = os.path.expanduser(path)
-    if not os.path.isabs(raw) or path.startswith("-") or ".." in raw.split("/"):
+    roots = _home_roots((ctx or {}).get("memory_root"))
+    if path.startswith("-") or ".." in raw.split("/"):
         raise ValueError(
-            f"search 'path' {path!r} is not an absolute path. With no worktree here, search reads "
-            f"a folder or file OUTSIDE your home that you hold a grant for, named by its absolute "
-            f"path (your grants are listed under 'Reach you hold' in your state). " + _SEARCH_HOME_POINTER)
-    target = os.path.realpath(raw)
-    home = (ctx or {}).get("memory_root")
-    if home:
-        h = os.path.realpath(str(home))
-        if target == h or target.startswith(h + os.sep):
+            f"search 'path' {path!r} must be a plain path: no leading '-' and no '..'. "
+            + _SEARCH_HOME_POINTER + " A folder or file outside your home that you hold a grant "
+            "for is named by its absolute path (your grants are listed under 'Reach you hold' "
+            "in your state).")
+    if not os.path.isabs(raw):
+        if not roots:
             raise ValueError(
-                f"search does not read your home ({path!r} is inside it). " + _SEARCH_HOME_POINTER)
+                f"search 'path' {path!r} is not an absolute path, and this seat gave search no "
+                f"home to resolve it against. Name the folder or file by its absolute path.")
+        target = os.path.realpath(os.path.join(roots[0], raw))
+        if not any(_inside(target, h) for h in roots):
+            raise ValueError(
+                f"search 'path' {path!r} is in your home by name but leads outside it (a link), "
+                f"so it was not searched. Search the place it leads to by that absolute path, if "
+                f"you hold a grant for it.")
+    else:
+        target = os.path.realpath(raw)
+        lexical = os.path.normpath(raw)
+        if (any(_inside(lexical, h) for h in roots)
+                and not any(_inside(target, h) for h in roots)):
+            raise ValueError(
+                f"search 'path' {path!r} is in your home by name but leads outside it (a link), "
+                f"so it was not searched. Search the place it leads to by that absolute path, if "
+                f"you hold a grant for it.")
     if not os.path.exists(target):
+        if any(_inside(target, h) for h in roots):
+            raise ValueError(f"search 'path' {path!r} does not exist in your home ({target}), so "
+                             f"there is nothing there to search. " + _SEARCH_HOME_POINTER)
         raise ValueError(f"search 'path' {path!r} does not exist, so there is nothing there to "
                          f"search. Name a folder or file that exists, by its absolute path.")
+    if names:
+        return f"find {shlex.quote(target)} " + " ".join(_REACH_NAMES_EXPR)
     mode, ran, _ = search_regex(pattern)
-    return (f"grep -r -n -I {mode} -s --max-count={n} --exclude-dir=.git "
+    # --null with context: `path NUL 12:text` is a match and `path NUL 12-text` a context line,
+    # whatever the path contains. Only when context > 0, so a plain search composes as before.
+    around = f"--context={context} --null " if context else ""
+    return (f"grep -r -n -I {mode} -s --max-count={n} {around}--exclude-dir=.git "
             f"-e {shlex.quote(ran)} -- {shlex.quote(target)}")
 
 
@@ -1572,7 +1703,9 @@ def sandbox_prefix(worktree: str) -> str:
         # ungranted path called "UTF-8" and the whole check dies. PYTHONUTF8=1 buys the
         # same UTF-8 filesystem and IO encoding with no dot in it. Third time today that
         # defect has shaped a command; the issue carries the evidence.
-        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        # CI=1: this prefix launches `check`, whose only program is pytest (check_command), with no
+        # terminal. The code under test sees it too. Why cut lines matter: _pytest_ci.
+        " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1 --setenv CI 1"
         f" --setenv PATH {interp}/bin:/usr/bin:/bin"
         f" --chdir {shlex.quote(worktree)} "
     )
@@ -1835,6 +1968,89 @@ def run_mem_cap_bytes() -> int:
         return 8 << 30
 
 
+def _run_args_from_command_hint(args: dict, memory_root: str = "") -> str:
+    """What a pathless `run` meant, in run's own argument shape, when that can be read.
+
+    A COMMAND LINE IS NOT A PATH. Measured on cbp-being 2026-11-03..11-29: 9 `run` calls had no
+    'path', 8 of them {"command": "python3 scratch/x.py [--data scratch/y.txt]"} and one
+    {"": "{\\"path\\": ...}"} (its arguments double-encoded under an empty name). Every one got
+    the bare "run needs a 'path'" and none was followed by a run with a path in the same beat:
+    it read the refusal as no run access (05:53Z, then request_scope + request_run) or retried
+    the same command line with another prefix (14:29Z, three times). The being had the right
+    script and the right data file each time; only the shape was wrong. So the refusal hands
+    back the call it meant. Nothing here runs anything: the being still sends the call itself,
+    and the judge sees that call, not this guess."""
+    import json as _json
+    import shlex as _shlex
+    home = str(memory_root or "").rstrip("/") + "/"
+
+    def rel(p: str) -> str:
+        # an absolute path inside its home is the same file as the home-relative one run takes
+        return p[len(home):] if home != "/" and p.startswith(home) else p
+    sent = None
+    # `code` too (2026-11-30, full-history census): 14 pathless runs, keyed command 10, code 3,
+    # "" 1. All 3 `code` calls held "python3 scratch/x.py" and came after this hint was written
+    # for `command`; the 05:57Z one was the first run of a script it had just created, refused
+    # twice in one beat, and the next beat ran something else.
+    for key in ("command", "cmd", "code", ""):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            sent = (key, v.strip())
+            break
+    if sent is None:
+        return ""
+    key, text = sent
+    if text.startswith("{"):
+        try:
+            inner = _json.loads(text)
+        except ValueError:
+            inner = None
+        if isinstance(inner, dict) and str(inner.get("path", "")).strip():
+            call = {"path": rel(str(inner["path"]).strip())}
+            if inner.get("data"):
+                call["data"] = inner["data"]
+            return (f". Your arguments arrived as one text under the name {key!r}, holding "
+                    f"{text[:160]!r}. Send them as run's own arguments: {_json.dumps(call)}")
+        return ""
+    try:
+        words = _shlex.split(text)
+    except ValueError:
+        words = text.split()
+    script, data, extra, i = None, [], [], 0
+    while i < len(words):
+        w = words[i]
+        if w in ("--data", "-d", "--data-file"):
+            i += 1
+            while i < len(words) and not words[i].startswith("-"):
+                data.append(words[i])
+                i += 1
+            continue
+        if script is None and w.endswith(".py"):
+            script = w
+        elif script is not None:
+            extra.append(w)
+        i += 1
+    if script is None:
+        return (f". run takes 'path' (a .py file in your home) and optional 'data' (files it "
+                f"reads), not a command line; {key!r} held {text[:160]!r}")
+    call = {"path": rel(script)}
+    if data:
+        call["data"] = [rel(x) for x in data]
+    msg = (f". run takes 'path' and 'data', not a command line. You sent {key!r}: "
+           f"{text[:160]!r}. As run's arguments that is: {_json.dumps(call)}")
+    if extra:
+        msg += (f". run passes no command-line arguments, so {' '.join(extra)[:80]!r} would "
+                f"not reach the script; put such settings in the script or in a data file it reads")
+    return msg
+
+
+def _run_entries_preview(entries, limit: int = 10, width: int = 30) -> str:
+    """The entries a refusal counted, as the being can check them: "a | = | [10.0 | …". A count
+    alone ("you gave 9") was read as a miscount by the being that sent one string (11-29)."""
+    shown = [e if len(e) <= width else e[:width - 1] + "…" for e in map(str, entries[:limit])]
+    return " | ".join(shown) + (" | …" if len(entries) > limit else "")
+
+
 def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
     """The script and data paths of a `run` intent, as the being named them, parsed and checked
     once. run_command, run_source_paths and the dispatcher's staging all start from this list,
@@ -1849,7 +2065,8 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
         raise ValueError("run requires a member name of its own; none is configured on this seat")
     path = str(args.get("path", "")).strip()
     if not path:
-        raise ValueError("run needs a 'path': a .py file in your home to execute")
+        raise ValueError("run needs a 'path': a .py file in your home to execute"
+                         + _run_args_from_command_hint(args, memory_root))
     data = args.get("data") or []
     if isinstance(data, str):
         # A LIST ARRIVES AS A STRING AND A STRING ITERATES INTO CHARACTERS. Measured on the
@@ -1859,10 +2076,15 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
         # form for `probes`; this did not, and three of its calls died on my inconsistency.
         import json as _json
         import re as _re
+        # strict=False: an object whose values hold raw newlines (a script pasted as a value,
+        # 11 of the 20 count refusals below) is still JSON to the being, and reading it as one
+        # routes it to the mapping branch, which can say what it is.
         try:
-            parsed = _json.loads(data)
+            parsed = _json.loads(data, strict=False)
         except ValueError:
             parsed = None
+        if isinstance(parsed, str):
+            data = parsed            # '"scratch/m.md"': one quoted path
         if isinstance(parsed, (list, dict)):
             data = parsed
         else:
@@ -1873,7 +2095,31 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             # whitespace, then validate each path normally; a path that genuinely contains a
             # space is still refused, by the per-path check below, where the message is about
             # that path rather than about the blob.
-            data = [x for x in _re.split(r"[,\s]+", data.strip()) if x]
+            #
+            # CODE OR A VALUE ARRIVES AS 'data' AND IS COUNTED AS FILES. cbp-being, 2026-10-19..
+            # 11-29: all 20 "run takes at most 8 'data' files (you gave N)" refusals in its
+            # history were content, none a real list of 9+ files: pasted scripts, a command,
+            # and at 11-29 08:19Z data="eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"
+            # (a value for its script), split into 9 "paths". It appealed the count as a gate
+            # bug ("I gave 1 data file") -- right about its intent, and the refusal never said
+            # what was counted or that run hands no values to a script. Say both, here, before
+            # the count can be the whole message. Brackets are not content: "[a.py, b.py]" is
+            # a list of paths written loosely.
+            s = data.strip()
+            if s[:1] == "[" and s[-1:] == "]":
+                s = s[1:-1].strip()     # unquoted "[a.py, b.py]" was staged as "[a.py" + "b.py]"
+            entries =[x for x in _re.split(r"[,\s]+", s) if x]
+            hit = _re.search(r"[\n=(){};]", s)
+            if hit and len(entries) > 1:
+                raise ValueError(
+                    f"run 'data' names FILES already in your home, and this string reads as code "
+                    f"or a value (it contains {hit.group(0)!r}), so it split into {len(entries)} "
+                    f"'paths': {_run_entries_preview(entries)}. run copies files into the sandbox "
+                    f"and hands nothing else to the script: no code, values or settings. To change "
+                    f"a value, edit the script with memory_edit and run it with no data; to give "
+                    f"the script a file, write it with memory_write first and send "
+                    f"data=[\"scratch/<name>\"].")
+            data = entries
     if isinstance(data, dict):
         # A MAPPING ARRIVES AND IS READ AS PROSE. cbp-being, 2026-10-23..11-16: 189 run calls
         # sent `data` as a JSON object, and none ran. The prose split above cut the object at
@@ -1892,9 +2138,19 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             data = [v.strip() for v in vals]
         else:
             paths = [v.strip() for v in vals if isinstance(v, str) and v.strip()]
-            route = (f" If the values are the files you want, send data={json.dumps(paths)}; "
-                     f"each appears in the sandbox under its own base name"
-                     if paths else "")
+            # A value holding whitespace or code is file CONTENT ({"setup.py": "import ..."},
+            # 9 of the 20 count refusals): offering it back as data=[...] would hand the being
+            # its own script as a "path". Name the route that makes it a file instead.
+            pasted = [p for p in paths if any(ch.isspace() for ch in p) or re.search(r"[=(){};]", p)]
+            if pasted:
+                route = (" The values are file contents, not paths: write each one as a file in "
+                         "your home with memory_write first, then send data=[\"scratch/<name>\", "
+                         "...] naming those files")
+            elif paths:
+                route = (f" If the values are the files you want, send data={json.dumps(paths)}; "
+                         f"each appears in the sandbox under its own base name")
+            else:
+                route = ""
             raise ValueError(
                 f"run 'data' is a LIST of files to copy into the sandbox, and you sent a mapping "
                 f"(keys {json.dumps([str(k) for k in data][:4])}). A file appears in the sandbox "
@@ -1906,14 +2162,44 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
     names = [path] + [str(d).strip() for d in data]
     if len(names) - 1 > RUN_MAX_DATA:
         raise ValueError(f"run takes at most {RUN_MAX_DATA} 'data' files beside the script "
-                         f"(you gave {len(names) - 1}); the sandbox has nothing else in it")
+                         f"(you gave {len(names) - 1}: {_run_entries_preview(names[1:])}); "
+                         f"the sandbox has nothing else in it")
     reach = _search_reach((ctx or {}).get("worktree") or memory_root, (ctx or {}).get("workspace"))
     for i, n in enumerate(names):
+        if i == 0 and any(ch.isspace() for ch in n):
+            # THE REFUSAL NAMES THE FIELD THAT WAS WRONG. 2026-11-28 08:27Z: cbp-being sent
+            # run path="python -c \"import os; print(os.path.exists('x.png'))\"" — a command
+            # line where a script goes — and was told to "give 'data' as a list". It appealed
+            # with a rationale about a different act; nothing in the refusal said what path is.
+            # A file-existence check also cannot work in here: the sandbox holds only the
+            # script and its data files, so say that too, and name the tool that does answer.
+            raise ValueError(
+                f"run 'path' is ONE script file in your home, and {n!r} has whitespace in it, so it "
+                f"is not a file name (a command line cannot go here). Write the code into a .py "
+                f"file with memory_write (for example path=\"scratch/check.py\"), then run "
+                f"path=\"scratch/check.py\". The sandbox holds only that script and its 'data' "
+                f"files, so a check like os.path.exists on another file of yours prints False "
+                f"there; memory_read on that file's path tells you whether it exists.")
         if not n or any(ch.isspace() for ch in n):
             raise ValueError(f"run path {n!r} may not contain whitespace. Give 'data' as a list "
                              f"— [\"scratch/a.py\", \"scratch/b.md\"] — or as one path per entry; "
                              f"a comma- or space-separated string is accepted and split, but a "
                              f"single path with a space in it is not")
+        if i > 0 and n.startswith("-"):
+            # A FLAG IN 'data' IS A COMMAND LINE. cbp-being, 2026-12-01 04:49Z: to run its own
+            # script as LeakyReLU h2=16 it sent data=["--activation", "LeakyReLU", "--alpha",
+            # "0.001", "--h2", "16"] twice in one beat, was told only "run paths are plain
+            # paths", then wrote a params .yaml the script never opened and ran the defaults
+            # (its script had no argparse, and its "LeakyReLU" sections built nn.ReLU()). The
+            # mapping refusal above already names the route; this one has to name it too.
+            import json
+            flags = [d for d in names[1:] if d.startswith("-")]
+            raise ValueError(
+                f"run passes no command-line arguments to the script, and 'data' is only a "
+                f"list of files to copy in, so {json.dumps(flags[:4])} cannot reach it. Put the "
+                f"settings in the script itself with memory_edit (change the value where the "
+                f"script sets it), or write them to a file the script opens and name that file "
+                f"in 'data'; it appears in /work under its base name.")
         if n.startswith("-") or ".." in n.split("/"):
             raise ValueError(f"run paths are plain paths, got {n!r}")
         if os.path.isabs(n):
@@ -2033,8 +2319,46 @@ def sandbox_read_mounts(effector: str, ctx: Optional[dict] = None) -> List[str]:
     return list(dict.fromkeys(m[0] for m in mounts if m[1] != "mask" and m[2] == "ro"))
 
 
+def _pytest_ci(name: str, memory_root: str) -> bool:
+    """Whether a run's box gets CI=1: only when the script itself invokes pytest.
+
+    THE BOX HAS NO TERMINAL, so pytest sizes its output to 80 columns and cuts every
+    "FAILED ... - <message>" summary line to fit, ending it in "...". cbp-being read a line cut as
+    "torc..." as a typo in its own file and "fixed" `torc` -> `torch` on lines that were already
+    right (journal 2026-12-12 17:48..18:35Z; at 01:56Z 12-13 the edit spliced `import torchh`).
+    "torc...\nFAILED" matches 300+ times in its heartbeats. Pytest prints the line whole when CI is
+    set. COLUMNS=200 does too, but it widens every ===== rule: +530..1000 chars of output per run
+    against +300 for CI=1 (the being's own test file, -q and -v).
+
+    ONLY A PYTEST RUN, NOT EVERY RUN (Nova on #982). CI is read by other libraries and by ordinary
+    scripts, so a script that runs no pytest keeps the environment it had. The test is
+    pytest_verdict.invokes_pytest, the one the run verb already uses to say a run carries a pytest
+    report: an import or a string naming pytest is not an invocation. Inside a pytest run CI=1 is
+    visible to the code under test as well (hypothesis takes its "ci" profile: derandomized, no
+    deadline).
+
+    Read only for a script in the home: composing comes before the law rules on the path, so a file
+    elsewhere is not opened here. Not seen, so left as before: a pytest started by a module the script
+    imports. The gate and the dispatcher each compose the line; if the script changes between the two
+    so that this answer does, the lines differ and the run is refused, as for any other difference."""
+    from sage.gateway.pytest_verdict import invokes_pytest
+    home = os.path.realpath(memory_root)
+    p = os.path.realpath(name if os.path.isabs(name) else os.path.join(home, name))
+    if not p.startswith(home + os.sep) or not os.path.isfile(p):
+        return False
+    try:
+        with open(p, "rb") as f:
+            return bool(invokes_pytest(f.read(PYTEST_CI_SCAN_BYTES).decode("utf-8", "replace")))
+    except (OSError, RecursionError):
+        return False
+
+
+#: how much of a script _pytest_ci reads; a longer one that does not parse when cut keeps no CI
+PYTEST_CI_SCAN_BYTES = 1024 * 1024
+
+
 def _run_command_seatbelt(interp: str, stage: str, script: str, worktree: Optional[str],
-                          memory_root: str) -> str:
+                          memory_root: str, ci: bool = False) -> str:
     """The Seatbelt form of a run: the same inputs, environment and worktree rule as the bwrap form.
     The dispatcher runs it with the stage as its working directory (staged copies under their base
     names, as the tool spec says), and <stage>.home -- beside it, so the working directory holds only
@@ -2052,6 +2376,8 @@ def _run_command_seatbelt(interp: str, stage: str, script: str, worktree: Option
     if _wt and (_wt == _home or _wt.startswith(_home + os.sep) or _home.startswith(_wt + os.sep)):
         _wt = ""
     env = [f"HOME={home}", f"TMPDIR={home}", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"]
+    if ci:                                      # a script that invokes pytest (_pytest_ci)
+        env.append("CI=1")
     if _wt:
         env.append(f"PYTHONPATH={_wt}")
     env.append(f"PATH={interp}/bin:/usr/bin:/bin")
@@ -2202,8 +2528,9 @@ def run_command(args: dict, ctx: Optional[dict] = None) -> str:
     interp = os.path.dirname(os.path.dirname(sys.executable))
     stage = run_stage_dir(member, names)
     script = os.path.basename(path)
+    ci = _pytest_ci(path, memory_root)
     if kind == "seatbelt":
-        return _run_command_seatbelt(interp, stage, script, (ctx or {}).get("worktree"), memory_root)
+        return _run_command_seatbelt(interp, stage, script, (ctx or {}).get("worktree"), memory_root, ci)
     # /work IS A SIZE-LIMITED TMPFS (it was a writable bind of the host staging dir with no size
     # bound: an hour of writes there fills the seat's disk, legion-claude on #470), and each
     # staged copy is bound into it WRITABLE. It is a sandbox: the run may change, chmod or rewrite
@@ -2278,6 +2605,7 @@ def run_command(args: dict, ctx: Optional[dict] = None) -> str:
         " --unshare-pid --unshare-net --unshare-ipc --unshare-uts"
         " --new-session --die-with-parent"
         " --setenv HOME /tmp --setenv PYTHONUTF8 1 --setenv PYTHONDONTWRITEBYTECODE 1"
+        f"{' --setenv CI 1' if ci else ''}"     # a script that invokes pytest (_pytest_ci)
         f"{wt_env}"
         f" --setenv PATH {interp}/bin:/usr/bin:/bin"
         f" --chdir /work {interp}/bin/python3 /work/{script}"
@@ -2942,11 +3270,22 @@ def skill_paths(args: dict, ctx: Optional[dict] = None) -> List[str]:
     retiring = str(a.get("retire") or "").strip().lower() in ("true", "yes", "1")
     if not (retiring or str(a.get("body") or "").strip() or str(a.get("description") or "").strip()):
         return []
-    from sage.gateway.being_skills import NAME, own_paths
+    from sage.gateway.being_skills import NAME, OWN_DIR, SKILL_FILE, name_problem, own_paths
     name = str(a.get("name") or "").strip().lower()
-    if not NAME.match(name):
-        raise ValueError(f"skill: {name!r} is not a skill name (lowercase letters, digits and dashes, 2-40)")
     root = (ctx or {}).get("memory_root")
+    if not NAME.match(name):
+        # Say WHICH character broke it and the spelling that passes (being_skills.name_problem). For a
+        # retire, also say whether that spelling is one of its skills, so the corrected call is not a
+        # second refusal (2026-11-30: nine underscore retires in one beat, none of them a skill it had).
+        why, fixed = name_problem(name)
+        msg = f"skill: {name!r} is not a skill name: {why}"
+        if fixed:
+            msg += f". Spelled as a skill name: {fixed!r}"
+            if retiring and root:
+                have = os.path.isfile(os.path.join(root, OWN_DIR, fixed, SKILL_FILE))
+                msg += (f", which is one of your skills" if have
+                        else f", and you have no skill called {fixed!r} either, so there is nothing to retire under that name")
+        raise ValueError(msg)
     if not root:
         raise ValueError("skill: no home to write a skill in")
     from sage.gateway.reference_f1a import HOME_LOCK   # taken, as memory_write takes it (#544)
@@ -3280,14 +3619,19 @@ _TOOL_SCHEMAS = {
                  ["op"]),
     "search": ("Find where something IS, without reading the file it is in. Give a pattern "
                "(text, or an extended regex) and optionally a path to narrow it; you get "
-               "back file:line:text for each match. Use this BEFORE memory_read: reading a "
+               "back file:line:text for each match, 40 at a time. Use this BEFORE memory_read: reading a "
                "long file in ranges costs you the earlier ranges, because your window is "
                "smaller than the file. Search first, then read the lines it points at.",
                {"pattern": "the text or extended-regex to look for, e.g. 'def compose(' ",
-                "path": ("a path inside your worktree to narrow the search to; with no worktree, "
-                         "required: the absolute path of a folder or file outside your home "
-                         "that you hold a grant for"),
-                "n": "optional: maximum matches per file (default 30)"},
+                "path": ("a path to narrow the search to: in your worktree if you have one; "
+                         "with none, required: a file or folder in your home (e.g. 'scratch'), "
+                         "or the absolute path of one you hold a grant for"),
+                "n": "optional: maximum matches per file (default 30)",
+                # One line and one example each: these cost prompt tokens every beat (SAGE #582).
+                "context": "optional: lines to show around each match (0-5), e.g. 3",
+                "skip": "optional: matches to skip, e.g. 40 for the second page",
+                "names": ("optional: true makes pattern a FILE NAME glob, e.g. '*gate*.py' "
+                          "('*' lists the folder at path)")},
                ["pattern"]),
     "run": ("RUN a Python file you wrote, in a sandbox on COPIES of your files, and read what "
             "it printed: nothing it changes is kept, in your home or your worktree. The sandbox "
@@ -4055,6 +4399,12 @@ class ResultEnvelope:
     # `game` for its windows (dp 2026-09-19: visual and text together, reason from both).
     images: tuple = ()
     image_captions: tuple = ()
+    # memory_read of a still image in the home: the home-relative path it ACTUALLY read (after any path
+    # repair), set exactly when its receipt promises the picture on the next beat. The beat record keeps
+    # it, and heartbeat.looked_file_paths reads it and nothing else, so the promise and the picture
+    # cannot disagree (Nova on SAGE #850: '/scratch/image.png' read through the tail repair, was
+    # promised, and was then dropped by a producer that re-resolved the raw argument).
+    looked: Optional[str] = None
 
     def to_tool_message(self) -> str:
         """Render for re-injection into the being's conversation as the tool result."""
@@ -4365,6 +4715,13 @@ class BeingGateClient:
                 if (_REGISTRY[intent.effector].get("compose") and _wt and tool_input.get("path")
                         and not os.path.isabs(str(tool_input["path"]))):
                     tool_input["path"] = os.path.realpath(os.path.join(_wt, str(tool_input["path"])))
+                # A SEARCH'S PATH IS THE ONE ITS COMMAND READS (Nova on #974). search_command chooses
+                # between the home, a grant and the worktree; rooting the being's `path` a second
+                # time here sent the law `notes/plan.md` under cwd=workspace while the command read
+                # <home>/notes/plan.md, so a being holding its home was refused for a file it never
+                # named. The target is taken out of the composed command, for every form of search.
+                if intent.effector == "search" and tool_input.get("path"):
+                    tool_input["path"] = search_judged_path(judged_command)
                 # AND A RUN'S SCRIPT IS IN THE HOME (Sprout, 2026-10-20/21). run is composed with no
                 # path_args, so its `path` reached hestia raw and was resolved against cwd=workspace:
                 # `run scratch/test-v4l2-access.py` was refused "'scratch' is not granted" beat after

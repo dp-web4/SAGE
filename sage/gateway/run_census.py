@@ -294,7 +294,8 @@ def todo_notes(c: Dict, items: List, most: int = 6) -> List[str]:
              "edits your todo)"] + out)
 
 
-_DECLINE = "[request_run] I did not run"
+# Both decline heads: "The seat did not run" is the per-instance third-person one (heartbeat.decline_head_for).
+_DECLINE = ("[request_run] I did not run", "[request_run] The seat did not run")
 # Network config first: a DNS decline also says why ("only to let an installer fetch packages").
 _FOLD_CLASSES = (("change the host's network config", re.compile(r"resolv|network config|\bdns\b", re.I)),
                  ("install packages", re.compile(r"install|package|\bpip\b|\buv\b|venv", re.I)))

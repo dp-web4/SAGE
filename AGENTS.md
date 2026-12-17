@@ -7,6 +7,8 @@
 
 ## Read this first
 
+For installation, review [governed installation](sage/docs/GOVERNED_INSTALLATION.md) before proposing or executing commands. Inspect host identities, Hestia reachability and action-boundary coverage; never assume a standalone SAGE Python dependency install yields a governed being. Do not enable daemons, wakes, effectors, network services or broaden permissions without operator authorization.
+
 SAGE is a research environment for **persistent local AI under identity, memory, learned state, tools, and explicit governance**. It is not a new foundation model and it is not accurately summarized by the 2025 "cognition kernel" documents alone.
 
 If your question is whether persistent identity/governance infrastructure is useful **to an autonomous participant itself**, evaluate that proposition in Web4's [participant self-assessment](https://github.com/dp-web4/web4/blob/main/docs/ENTITY_START_HERE.md). SAGE is evidence/research about persistence, memory, learned state, embodiment and governed action; it is not the canonical statement of the social/governance bargain.
@@ -136,23 +138,3 @@ Do not infer that absence from public main means an experiment does not exist; d
 ## Machine-readable discovery
 
 See `repo-index.yaml`. It is intentionally conservative and points back to dated/canonical evidence instead of freezing volatile fleet metrics.
-
-<!-- gitnexus:start -->
-<!-- gitnexus:keep -->
-# GitNexus — Code Knowledge Graph
-
-Indexed as **SAGE** (117902 symbols, 160189 relationships, 300 execution flows). MCP tools available via `mcp__gitnexus__*`.
-
-**Do not reindex.** The supervisor handles GitNexus indexing. If the index is stale, note it in SESSION_FOCUS.
-
-| Tool | Use for |
-|---|---|
-| `query` | Find execution flows by concept |
-| `context` | 360-degree view of a symbol (callers, callees, processes) |
-| `impact` | Blast radius before editing (upstream/downstream) |
-| `detect_changes` | Map git diff to affected symbols and flows |
-| `rename` | Graph-aware multi-file rename (dry_run first) |
-| `cypher` | Raw Cypher queries against the graph |
-
-Resources: `gitnexus://repo/SAGE/context`, `clusters`, `processes`, `process/{name}`
-<!-- gitnexus:end -->

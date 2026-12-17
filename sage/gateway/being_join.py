@@ -29,14 +29,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 ACCOUNT_FILE = "account.json"
-PRESENCE_LOG = "~/.sprout/presence_log.jsonl"
-BEAT_WAKE_MARKER = "~/.sprout/beat_wake.json"
+# In the body's directory, as body.py reads it ($SAGE_BODY_DIR, else ~/.sprout): the presence feeder writes both,
+# as the machine's uid, and a being with its own account (#834) has a different "~".
+_BODY = os.environ.get("SAGE_BODY_DIR") or "~/.sprout"
+PRESENCE_LOG = os.path.join(_BODY, "presence_log.jsonl")
+BEAT_WAKE_MARKER = os.path.join(_BODY, "beat_wake.json")
 _VAGUE = re.compile(r"^\s*(unclear|unknown|none|n/?a|nothing|no visible change|i don'?t know)\W*$", re.I)
 
 ACCOUNT_ASK = (

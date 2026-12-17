@@ -23,10 +23,14 @@ from sage.embodiment.detector import ObjectDetector
 from sage.embodiment import look as _look
 from sage.embodiment import sensor_shim
 
-STATE_PATH = os.path.expanduser("~/.sprout/perception.json")
-GAZE_PATH = os.path.expanduser("~/.sprout/gaze.json")   # the self's attention stance: {"mode": open|avert|dwell|closed, "target": [cx,cy]}
+# The body's directory, as body.py, presence.py and listening.py read it: $SAGE_BODY_DIR, else ~/.sprout (unchanged
+# on Sprout). The cortex is the machine's, and a being with an account of its own (#834) is another uid whose "~"
+# is not the cortex's; both sides are pointed at one directory by the same variable.
+_BODY = os.environ.get("SAGE_BODY_DIR") or os.path.expanduser("~/.sprout")
+STATE_PATH = os.path.join(_BODY, "perception.json")
+GAZE_PATH = os.path.join(_BODY, "gaze.json")   # the self's attention stance: {"mode": open|avert|dwell|closed, "target": [cx,cy]}
 GAZE_PARSER = "gaze-v1"   # the interpreting-role version (PR #27): witnessed so a later parser's disagreement supersedes, never rewrites, what the runtime decided
-DISPARITY_PATH = os.path.expanduser("~/.sprout/disparity_field.json")   # measured eye0→eye1 misalignment field (instrument)
+DISPARITY_PATH = os.path.join(_BODY, "disparity_field.json")   # measured eye0→eye1 misalignment field (instrument)
 POLL_HZ = 4.0            # perceptual-state emit rate
 GRID = 8                 # 8×8 attention tiles
 FOCUS_W, FOCUS_H = 4, 3  # focus window size in tiles
@@ -494,7 +498,7 @@ def describe(eyes: list[dict], binoc: dict, prop: dict, gaze: str = "open", aud:
     return f"{prefix}{stance}{motion_clause}{self_clause}{hearing_clause}; {view}"
 
 
-JOURNAL_PATH = os.path.expanduser("~/.sprout/perception_journal.jsonl")
+JOURNAL_PATH = os.path.join(_BODY, "perception_journal.jsonl")
 JOURNAL_MAX = 2000  # keep last N events
 
 
@@ -717,6 +721,11 @@ class VisualCortex:
             state["eyes_resting"] = list(self.resting)   # closed by the body's config, not dark
         os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE_PATH))
+        # mkstemp makes the file 0600. Under a default ACL (the body's directory granted to a being's account,
+        # SAGE #834) the mask is taken from that mode and comes out empty, so the being's entry would not apply
+        # and it would read its senses as offline, four times a second, with nothing logged (nomad on #880).
+        # Setting the mode sets the mask; who may enter the directory is still the directory's own mode and ACL.
+        os.fchmod(fd, 0o644)
         with os.fdopen(fd, "w") as f:
             json.dump(state, f)
         os.replace(tmp, STATE_PATH)  # atomic

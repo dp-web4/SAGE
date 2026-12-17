@@ -13,6 +13,7 @@
   "encryption_enabled": false,
   "think": true,
   "decline_closing": "standing_only",
+  "decline_head": "third_person",
   "no_result_line": "on",
   "answered_run_wake": "skip",
   "posture_framing": "standing_guidance",

@@ -54,10 +54,11 @@ import time
 
 from sage.organism.liveness import Ladder
 
-PERCEPTION = os.path.expanduser("~/.sprout/perception.json")
-JOURNAL = os.path.expanduser("~/.sprout/perception_journal.jsonl")
-PRESENCE_LOG = os.path.expanduser("~/.sprout/presence_log.jsonl")
-OUT_DEFAULT = os.path.expanduser("~/.sprout/liveness.json")
+_BODY = os.environ.get("SAGE_BODY_DIR") or os.path.expanduser("~/.sprout")   # as body.py reads it
+PERCEPTION = os.path.join(_BODY, "perception.json")
+JOURNAL = os.path.join(_BODY, "perception_journal.jsonl")
+PRESENCE_LOG = os.path.join(_BODY, "presence_log.jsonl")
+OUT_DEFAULT = os.path.join(_BODY, "liveness.json")
 # the being's experience buffer (sage-daemon, sage-rs main.rs::experience_path)
 EXPERIENCE_GLOB = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

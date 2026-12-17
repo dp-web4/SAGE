@@ -603,6 +603,20 @@ mod cross_writer_tests {
     }
 
     #[test]
+    fn with_no_conversation_the_box_is_read_only_and_the_dropdown_says_so() {
+        // dp, 2026-12-03, on Thor: "the conversations dropdown is blank and it shows your conversation
+        // with it from july, with an option for me to send (should be read-only)". sendChat() returns
+        // when no conversation is selected, so a live box swallowed whatever was typed.
+        let html = include_str!("dashboard.html");
+        assert!(html.contains("'(no conversations yet)'"), "an empty list is said, not blank");
+        assert!(html.contains("function closeChatInput(why)"));
+        assert_eq!(html.matches("closeChatInput('Read-only: ").count(), 2,
+                   "closed both when the list is empty and when it was refused");
+        assert!(html.contains("Raw-model history (read-only)"), "the fallback is labelled as what it is");
+        assert!(!html.contains("Type a message to begin."), "no invitation to type where nothing is sent");
+    }
+
+    #[test]
     fn the_dashboard_shows_a_trial_label_beside_the_words() {
         let html = include_str!("dashboard.html");
         assert!(html.contains("appendChat(t.from, t.text, kindOf(t.from), t.ts, t.trial)"));

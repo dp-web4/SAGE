@@ -1,5 +1,7 @@
 # SAGE: Situation-Aware Governance Engine
 
+> **Historical architecture and experiments (2025–early 2026).** This page's fleet counts, hardware table and `pip install` instructions are snapshots of earlier experiments, **not a current persistent-being installation recipe**. For current framing see [repository README](../README.md), and for prerequisites, account separation, Hestia governance and a safe first run see [Governed Installation](docs/GOVERNED_INSTALLATION.md). Do not grant broad OS permissions or start autonomous services on the basis of this page alone.
+
 **[Explainer Site](https://sage-site-murex.vercel.app/)** | **[System Understanding](docs/SYSTEM_UNDERSTANDING.md)** | **[Latest Status](docs/LATEST_STATUS.md)**
 
 ## Overview

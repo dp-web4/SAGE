@@ -57,7 +57,9 @@ def test_the_retry_names_where_the_deliberation_was_kept(tmp_path):
     from sage.gateway.being_tool_loop import run_ollama_tool_turn
     from sage.gateway.tests.test_being_tool_loop import _client, OK_DISPATCH
     seen = []
-    draft = "def parse_entries(text):\n    ...\n" * 400
+    # distinct lines, as a drafted function is: one block repeated 400 times is a loop, not a
+    # draft, and is no longer named (2026-11-30)
+    draft = "".join(f"def parse_entries_{i}(text):\n    return text[{i}:]\n" for i in range(400))
 
     class FakeLLM:
         max_response_tokens = 3000
@@ -189,3 +191,17 @@ def test_length_cut_is_named_by_returned_size_not_by_the_cut(chars, named):
     named as a draft, it was read back and journaled as a result."""
     raw = {"done_reason": "length", "eval_count": 6000}
     assert btl.empty_thinking_worth_naming(raw, "x" * chars) is named
+
+
+def test_a_repeated_line_loop_is_not_named_as_a_draft():
+    """cbp-being 2026-11-30 19:43Z: 7,880 chars of a `length` cut, ~95 of them alternating invented
+    "Predicted: ..." lines; named as a draft, the being answered a seat question with that line."""
+    raw = {"done_reason": "length", "eval_count": 6000}
+    loop = ("The last run printed:\n"
+            + '"Predicted: 0.0000000000000000"\n"Predicted: 1.0000000000000000"\n' * 120)
+    assert len(loop) >= btl.EMPTY_THINKING_NAME_MIN_CHARS
+    assert btl.empty_thinking_worth_naming(raw, loop) is False
+    # a real draft of the same size, its lines distinct, is still named
+    draft = "".join(f"    total_{i} = compute(step={i})\n" for i in range(200))
+    assert len(draft) >= btl.EMPTY_THINKING_NAME_MIN_CHARS
+    assert btl.empty_thinking_worth_naming(raw, draft) is True

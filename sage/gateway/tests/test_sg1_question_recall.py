@@ -123,6 +123,15 @@ def test_uptake_rungs_read_opened_recalled_and_cited():
         {"opened": [], "recalled": 0, "lexical_reuse": 0}
 
 
+def test_uptake_reads_say_body_and_a_null_text_is_empty_not_none():
+    rec = {"source": "pending", "listed": [], "directory": [["none", 1], ["textstats", 7]]}
+    it = lambda eff, **a: (SimpleNamespace(effector=eff, args=a), SimpleNamespace(ok=True))
+    body = SimpleNamespace(trace=[it("say", to="dp", body="The textstats bug is word_count.")])
+    assert hb.recall_uptake(rec, [body])["uptake"]["lexical_reuse"] == 1
+    null = SimpleNamespace(trace=[it("say", to="dp", text=None)])
+    assert hb.recall_uptake(rec, [null])["uptake"]["lexical_reuse"] == 0
+
+
 # ---- review controls (nova on SAGE#650)
 
 def _long_home(n: int, fact_at: int) -> Path:

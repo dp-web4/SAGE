@@ -233,13 +233,28 @@ def test_a_second_answerer_waits_then_refuses(inst, monkeypatch):
     monkeypatch.setattr(srr, "LOCK_WAIT_S", 0.3)
     posted = []
     monkeypatch.setattr(srr, "_say", posted.append)
-    lock = inst / "conversations" / f".{SEAT}.answering.lock"
+    lock = srr.answering_lock_path(inst, SEAT)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)                  # another seat process is mid-answer
         with pytest.raises(SystemExit) as e:
             srr.cmd_decline(_decline_args(s))
     assert "another seat process" in str(e.value) and posted == []
+
+
+def test_the_lock_is_the_seats_not_the_beings(inst, tmp_path):
+    """A being on its own account owns its conversations/ (SAGE #834). The seat's lock must not need to write
+    there: Legion's first seat-approved run after the cutover died on PermissionError taking it."""
+    path = srr.answering_lock_path(inst, SEAT)
+    assert (tmp_path / "notify") in path.parents and inst not in path.parents, path
+    conv_dir = inst / "conversations"
+    mode = conv_dir.stat().st_mode
+    conv_dir.chmod(0o555)                                # the seat may read the being's record, not write it
+    try:
+        with srr.answering_lock(inst, SEAT, wait=0.1):
+            assert path.exists()
+    finally:
+        conv_dir.chmod(mode)
 
 
 def test_the_second_answerer_finds_the_request_already_answered(inst, monkeypatch):
@@ -268,7 +283,8 @@ def test_two_runs_without_seq_execute_the_file_once(inst, monkeypatch):
     ask(inst)
     executions = []
     monkeypatch.setattr(srr, "run_child", lambda *a, **k: (executions.append(1), (0, "x\n", "", False))[1])
-    monkeypatch.setattr(srr, "_say", lambda text: conv.append(inst, SEAT, speaker=SEAT, text=text))
+    monkeypatch.setattr(srr, "_post_run_result",
+                        lambda text: conv.append(inst, SEAT, speaker=SEAT, text=text, via=conv.VIA_RUN_RESULT))
     srr.cmd_run(_run_args())
     with pytest.raises(SystemExit) as e:
         srr.cmd_run(_run_args())
@@ -280,7 +296,7 @@ def test_an_unrequested_run_is_still_possible_by_saying_so(inst, monkeypatch):
     executions = []
     monkeypatch.setattr(srr, "run_child", lambda *a, **k: (executions.append(1), (0, "", "", False))[1])
     posted = []
-    monkeypatch.setattr(srr, "_say", posted.append)
+    monkeypatch.setattr(srr, "_post_run_result", posted.append)
     srr.cmd_run(_run_args(unrequested=True))
     assert executions == [1] and "answers none of your requests" in posted[0]
 
@@ -339,7 +355,7 @@ def test_a_pause_taken_while_waiting_for_the_lock_is_honoured(inst, monkeypatch)
     s = ask(inst)
     posted, outcome = [], {}
     monkeypatch.setattr(srr, "_say", posted.append)
-    lock = inst / "conversations" / f".{SEAT}.answering.lock"
+    lock = srr.answering_lock_path(inst, SEAT)
     lock.parent.mkdir(parents=True, exist_ok=True)
     fh = open(lock, "a+")
     fcntl.flock(fh, fcntl.LOCK_EX)                       # someone is mid-answer

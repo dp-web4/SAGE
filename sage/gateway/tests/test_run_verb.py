@@ -160,6 +160,12 @@ def test_run_command_grammar_and_what_the_sandbox_contains():
                      ({"path": "e.py", "data": ["d%d.md" % i for i in range(RUN_MAX_DATA + 1)]}, "at most 8")):
         with pytest.raises(ValueError, match=why):
             run_command(bad, ctx)
+    # A flag list in 'data' (cbp-being 2026-12-01) is told run passes no arguments, and the route.
+    for argv in (["--activation", "LeakyReLU", "--h2", "16"],
+                 '["--activation", "LeakyReLU", "--alpha", "0.001"]'):
+        with pytest.raises(ValueError, match="no command-line arguments") as ei:
+            run_command({"path": "scratch/e.py", "data": argv}, ctx)
+        assert "memory_edit" in str(ei.value) and "--activation" in str(ei.value)
     with pytest.raises(ValueError, match="member name of its own"):
         run_command({"path": "e.py"}, {"memory_root": "/home/x/inst"})
     reach_ctx = {"memory_root": "/home/x/inst", "member": "b", "workspace": "/home/x/ws/SAGE"}
@@ -185,6 +191,20 @@ def test_run_data_accepts_the_shapes_a_model_actually_emits():
         run_command({"path": "e.py", "data": ["my file.md"]}, ctx)
     with pytest.raises(ValueError, match="must be a list of paths"):
         run_command({"path": "e.py", "data": 7}, ctx)
+
+
+def test_a_command_line_as_run_path_is_told_what_path_is_not_about_data():
+    # 2026-11-28 08:27Z, cbp-being: a command line sent as run's path got the 'data' list advice.
+    from sage.gateway.being_gate_client import run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    act = {"path": "python -c \"import os; print(os.path.exists('x.png'))\""}
+    with pytest.raises(ValueError) as e:
+        run_command(act, ctx)
+    msg = str(e.value)
+    assert "ONE script file" in msg and "memory_write" in msg and "memory_read" in msg
+    assert "Give 'data' as a list" not in msg, "the field at fault is path, not data"
+    with pytest.raises(ValueError, match="Give 'data' as a list"):
+        run_command({"path": "e.py", "data": ["my file.md"]}, ctx)
 
 
 @needs_bwrap
@@ -738,6 +758,14 @@ def test_a_run_that_reports_on_accounts_is_told_the_box_maps_only_its_own():
     assert "nobody (65534)" not in _run_note(0, "", ["acct.py"], "groups=20(staff)", seatbelt=True)  # no userns
 
 
+def test_a_run_that_reports_on_accounts_is_told_its_own_account_is_planned():
+    """SAGE #834 S1: a run reaching for the account list is told the route an account of its own comes by."""
+    from sage.gateway.being_settled import ACCOUNT_PLANNED
+    from sage.gateway.hestia_dispatch import _run_note
+    assert ACCOUNT_PLANNED in _run_note(0, "", ["acct.py"], "useradd: cannot lock /etc/passwd")
+    assert ACCOUNT_PLANNED not in _run_note(0, "", ["plot.py"], "saved True")
+
+
 @needs_bwrap
 def test_a_run_reads_this_machines_user_database(tmp_path):
     """With /etc unbound, whoami failed and getent found no one, root included, and the being read that as the
@@ -854,6 +882,34 @@ def test_a_missing_relative_file_names_the_sandbox_and_request_run():
            "FileNotFoundError: [Errno 2] No such file or directory: 'b/c.npy'")
     assert "'b/c.npy' is a relative path" in _run_note(1, two, ["m.py"])
     assert "is a relative path" not in _run_note(0, "", ["m.py"], "data/train.npy loaded")
+
+
+def test_a_missing_bare_name_names_data_including_numpys_wording():
+    """cbp-being, 2026-11-29 08:37Z: np.loadtxt("eigenvalues_7.0.txt") stopped the run with numpy's own
+    wording, which no note read, and the being spent the beat on a copy script and a request_run. A bare
+    name is exactly what data= produces, so the note names data= with the base name, and what /work held."""
+    from sage.gateway.hestia_dispatch import _run_note
+    np_tb = ('Traceback (most recent call last):\n  File "/work/power-iter-drops.py", line 67, in main\n'
+             '    eigenvalues_true = np.loadtxt("eigenvalues_7.0.txt")\n'
+             '  File "/usr/lib/python3/dist-packages/numpy/lib/_datasource.py", line 533, in open\n'
+             '    raise FileNotFoundError(f"{path} not found.")\n'
+             "FileNotFoundError: eigenvalues_7.0.txt not found.")
+    note = _run_note(1, np_tb, ["power-iter-drops.py"])
+    assert "'eigenvalues_7.0.txt' is a bare file name" in note, note
+    assert "held only what this run named: power-iter-drops.py" in note
+    assert 'data=["scratch/eigenvalues_7.0.txt"] puts it at /work/eigenvalues_7.0.txt' in note
+    assert "says nothing about your disk" in note and "memory_read" in note
+    low = note.lower()
+    assert "does not exist on" not in low and "is missing from your home" not in low, note
+    # open()'s wording, bare name: the same note
+    op = "FileNotFoundError: [Errno 2] No such file or directory: 'test_image.png'"
+    assert 'data=["scratch/test_image.png"]' in _run_note(1, op, ["check_image.py"])
+    # a path with a directory keeps the old note: data cannot make it resolve
+    assert "is a bare file name" not in _run_note(1, "FileNotFoundError: [Errno 2] No such file or "
+                                                     "directory: 'data/x.npy'", ["m.py"])
+    # "... not found." from anything but numpy's opener is not read as a path
+    other = "FileNotFoundError: libcuda.so not found."
+    assert "is a bare file name" not in _run_note(1, other, ["m.py"])
 
 
 def test_a_miss_under_work_names_what_work_held_and_data():
@@ -1449,3 +1505,157 @@ def test_with_both_copies_the_box_imports_the_user_site_one_as_the_host_does(tmp
                            "print(os.path.realpath(m.__file__))"],
                           capture_output=True, text=True, timeout=60).stdout.strip()
     assert host.endswith(rel) and "site-packages" in host and "/dist-packages/" not in host, (host, origin)
+
+
+def test_a_command_line_sent_as_run_gets_back_the_call_it_meant():
+    """cbp-being 2026-11-03..11-29: 9 pathless runs (8 {"command": "python3 x.py ..."}, one with
+    its arguments double-encoded under ""), 0 recovered in the same beat on the bare refusal."""
+    import json
+    from sage.gateway.being_gate_client import run_names
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+
+    def refusal(args):
+        with pytest.raises(ValueError, match="needs a 'path'") as e:
+            run_names(args, ctx)
+        return str(e.value)
+
+    r = refusal({"command": "python scratch/power-iter-drops.py --data scratch/eigenvalues_7.0.txt"})
+    assert json.dumps({"path": "scratch/power-iter-drops.py", "data": ["scratch/eigenvalues_7.0.txt"]}) in r, r
+    r = refusal({"command": "python3 scratch/verify-torch-in-sandbox.py"})
+    assert json.dumps({"path": "scratch/verify-torch-in-sandbox.py"}) in r and "data" not in r.split("that is:")[1], r
+    r = refusal({"command": "python3 e.py --lr 0.1"})
+    assert "passes no command-line arguments" in r and "'--lr 0.1'" in r, r
+    r = refusal({"": json.dumps({"path": "scratch/power-iter-drops.py"})})
+    assert json.dumps({"path": "scratch/power-iter-drops.py"}) in r and "one text under the name ''" in r, r
+    r = refusal({"command": "ls scratch"})
+    assert "not a command line" in r, r
+    # 2026-11-29T14 + 11-30T05:57Z: the same command line under `code` (3 of 14 pathless runs)
+    r = refusal({"code": "python3 scratch/a0_pair_test.py"})
+    assert json.dumps({"path": "scratch/a0_pair_test.py"}) in r and "You sent 'code'" in r, r
+    # the plain refusal is unchanged when nothing was sent
+    assert refusal({"path": ""}) == "run needs a 'path': a .py file in your home to execute"
+    # the hint never makes a pathless call run
+    with pytest.raises(ValueError):
+        run_names({"command": "python3 e.py"}, ctx)
+    # an absolute path inside its home comes back home-relative (11-11 04:36Z sent the full path)
+    r = refusal({"command": "python /home/x/inst/m.py --data /home/x/inst/scratch/d.txt"})
+    assert json.dumps({"path": "m.py", "data": ["scratch/d.txt"]}) in r, r
+
+
+def test_code_or_a_value_sent_as_data_is_told_what_was_counted_and_the_route():
+    """cbp-being 2026-11-29 08:19Z: data="eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"
+    was refused as "at most 8 'data' files (you gave 9)" and appealed as a miscount. All 20
+    count refusals in its history were content, none a real list of 9+ files."""
+    from sage.gateway.being_gate_client import run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "scratch/p.py", "data": "eigenvalues_true = [10.0, 7.0, 3.0, 1.0, 0.1] * 20"}, ctx)
+    msg = str(e.value)
+    assert "at most" not in msg, "the count is not the diagnosis"
+    assert "eigenvalues_true | = | [10.0 | 7.0" in msg and "split into 9" in msg
+    assert "memory_edit" in msg and "memory_write" in msg and "no code, values or settings" in msg
+    # a pasted script as a string (10-19 shape)
+    with pytest.raises(ValueError, match="reads as code or a value"):
+        run_command({"path": "e.py", "data": "import x\nprint(x.f(1))"}, ctx)
+    # loose list forms are still lists of paths
+    two = run_command({"path": "e.py", "data": ["a.py", "b.py"]}, ctx)
+    assert run_command({"path": "e.py", "data": "[a.py, b.py]"}, ctx) == two
+    assert run_command({"path": "e.py", "data": '"a.py"'}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
+
+
+def test_a_mapping_of_names_to_pasted_scripts_is_told_to_write_the_files_first():
+    # 9 of the 20: {"setup.py": "import subprocess\n..."}, raw newlines inside the JSON string
+    from sage.gateway.being_gate_client import run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "e.py", "data": '{"setup.py": "import sys\nprint(sys.argv)"}'}, ctx)
+    msg = str(e.value)
+    assert "a mapping" in msg and "file contents, not paths" in msg and "memory_write" in msg
+    assert "send data=[\"import" not in msg, "its own script is not offered back as a path"
+
+
+def test_the_count_refusal_lists_what_it_counted():
+    from sage.gateway.being_gate_client import RUN_MAX_DATA, run_command
+    ctx = {"memory_root": "/home/x/inst", "member": "b"}
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "e.py", "data": ["d%d.md" % i for i in range(RUN_MAX_DATA + 3)]}, ctx)
+    msg = str(e.value)
+    assert "you gave 11: d0.md | d1.md" in msg and "d9.md | …" in msg and "d10.md" not in msg
+
+
+@needs_sandbox
+def test_a_pytest_failure_line_reaches_the_being_whole_not_cut_at_80_columns(tmp_path):
+    """The box has no terminal, so pytest fitted each 'FAILED ... - <message>' line to 80 columns and
+    ended it in '...'. cbp-being read a line cut as 'torc...' as a typo in its own file and 'fixed'
+    torc -> torch on lines that were already right (2026-12-12/13; one edit spliced `import torchh`).
+    A run whose script invokes pytest gets CI=1, under which pytest prints the summary line whole."""
+    d, home = _run_dispatcher(tmp_path)
+    (home / "scratch" / "test_long.py").write_text(
+        "def test_long_message():\n"
+        "    assert False, 'BCELoss=0.8888520002365112, BCEWithLogitsLoss=0.737869381904602 via torch.nn'\n")
+    (home / "scratch" / "go.py").write_text(
+        "import subprocess, sys\n"
+        "r = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'test_long.py'],\n"
+        "                   capture_output=True, text=True)\n"
+        "print(r.stdout)\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/go.py", "data": ["scratch/test_long.py"]}))
+    assert r.ok, r.error
+    out = r.result["stdout"]
+    if "No module named pytest" in out + r.result.get("stderr", ""):
+        pytest.skip("pytest is not importable inside this box")
+    failed = [l for l in out.splitlines() if l.startswith("FAILED")]
+    assert failed, out
+    assert "via torch.nn" in failed[0] and not failed[0].endswith("..."), failed[0]
+
+
+_PRINTS_CI = "import os\nprint('CI is', os.environ.get('CI'))\n"
+
+
+@needs_sandbox
+@pytest.mark.parametrize("body", [
+    _PRINTS_CI,
+    "import os\n# pytest.main() would go here\nprint('run python -m pytest', 'CI is', os.environ.get('CI'))\n",
+    "try:\n    import pytest\nexcept ImportError:\n    pass\n" + _PRINTS_CI,
+])
+def test_a_script_that_runs_no_pytest_keeps_the_environment_it_had(tmp_path, body):
+    """CI is read by other libraries and by ordinary scripts (Nova on #982): only a pytest run gets it."""
+    d, home = _run_dispatcher(tmp_path)
+    (home / "scratch" / "plain.py").write_text(body)
+    r = d._do_run(BeingIntent("run", {"path": "scratch/plain.py"}))
+    assert r.ok and "CI is None" in r.result["stdout"], r.result
+
+
+@pytest.mark.parametrize("kind", ["bwrap", "seatbelt"])
+def test_both_run_boxes_set_ci_only_for_a_script_that_invokes_pytest(tmp_path, monkeypatch, kind):
+    from sage.gateway import being_gate_client as B
+    monkeypatch.setattr(B, "run_sandbox_kind", lambda: kind)
+    home = tmp_path.resolve() / "inst"; (home / "scratch").mkdir(parents=True)
+    ctx = {"memory_root": str(home), "member": "test-being"}
+    (home / "scratch" / "t.py").write_text("import pytest\npytest.main([__file__])\n")
+    (home / "scratch" / "p.py").write_text("print('pytest')\n")
+    said = " --setenv CI 1 " if kind == "bwrap" else "CI=1"
+    tested, plain = (B.run_command({"path": f"scratch/{n}.py"}, ctx) for n in "tp")
+    assert said in tested and said not in plain
+
+
+def test_a_script_outside_the_home_is_not_opened_to_decide_ci(tmp_path):
+    """The line is composed before the law rules on the path, so nothing outside the home is read for it."""
+    from sage.gateway.being_gate_client import _pytest_ci
+    home = tmp_path / "inst"; home.mkdir()
+    body = "import pytest\npytest.main()\n"
+    (tmp_path / "out.py").write_text(body)
+    (home / "in.py").write_text(body)
+    (home / "link.py").symlink_to(tmp_path / "out.py")
+    assert _pytest_ci("in.py", str(home)) and _pytest_ci(str(home / "in.py"), str(home))
+    for name in (str(tmp_path / "out.py"), "../out.py", "link.py", "absent.py"):
+        assert not _pytest_ci(name, str(home)), name
+
+
+def test_check_says_ci_and_the_census_box_does_not(monkeypatch):
+    """check's only program is pytest, so its box sets CI. The census measures the box an ordinary run gets."""
+    from sage.gateway import being_gate_client as B, run_census
+    monkeypatch.setattr(B, "run_sandbox_kind", lambda: "bwrap")
+    pre = B.sandbox_prefix("/w/t")
+    if pre:
+        assert " --setenv CI 1 " in pre
+    assert "CI" not in run_census.box_command("/tmp/stage")

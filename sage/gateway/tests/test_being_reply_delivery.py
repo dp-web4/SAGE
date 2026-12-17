@@ -187,7 +187,7 @@ def test_the_daemon_journal_tail_is_exported_into_the_beings_notes():
     assert name == "hestia-recent.log"
     body = (inst / "notes" / name).read_text()
     assert "Vault unlocked" in body and "rewritten every beat" in body
-    assert seen[0][:5] == ["journalctl", "--user", "-u", "hestia.service", "-n"]
+    assert [c for c in seen if c[0] == "journalctl"][0][:5] == ["journalctl", "--user", "-u", "hestia.service", "-n"]
 
     def empty(cmd):
         return SimpleNamespace(returncode=1, stdout="", stderr="No journal files were found.")
@@ -292,6 +292,57 @@ def test_the_unit_file_is_exported_from_systemds_own_answer():
     assert "(no unit file at that path)" in (inst / "notes" / name).read_text(), "never a silent blank"
 
 
+def test_a_daemon_on_a_system_unit_is_read_from_the_system_manager():
+    """hestia #1784: Sprout's hestia moved to a system unit (a sandboxed user unit sees other accounts as
+    uid 65534), and a being on its own account (SAGE #834) has no hestia in its user manager. Asking only
+    `--user` would tell the being a healthy daemon is inactive and that its unit is a user unit."""
+    from types import SimpleNamespace
+    from sage.gateway.heartbeat import export_service_log, export_unit_file
+    inst = Path(tempfile.mkdtemp(prefix="sysunit-"))
+    frag = inst / "hestia.service"
+    frag.write_text("[Service]\nUser=dp\nExecStart=/usr/bin/true\n")
+    calls = []
+    def system_only(cmd):
+        calls.append(cmd)
+        user = "--user" in cmd
+        if cmd[:1] == ["systemctl"] and "LoadState" in cmd:
+            return SimpleNamespace(returncode=0, stdout="masked\n" if user else "loaded\n", stderr="")
+        if cmd[:1] == ["systemctl"] and "is-active" in cmd:
+            return SimpleNamespace(returncode=0, stdout="inactive\n" if user else "active\n", stderr="")
+        if cmd[:1] == ["systemctl"] and "FragmentPath" in cmd:
+            return SimpleNamespace(returncode=0, stdout="FragmentPath=/dev/null\n" if user else f"FragmentPath={frag}\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="-- No entries --\n", stderr="")
+    export_service_log(inst, run=system_only)
+    body = (inst / "notes" / "hestia-recent.log").read_text()
+    assert "is 'active'" in body and "'inactive'" not in body
+    assert ["journalctl", "-u", "hestia.service"] == [c for c in calls if c[0] == "journalctl"][0][:3]
+    name = export_unit_file(inst, run=system_only)
+    unit = (inst / "notes" / name).read_text()
+    assert "User=dp" in unit and "SYSTEM unit" in unit and "USER unit" not in unit
+
+    # The note can be right while the beat's own prompt still calls it a USER unit. Execute
+    # that actual pointer branch, without starting a beat/model, so the two cannot disagree.
+    import ast
+    import inspect
+    from sage.gateway import heartbeat
+    branches = [n for n in ast.walk(ast.parse(inspect.getsource(heartbeat.main)))
+                if isinstance(n, ast.If) and isinstance(n.test, ast.BoolOp)
+                and isinstance(n.test.values[0], ast.Name) and n.test.values[0].id == "_unit"]
+    assert len(branches) == 1, "the beat must have one unit-note pointer"
+    context = {"_unit": name, "_services": ""}
+    exec(compile(ast.Module(body=branches, type_ignores=[]), "unit-note pointer", "exec"), context)
+    assert f"notes/{name}" in context["_services"]
+    assert "USER unit" not in context["_services"] and "SYSTEM unit" not in context["_services"], \
+        "the pointer must leave the manager and location to the exported note"
+
+    # Still a user unit (every other machine today): read exactly as before.
+    def user_unit(cmd):
+        if cmd[:1] == ["systemctl"] and "LoadState" in cmd:
+            return SimpleNamespace(returncode=0, stdout="loaded\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=f"FragmentPath={frag}\n", stderr="")
+    assert "USER unit" in (inst / "notes" / export_unit_file(inst, run=user_unit)).read_text()
+
+
 def test_a_peer_ask_to_someone_it_can_only_say_to_names_the_open_door():
     """It tried peer_ask to 'cbp-claude' in four beats running. Not a hub member — but it is
     in a conversation with it, and the refusal never said so."""
@@ -381,6 +432,31 @@ def test_the_beat_shows_a_new_ruling_verbatim_once():
     assert "RULED since your last beat" not in text2 and "No new rulings" in text2, "shown once, not every beat"
     old = SimpleNamespace(_call=lambda name, args: {"_hestia_error": {"code": "unknown_tool"}})
     assert appeals_block(old, {}) == ("", {}), "a daemon without the tool renders nothing"
+
+
+def test_a_beat_that_cannot_read_its_appeals_does_not_make_old_rulings_new():
+    """cbp-being 2026-12-04/05, 3 of 3: one beat with the daemon unreachable recorded no
+    ruled_seen, so the next beat showed all 20 old rulings as new (14,617 chars) and both act
+    phases lost their window. The seen set has to survive the beat that could not read."""
+    from sage.gateway.heartbeat import appeals_block
+    rows = {"appeals": [
+        {"deny_hash": "c29e24e65f21aaaa", "status": "ruled",
+         "ruling": {"verdict": "deny stands", "adjudicator": "claude-code", "ruled_at": "2026-09-16T04:38:30Z",
+                    "rationale": "Deny stands. The path does not exist."}}]}
+    ok = SimpleNamespace(_call=lambda name, args: rows)
+    _, rec1 = appeals_block(ok, {})
+
+    def down(name, args):
+        raise RuntimeError("daemon unreachable")
+    _, rec_err = appeals_block(SimpleNamespace(_call=down), {"appeals": rec1})
+    assert rec_err["error"] == "RuntimeError" and rec_err["ruled_seen"] == ["c29e24e65f21aaaa"]
+    text, rec3 = appeals_block(ok, {"appeals": rec_err})
+    assert "RULED since your last beat" not in text and "No new rulings" in text
+    assert rec3["new_this_beat"] == []
+    old = SimpleNamespace(_call=lambda name, args: {"_hestia_error": {"code": "unknown_tool"}})
+    _, rec_old = appeals_block(old, {"appeals": rec1})
+    text4, _ = appeals_block(ok, {"appeals": rec_old})
+    assert "RULED since your last beat" not in text4, "a hestia error row carries the seen set too"
 
 
 def test_an_appeal_rulers_reason_reaches_the_being_whole():

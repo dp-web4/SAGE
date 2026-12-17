@@ -1,0 +1,18 @@
+[Unit]
+Description=Dead-man's switch for the being's beat (fires if the being goes quiet)
+Documentation=file://%h/ai-workspace/SAGE/scripts/beat_watchdog.sh
+
+[Service]
+Type=oneshot
+# The machine names its being here, in a drop-in (beat-watchdog.service.d/*.conf), e.g.:
+#   Environment=SAGE_INSTANCE=/home/<account>/instance
+#   Environment=SAGE_BEAT_ACCOUNT=<account>          (a being on its own account, SAGE #834)
+#   Environment=SAGE_BEAT_MODEL=<the being's model>   (for the between-beats probe)
+#   Environment=SAGE_IDLE_S=<the beat timer's interval>
+# Unset SAGE_INSTANCE is a failed unit, never a guess.
+ExecStart=/bin/bash %h/ai-workspace/SAGE/scripts/beat_watchdog.sh
+# exit 3 = the watchdog had to intervene. That is a fault and must show as a failed unit.
+# Above the script's whole budget (SAGE_WATCHDOG_BUDGET_S, 360 s by default), so the unit can never end a run
+# between the probe that finds the model silent and the restart it calls for (Nova, HOLD on #962).
+TimeoutStartSec=420
+Nice=15
