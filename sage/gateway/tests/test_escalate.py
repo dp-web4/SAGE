@@ -1,5 +1,5 @@
 """Hermetic tests for refusal routing: classification, scope-path derivation, the note's protocol."""
-import os, sys, tempfile
+import json, os, sys, tempfile
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 from sage.gateway.being_gate_client import BeingIntent, GatewayVerdict, ResultEnvelope  # noqa: E402
 from sage.gateway import escalate as e  # noqa: E402
@@ -33,6 +33,41 @@ def test_note_carries_verdict_and_arbiter_protocol(monkeypatch=None):
     p = e.write_note("b", BeingIntent("memory_write", {"path": "/o/f.md"}), _ref("mrh.path", "outside"), "scope", {"scope_request": {"request_id": "scope-1"}})
     t = open(p).read()
     assert "mrh.path" in t and "scope-1" in t and "Arbiter protocol" in t and "STANDING" in t
+
+def test_the_note_says_where_the_call_pointed_and_never_what_it_would_have_written():
+    # The note is committed and pushed; a being's journal, todo and notes stay on its machine (dp, 2026-12-16).
+    e.NOTE_DIR = tempfile.mkdtemp()
+    secret = "MADE-UP PRIVATE LINE"
+    calls = [
+        ("memory_write", {"path": "journal.md", "content": secret}, ["journal.md"]),
+        ("memory_edit", {"path": "scratch/a.py", "start_line": "58", "end_line": "61", "old": secret, "new": secret,
+                         "why": secret}, ["scratch/a.py", "58", "61"]),
+        ("memory_read", {"path": "todo.md", "find": secret}, ["todo.md"]),
+        ("remember", {"content": secret, "tags": [secret]}, []),
+        ("settle", {"question": secret, "answer": secret}, []),
+        ("skill", {"name": secret, "body": secret}, []),
+        ("retire_note", {"path": "todo.md", "reason": secret}, ["todo.md"]),
+        ("recall", {"query": secret, "top_k": "5"}, ["5"]),
+        ("say", {"to": "seat", "text": secret}, ["seat"]),
+        ("memory_write", {"path": "todo.md", "an_argument_added_next_year": secret}, ["todo.md"]),
+    ]
+    for kind, rule in (("society", "society.unreachable"), ("society", "society.unsafe"), ("scope", "mrh.path")):
+        for eff, args, shown in calls:
+            t = open(e.write_note("b", BeingIntent(eff, args), _ref(rule, "x"), kind, {})).read()
+            assert secret not in t, (kind, eff)
+            assert f"<{len(secret)} chars" in t, (kind, eff)      # withheld, and said to be
+            intent = [l for l in t.splitlines() if l.startswith("**intent**")][0]
+            assert all(x in intent for x in shown), (kind, eff, intent)
+
+
+def test_the_note_keeps_what_the_arbiter_rules_on():
+    e.NOTE_DIR = tempfile.mkdtemp()
+    for eff, args in (("request_scope", {"path": "/o/d", "reason": "to read the build log"}),
+                      ("request_run", {"path": "scratch/a.py", "why": "to see the loss"}),
+                      ("search", {"path": "/o/d", "pattern": "def main", "n": 5})):
+        t = open(e.write_note("b", BeingIntent(eff, args), _ref("mrh.path", "outside"), "scope", {})).read()
+        assert all(json.dumps(v) in t for v in args.values()), (eff, t)
+
 
 def test_a_referee_that_never_answered_is_not_noted_as_a_law_verdict():
     # cbp-being 2026-09-29: a memory_edit refused society.no_verdict (daemon timeout) reached the seat as

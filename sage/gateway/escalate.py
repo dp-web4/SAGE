@@ -163,6 +163,33 @@ def _file_scope_request(member: str, path: str, why: str, endpoint: str,
     return out
 
 
+# What a note may say about the refused call. The note is committed and pushed (`_git_land` below), so
+# every value in it leaves the being's machine, while a being's journal, todo and notes stay on it
+# (dp, 2026-12-16). Until that day the note carried `json.dumps(intent.args)[:300]`, which for a refused
+# memory_write is the opening of the very entry the being tried to keep. A ruling needs WHERE the call
+# pointed, never what it would have written, so this lists what may be shown: an argument nobody has
+# thought about yet is withheld.
+_NOTE_ARGS = frozenset({"path", "file_path", "root", "start_line", "end_line", "from_line", "lines", "n",
+                        "context", "top_k", "op", "to", "names", "deny_hash"})
+# Words the being addressed to whoever rules, and what it searched for (a search is a witnessed act).
+_NOTE_ARGS_BY_EFFECTOR = {"request_scope": {"reason"}, "request_run": {"why"}, "appeal": {"reason"},
+                          "search": {"pattern"}}
+
+
+def _args_for_note(intent: BeingIntent) -> Dict[str, Any]:
+    """The refused call's arguments, safe to leave the machine: locators as they were, any other value
+    as its size."""
+    shown = _NOTE_ARGS | _NOTE_ARGS_BY_EFFECTOR.get(intent.effector, set())
+    out: Dict[str, Any] = {}
+    for k, v in (intent.args or {}).items():
+        if k in shown:
+            out[k] = v[:200] if isinstance(v, str) else v
+        else:
+            size = len(v if isinstance(v, str) else json.dumps(v, default=str))
+            out[k] = f"<{size} chars, not copied here>"
+    return out
+
+
 def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str, extra: Dict[str, Any]) -> str:
     Path(NOTE_DIR).mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y-%m-%d-%H%M%S")
@@ -180,7 +207,7 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
         "Otherwise leave it for dp and say so in the thread. Record every decision with a reason.\n")
     body = (f"---\nkind: {kind}\nmember: {member}\neffector: {intent.effector}\nrule: {v.rule if v else ''}\n"
             f"stage: {v.stage if v else ''}\nts: {ts}\n---\n\n# {member}: {kind} — `{intent.effector}` refused\n\n"
-            f"**intent**: `{intent.effector}({json.dumps(intent.args)[:300]})`\n\n"
+            f"**intent**: `{intent.effector}({json.dumps(_args_for_note(intent))[:600]})`\n\n"
             f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {(v.reason if v else env.error or '')[:500]}\n\n"
             f"**routing**: {json.dumps(extra)[:600]}\n\n")
     how = {
@@ -225,7 +252,9 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
                # (cbp 10-27: scope-765d7b2baba1, scope-2771c4945557), and the question it served is answered
                # in-grant. Whether the daemon stalled at that second is the operator's to read.
                "- The one thing worth a seat's look: did a refused WRITE lose content the being believes it\n"
-               "  kept? Read the being's own `journal.md` and its `heartbeats.jsonl`, both in your grant. This\n"
+               "  kept? Read the being's own `journal.md` and its `heartbeats.jsonl`, both in your grant. The\n"
+               "  note leaves out what the call would have written, because the note leaves this machine and the\n"
+               "  being's private writes do not: keep them out of your disposition too. This\n"
                "  note names only the FIRST society refusal of the beat; that beat's record in the being's\n"
                "  heartbeats.jsonl lists every refused call, and a later one may be the one that lost something.\n"
                "- The `ts` above is when this note was written, after the turns ended. It is not when the call\n"
