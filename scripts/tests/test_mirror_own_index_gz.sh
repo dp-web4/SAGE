@@ -3,7 +3,7 @@
 # private-context's 9 MB guard no longer stops the whole mirror.
 #
 # Runs scripts/mirror_being_private.sh end to end against a throwaway instance and a throwaway
-# private-context checkout with a bare remote, the same way test_mirror_partial_gz.sh does.
+# private-context checkout with a bare remote, the same way test_mirror_partial_by_day.sh does.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

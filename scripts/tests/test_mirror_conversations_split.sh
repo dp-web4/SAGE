@@ -5,7 +5,7 @@
 # 2026-11-25 failed there, leaving the being's record only on cbp.
 #
 # Runs scripts/mirror_being_private.sh end to end against a throwaway instance and a throwaway
-# private-context checkout with a bare remote, like test_mirror_partial_gz.sh.
+# private-context checkout with a bare remote, like test_mirror_partial_by_day.sh.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
