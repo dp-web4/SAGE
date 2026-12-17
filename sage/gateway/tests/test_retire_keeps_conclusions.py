@@ -155,7 +155,9 @@ def test_settled_spellings(tmp_path, settled):
 def test_the_preview_refuses_an_id_the_words_do_not_name_as_the_retire_would(tmp_path):
     h = _home(tmp_path)
     ok, msg, _ = bt.retire_thread(h, {"words": WORDS, "preview": "true", "settled": "s9"}, now=0)
-    assert not ok and "settled names s9, which your words do not name (they name s1)" in msg, msg
+    assert not ok and "settled names s9, which is not on your settled list now. Leave it out" in msg, msg
+    ok, msg, _ = bt.retire_thread(h, {"words": WORDS, "preview": "true", "settled": "s2"}, now=0)
+    assert not ok and "settled names s2, which your words do not name (they name s1)" in msg, msg
 
 
 def test_an_entry_held_for_lack_of_settled_is_not_also_called_spared_by_a_harness_word(tmp_path):
@@ -163,3 +165,39 @@ def test_an_entry_held_for_lack_of_settled_is_not_also_called_spared_by_a_harnes
     ok, msg, _ = bt.retire_thread(h, {"words": WORDS + ", run", "reason": REASON}, now=0)
     assert ok and "Still settled, though your words name it: [s1]" in msg, msg
     assert "settled s1" not in msg
+
+
+@pytest.mark.parametrize("preview", [{}, {"preview": "true"}])
+def test_an_id_an_earlier_retire_took_is_said_to_have_left_and_where(tmp_path, preview):
+    """cbp-being 2026-12-17: the same retire again, after it landed, was refused as a word mismatch."""
+    h = _home(tmp_path)
+    assert bt.retire_thread(h, {"words": WORDS, "reason": REASON, "settled": "s1"}, now=0)[0]
+    arch = bt.archive_name({"words": WORDS, "reason": REASON})
+    before = {p.name: p.read_bytes() for p in h.iterdir() if p.is_file()}
+    ok, msg, changed = bt.retire_thread(h, {"words": WORDS, "reason": "again", "settled": "s1", **preview}, now=60)
+    assert not ok and not changed
+    assert f"your retire_thread at 1970-01-01 00:00 UTC moved s1 to {arch}" in msg, msg
+    assert "Leave it out of settled" in msg and "your words do not name" not in msg
+    assert {p.name: p.read_bytes() for p in h.iterdir() if p.is_file()} == before
+    ok, msg, _ = bt.retire_thread(h, {"words": WORDS, "reason": "again"}, now=60)
+    assert ok, "what the refusal says to do works: " + msg
+
+
+def test_a_reopened_id_and_a_word_mismatch_are_each_said(tmp_path):
+    h = _home(tmp_path)
+    ok, msg = st.settle(h, {"id": "s1", "reopen": "true"}, now=0)[:2]
+    assert ok and _ids(h) == ["s2"], msg
+    ok, msg, _ = bt.retire_thread(h, {"words": WORDS, "reason": REASON, "settled": "s1, s2"}, now=0)
+    assert not ok and "s1 was reopened at 1970-01-01 00:00 UTC" in msg, msg
+    assert "settled names s2, which your words do not name (they name no settled entry)" in msg
+
+
+def test_the_refusal_stands_when_the_log_is_missing_or_broken(tmp_path):
+    h = _home(tmp_path)
+    for text in (None, "not json\n[1]\n{}\n"):
+        log = h / st.SETTLED_LOG
+        log.unlink(missing_ok=True)
+        if text is not None:
+            log.write_text(text)
+        ok, msg, _ = bt.retire_thread(h, {"words": WORDS, "reason": REASON, "settled": "s7, s8"}, now=0)
+        assert not ok and "settled names s7, s8, which are not on your settled list now. Leave them out" in msg, msg
