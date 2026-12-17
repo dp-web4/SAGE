@@ -10,7 +10,8 @@
 # cost a backup. One job failing never stops the next; the exit status says whether any did.
 #
 # It holds no session, calls no model and starts no beat. cbp_raising.sh still does these steps
-# itself while it is scheduled; running both is harmless.
+# itself while it is scheduled. The two share one lock, because they pull the same checkout and
+# publish through the same private one: whichever starts second waits for the first to finish.
 #
 # Schedule (crontab, offset from raising's 01/07/13/19):
 #   20 4,10,16,22 * * * <SAGE>/sage/scripts/cbp_housekeeping.sh >> /tmp/cbp-housekeeping.log 2>&1
@@ -24,8 +25,17 @@ PRIVATE_CONTEXT="${PRIVATE_CONTEXT:-$(cd "$SAGE_DIR/.." && pwd)/private-context}
 export SAGE_PORT="${SAGE_PORT:-8760}"
 DAEMON_BIN="${SAGE_DAEMON_BIN:-$SAGE_DIR/sage-rs/target/release/sage-daemon}"
 
+LOCK="${CBP_SAGE_LOCK:-/tmp/cbp-sage-shared.lock}"
+LOCK_WAIT="${CBP_SAGE_LOCK_WAIT:-3600}"
+
 say(){ echo "[cbp-housekeeping $(date -u +%FT%TZ)] $*"; }
 failed=()
+
+exec 9>>"$LOCK" || { say "ERROR: cannot open $LOCK; nothing was done" >&2; exit 1; }
+if ! flock -w "$LOCK_WAIT" 9; then
+    say "ERROR: another run held $LOCK for ${LOCK_WAIT}s; nothing was done" >&2
+    exit 1
+fi
 
 # --- 1. The record ---
 if SAGE_INSTANCE="$INSTANCE" PRIVATE_CONTEXT="$PRIVATE_CONTEXT" SAGE_BEING="cbp-being" \
@@ -40,7 +50,7 @@ fi
 # --- 2. The daemon ---
 # A listener on the port is enough. A busy machine can miss a short health check, and a second
 # daemon must not be started for that. The binary is never built here: on cbp every cargo run goes
-# through cargo-serial.
+# through cargo-serial. The daemon outlives this script, so it must not inherit the lock (9>&-).
 if [ -n "$(lsof -t -i ":$SAGE_PORT" 2>/dev/null || true)" ]; then
     say "daemon is listening on $SAGE_PORT"
 elif [ ! -x "$DAEMON_BIN" ]; then
@@ -48,7 +58,7 @@ elif [ ! -x "$DAEMON_BIN" ]; then
     failed+=(daemon)
 elif SAGE_MACHINE=cbp SAGE_MODEL=qwen3.8-distill:4b SAGE_BEING=cbp-being \
      SAGE_BEING_INSTANCE="$INSTANCE" SAGE_NO_BROWSER=1 SAGE_DIR="$SAGE_DIR" \
-     SAGE_DAEMON_BIN="$DAEMON_BIN" bash "$SAGE_DIR/sage/scripts/ensure_daemon_rs.sh"; then
+     SAGE_DAEMON_BIN="$DAEMON_BIN" bash "$SAGE_DIR/sage/scripts/ensure_daemon_rs.sh" 9>&-; then
     say "daemon started"
 else
     say "ERROR: daemon did not start" >&2
@@ -61,6 +71,9 @@ fi
 # A refused pull changes nothing and waits for a person.
 if [ -n "$(git -C "$SAGE_DIR" ls-files -u)" ]; then
     say "ERROR: $SAGE_DIR has unmerged paths; not pulling" >&2
+    failed+=(pull)
+elif [ "$(git -C "$SAGE_DIR" symbolic-ref -q --short HEAD)" != "main" ]; then
+    say "ERROR: $SAGE_DIR is not on main; not pulling" >&2
     failed+=(pull)
 elif git -C "$SAGE_DIR" pull --ff-only -q origin main; then
     say "code at $(git -C "$SAGE_DIR" rev-parse --short HEAD)"
