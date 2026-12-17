@@ -65,3 +65,17 @@ def test_no_beings_private_writing_is_tracked_under_any_name():
         "notes/**", "journal/**", "journal.md", "memories/**", "todo.md", "heartbeat.partial.jsonl",
         "heartbeat-*.md"))).stdout.splitlines()
     assert tracked == [], f"private writing tracked in public SAGE: {tracked[:5]}"
+
+
+def test_cbps_model_named_home_tracks_only_what_is_listed_here():
+    """cbp-being's scratch, loose notes, inbox files and grafts left the index on 2026-12-17 (dp: scratch is
+    private until it is run or shared). It names its own files, so no list of private names would be complete:
+    this lists what may stay instead. Adding to it publishes a file. `snapshots/` waits for dp's answer."""
+    home = "sage/instances/cbp-qwen3.8-distill-4b/"
+    may_stay = ("sessions/", "snapshots/", "forum/", "backups/.gitkeep", "training/sessions/.gitkeep",
+                "MIGRATION.md", "RAISING_GUIDE.md", "account.json", "asks_sent.jsonl", "identity.attest.json",
+                "identity.sealed", "instance.json", "prompt_history.json", "raising_log.md")
+    tracked = _git("ls-files", "-z", home).stdout.split("\0")[:-1]
+    assert tracked, "the home moved or was untracked whole; this check needs rewriting"
+    extra = [n for n in tracked if not n[len(home):].startswith(may_stay)]
+    assert extra == [], f"tracked in public SAGE and not on the list: {extra[:5]}"
