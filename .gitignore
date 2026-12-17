@@ -330,6 +330,15 @@ sage/instances/*/journal.md
 # being records are private). This line lived only as an uncommitted edit in the live tree until
 # 2026-09-26, when the tree was cleaned back to main; landed here so it is not lost.
 sage/instances/*/journal/
+# The rest of a being's private writing (dp, 2026-12-16): notes, todo, memories, heartbeat files. The copies
+# that were already tracked left the index the same day; history keeps them. Before taking a commit that
+# untracks files into a checkout where a being LIVES, read scripts/untrack_live_home.py: a plain pull
+# deletes them. Falsifier: sage/gateway/tests/test_being_records_stay_private.py
+sage/instances/*/notes/
+sage/instances/*/memories/
+sage/instances/*/todo.md
+sage/instances/*/heartbeat.partial.jsonl
+sage/instances/*/heartbeat-*.md
 
 # CBP's legacy home remains live pending its move to cbp-being/. Ignore new files
 # here too; this does not untrack existing historical files or their modifications.
