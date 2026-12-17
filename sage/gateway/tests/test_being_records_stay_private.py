@@ -50,3 +50,18 @@ def test_no_beings_home_is_tracked():
     """An ignore rule does not untrack, and `git add -f` walks straight past it."""
     tracked = _git("ls-files", "sage/instances/*-being/*").stdout.split()
     assert tracked == [], f"being records tracked in public SAGE: {tracked[:5]}"
+
+
+def test_no_beings_private_writing_is_tracked_under_any_name():
+    """dp, 2026-12-16: a being's notes, journal, todo, memories and heartbeat files are private, in the
+    model-named homes too, and those were still tracked there. Two checks, because an ignore rule does
+    nothing for a tracked file and an untracked file with no rule goes back in with `git add -A`."""
+    private = ("notes/x.md", "journal/x", "journal.md", "memories/x", "todo.md", "heartbeat.partial.jsonl",
+               "heartbeat-2026-01-01-0000.md")
+    for leaf in private:
+        path = f"sage/instances/a-model-named-home/{leaf}"
+        assert _git("check-ignore", "-q", path).returncode == 0, f"{path} would be committed by `git add -A`"
+    tracked = _git("ls-files", *(f":(glob)sage/instances/*/{g}" for g in (
+        "notes/**", "journal/**", "journal.md", "memories/**", "todo.md", "heartbeat.partial.jsonl",
+        "heartbeat-*.md"))).stdout.splitlines()
+    assert tracked == [], f"private writing tracked in public SAGE: {tracked[:5]}"
