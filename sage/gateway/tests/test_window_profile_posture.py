@@ -90,6 +90,23 @@ def test_the_posture_copy_is_seat_owned(tmp_path):
     assert r._safe_path(wp.POSTURE_COPY, writing=False) == (home / wp.POSTURE_COPY).resolve()
 
 
+def test_no_write_verb_can_make_the_posture_look_already_read(tmp_path):
+    """Nova on #841: a memory_write of the seen record turned the next beat's posture into the pointer, which says
+    it was read whole earlier today, though no model had been sent it."""
+    from sage.gateway import reference_f1a as rf
+    from sage.gateway.tests.test_home_is_reachable import _being
+    assert rf.POSTURE_SEEN == wp.POSTURE_SEEN, "one name on both sides"
+    r, home = _being(tmp_path)
+    for name in (wp.POSTURE_SEEN, wp.POSTURE_SEEN.upper(), "notes/../" + wp.POSTURE_SEEN, str(home / wp.POSTURE_SEEN)):
+        with pytest.raises(ValueError, match="kept by the harness"):
+            r._safe_path(name, writing=True)
+    assert r._safe_path("notes/posture_seen.md", writing=True), "an ordinary note is still the being's"
+    _text, rec = wp.posture_shown(home, POSTURE, budget=B8K, now=DAY1)
+    assert rec["mode"] == "whole"
+    assert wp.record_posture_seen(home, POSTURE, now=DAY1), "the harness itself still records"
+    assert wp.posture_shown(home, POSTURE, budget=B8K, now=DAY1 + 60)[1]["mode"] == "pointer"
+
+
 # ---------------------------------------------------------------- framing
 
 def test_compaction_drops_only_the_two_bullets_said_elsewhere():
