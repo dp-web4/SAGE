@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from sage.gateway.fleet_paths import forum_dir as _fleet_forum_dir
+from sage.gateway import pytest_verdict as _pytest_verdict
 import argparse
 import functools
 import json
@@ -665,13 +666,13 @@ def act_after_answer_on(instance) -> bool:
 # and in ITS terms: no verb names, no "tool", no "say" (SMALL_MODEL_LEGIBILITY 1.14: harness words in the answer
 # prompt became the being's MESSAGE, "I'm sorry I didn't call a tool"; test_the_prompt_is_only_the_pending_turn_
 # and_the_ask pins it). Derived from the canonical verbs, so it changes when they do.
-# search's fact says what it searches: the code repository checked out on this seat, not the being's
-# home. It said "search your own files" until the #354 follow-up, the phrasing that sent cbp-being asking
-# dp for a worktree so search could find a line in its own scratch file (see NO_WORKTREE_REFUSAL). Pinned
-# by test_no_worktree_ability_claims_the_home.
+# search's fact says what it searches. It said "search your own files" until the #354 follow-up, when
+# search could not read the home, and that phrasing sent cbp-being asking dp for a worktree. Since
+# 2026-12-10 search does read the home (dp: "let's fix the tool"), so the fact says so again, and names
+# the code repository and the grants beside it. Pinned by test_no_worktree_ability_claims_the_home.
 _ABILITIES = [("camera", "look through your eyes"),
-              ("search", "search the code repository checked out on this seat, or with none a "
-                         "folder you hold a grant for outside your home (not your home)"),
+              ("search", "search your home, folders you hold a grant for, and the code repository "
+                         "checked out on this seat if there is one"),
               ("pr_read", "read the fleet's pull requests"), ("recall", "recall memories"),
               ("peer_ask", "ask a sibling a question"), ("speak", "speak aloud"),
               ("web_search", "search the web a few times an hour (what comes back is other people's words)")]
@@ -696,6 +697,64 @@ def abilities_line(unavail: Optional[dict] = None) -> str:
     if "web_search" not in have and "web_read" not in have:
         line += " You have no internet access."
     return line
+
+
+def answer_set_aside_on(instance) -> bool:
+    """Opt-in per instance: instance.json "answer_set_aside": true (set_aside_line)."""
+    try:
+        from sage.gateway.governed_turn import instance_config
+        return bool(instance_config(instance).get("answer_set_aside"))
+    except Exception:
+        return False
+
+
+# Each reads before "N s into this beat", so none of them names "this beat" again (legion on #854).
+_SET_ASIDE_DOING = {"explore": "exploring", "posture": "acting on the standing guidance for your beat",
+                    "reflect": "reflecting on what you did", "before account": "about to write your account",
+                    # the "account" check runs after the account step, before reflect (McNugget on #854)
+                    "account": "past your account and about to reflect"}
+
+
+def set_aside_line(preempted, turns=()) -> str:
+    """WHAT IT STOPPED DOING TO ANSWER, as plain fact (dp 2026-11-28: responding to a voice is "partially a
+    human perception thing, but also a proprioception thing"). Since #849 a person's voice cuts the beat's
+    routine thought short; the answer turn was not told, so the being answered with no sense of having
+    stopped anything. One line: what it was doing, how long into the beat, whether it was mid-thought, and
+    that the acts it already made stand. Empty when no thought was set aside (a person WOKE the beat: phase
+    "start", or nothing was preempted). `turns` are the beat's tool turns so far (explore, posture, reflect)."""
+    if not preempted or preempted.get("woke") or preempted.get("phase") == "start":
+        return ""
+    doing = _SET_ASIDE_DOING.get(str(preempted.get("phase") or ""), "in the middle of this beat")
+    turns = list(turns)
+    reflect_turn = turns[2] if len(turns) > 2 else None
+    turns = [t for t in turns if t is not None]
+    # An act that was refused or failed did not happen, so it does not "stand" (legion review of #854). A
+    # repeat of an act already done this beat was not run again (note "duplicate"), so it is neither a second
+    # act that stands nor one that failed: it is not counted at all (McNugget on #854).
+    envs = [e for t in turns for _, e in (getattr(t, "trace", None) or [])
+            if getattr(e, "note", None) != "duplicate"]
+    n = sum(1 for e in envs if getattr(e, "ok", False))
+    k = len(envs) - n
+    after = preempted.get("after_s")
+    when = ""
+    if isinstance(after, (int, float)):
+        m, s = int(after // 60), int(after % 60)
+        when = f" {m} min {s} s into this beat" if m else f" {s} s into this beat"
+    # Reflect can be cut mid-generate after the dict's flag was set from (explore, posture) (legion on #854).
+    cut = bool(preempted.get("cut_mid_generate")) or (
+        preempted.get("phase") == "reflect" and bool(getattr(reflect_turn, "cut_mid_generate", False)))
+    mid = (" You stopped mid-thought: what you were thinking then was not finished and is not kept."
+           if cut else "")
+    if n:
+        acts = f" The {n} act{'s' if n != 1 else ''} you made before stopping stand{'s' if n == 1 else ''}."
+        if k:
+            acts += f" {k} other{'s' if k != 1 else ''} you tried did not go through."
+    elif k:
+        acts = (" The 1 act you tried this beat did not go through." if k == 1
+                else f" None of the {k} acts you tried this beat went through.")
+    else:
+        acts = " You had made no acts yet this beat."
+    return f"You were {doing}{when} when this arrived, and you set that aside to answer.{mid}{acts}"
 
 
 def answer_context_on(instance) -> bool:
@@ -1122,7 +1181,9 @@ def refused_this_beat(*turns) -> Optional[bool]:
 # and reflect recorded both edits as done ("now on disk"), a remember carried that premise into the next
 # beat. The harness knows which acts failed; it names them. A failure later followed by a success of
 # the same verb on the same target is not named: it was fixed in the beat.
-_FAILED_TARGET_ARGS = ("path", "game", "pattern", "name")
+# `id` LAST, for settle (#54691): a settle names its entry by id, not path. Without it a failed settle was named
+# "settle: <error>" with no entry, and reflect pinned that error on another settle in the same beat.
+_FAILED_TARGET_ARGS = ("path", "game", "pattern", "name", "id")
 FAILED_SHOWN = 5
 
 
@@ -1152,8 +1213,34 @@ def failed_this_beat(*turns) -> list:
         if len(first) > 160:
             first = first[:157] + "..."
         pending.pop(key, None)                    # the latest failure on a target is the one named
-        pending[key] = f"{eff} {target}".strip() + f": {first}"
+        pending[key] = f"{eff} {target}".strip() + _which_edit(eff, args, str(err)) + f": {first}"
     return list(pending.values())
+
+
+# A FAILED EDIT NAMES WHICH EDIT IT WAS (#54695). "memory_edit todo.md: that text is not in ..." is the
+# same line for every failed edit of todo.md, so reflect cannot tell it from an edit the seat asked about.
+# cbp-being 2026-12-14 14:46Z: explore's one memory_edit on todo.md (old "- [ ] Fix run tool so it can find
+# files ... (since 2026-12-14 14:39 UTC)") failed; the seat's turn then asked for an edit with old "- settle
+# s1128 (reopen", and reflect said "I attempted memory_edit on todo.md with the old text '- settle s1128
+# (reopen' but the text was not found": an act that never ran, given the seat's own words as its args.
+# The cause was cut too: the refusal said the '(since ...)' ending is the todo window's, past the 160 chars.
+_SINCE_HINT = "Your todo window adds that"
+
+
+def _which_edit(eff: str, args, err: str) -> str:
+    if eff != "memory_edit" or not isinstance(args, dict):
+        return ""
+    old = str(args.get("old") or "").strip()
+    if old:
+        head = old.splitlines()[0].strip()
+        what = f" (old began {head[:60] + ('...' if len(head) > 60 else '')!r}"
+    elif args.get("start_line"):
+        what = f" (lines {args.get('start_line')}-{args.get('end_line') or args.get('start_line')}"
+    else:
+        return ""
+    if _SINCE_HINT in err:
+        what += "; its lines carried the '(since ...)' ending your todo window adds, which the file does not hold"
+    return what + ")"
 
 
 def _failed_sentence(failed) -> str:
@@ -1173,6 +1260,48 @@ def _failed_sentence(failed) -> str:
 # them beside the instruction to write the record. An affordance: nothing is blocked.
 RECEIPTS_SHOWN = 6
 _LANDED_VERBS = ("memory_edit", "memory_write", "retire_note")
+# A LANDED .py WRITE CARRIES ITS PARSE VERDICT. The write receipt already says whether Python can parse
+# the file after it (reference_f1a), but this summary cut that to "landed", and a small model reads
+# "landed" as "fixed". cbp-being 2026-11-27 08:05Z: the beat's one landed edit said "Python cannot
+# parse xor-visualization-final.py now: IndentationError at line 94"; reflect was told "memory_edit ...
+# landed" and journaled "The file now parses and runs". Over its heartbeats, a beat whose last landed
+# .py receipt said "cannot parse" had a reflect write claiming it parses in 41/310 beats before #716
+# and 3/38 after, against 157/3082 and 84/985 when it said "can parse": before, the claim came MORE often
+# on a broken file; after, at the same rate either way, so it does not track the verdict. The last verdict on a target is the
+# file's state at reflect time: failed and refused writes change nothing on disk.
+_PARSE_VERDICT = re.compile(r"Python (?:cannot parse \S+ now: \w+ at line \d+|can parse \S+ now)")
+# A RUN'S EXIT CODE IS NOT ITS TESTS' VERDICT. A test file that ends `pytest.main([__file__])` without
+# sys.exit() exits 0 whatever its tests do, and this receipt said only "exits 0, 0". Measured on
+# cbp-being over 15,573 beats: 141 beats had an exit-0 run whose stdout ended with pytest's "N failed"
+# line, and in 22 of them the journal/todo/remember said the tests passed with no failure named
+# (7 on 2026-12-11 alone, scratch/test_bceloss.py: "exit code 0 (all 26 tests passed)" over "19 failed",
+# "all three runs exited with code 0 (all tests passed)" over "4 failed"). The journals copy this line's
+# exit wording. pytest's own summary line rides beside the exit codes, from the run's last such line.
+_PYTEST_SUMMARY = _pytest_verdict.SUMMARY   # one definition, shared with the run verb's headline
+
+
+# A LANDED SETTLE IS A RECEIPT TOO (#54691). This summary named runs, asks and writes, but no settle, so a
+# beat's only settle line reflect saw was a FAILED one. cbp-being 2026-12-14 14:43Z: `settle id=s1128
+# reopen` landed ("reopened s1128 ... no longer shown as settled"), a new s1198 landed, then `settle
+# id=s1196` with s1198's question failed ("s1198 already holds that question ... Nothing was changed").
+# Reflect journaled "settle: id='s1128', reopen='true' - REFUSED. s1198 already holds that question ...
+# Nothing was changed", said the seat "did NOT make the call", and put the done reopen back in its todo.
+# Matched on the settle receipts' own openings (being_settled: reopen / replace / settle).
+_SETTLE_RECEIPT = re.compile(r"(?:reopened (s\d+) \(|settled (s\d+): |(s\d+) now reads: )")
+_SETTLE_LINE = {
+    "reopen": "settle reopen {id} landed: {id} is no longer shown as settled",
+    "new": "settle landed as a new entry, {id}",
+    "replace": "settle {id} landed: {id}'s answer was replaced",
+}
+
+
+def _pytest_summary(res) -> str:
+    """The last pytest summary line in a run result's stdout/stderr ('4 failed, 1 passed'), else ''."""
+    for stream in ("stdout", "stderr"):
+        found = _PYTEST_SUMMARY.findall(str(res.get(stream) or ""))
+        if found:
+            return found[-1].rstrip(", ")
+    return ""
 
 
 def receipts_this_beat(*turns) -> list:
@@ -1185,7 +1314,11 @@ def receipts_this_beat(*turns) -> list:
         if isinstance(tr, list):
             items.extend(i for i in tr if isinstance(i, tuple) and len(i) == 2)
     runs: dict = {}
+    summaries: dict = {}
     order: dict = {}
+    verdicts: dict = {}
+    answered: set = set()
+    settles: dict = {}
     for intent, env in items:
         if not getattr(env, "ok", False) or getattr(env, "refused", False):
             continue
@@ -1198,22 +1331,58 @@ def receipts_this_beat(*turns) -> list:
             script = str(res.get("script") or target or "?")
             runs.setdefault(script, []).append(res.get("exit"))
             order.setdefault(("run", script), None)
+            summaries[script] = (_pytest_summary(res), res.get("exit"))   # the LAST run's decides
         elif eff == "request_run" and target:
             order.setdefault(("request_run", target), None)
+            # AN ANSWERED ASK IS NOT A PENDING ONE (#968). Measured 2026-12-07 on nomad-being: the seat
+            # answered at seq 1105, every later receipt carried that answer under "unchanged", and this
+            # line still told reflect "the seat has not run it, so no result of it exists yet". The
+            # journal wrote "still pending" from it, and the next beat asked again.
+            # The LAST ask on a target decides: an answered ask followed by an ask for new bytes is pending.
+            if isinstance(res, dict) and res.get("unchanged"):
+                answered.add(target)
+            else:
+                answered.discard(target)
+        elif eff == "settle" and isinstance(res, str):
+            m = _SETTLE_RECEIPT.match(res)
+            if m:
+                sid = m.group(1) or m.group(2) or m.group(3)
+                what = ("reopen" if m.group(1) else "new" if m.group(2) else "replace")
+                order.setdefault(("settle", sid), None)
+                settles[sid] = what                    # the last landed settle on an id is its state
         elif eff in _LANDED_VERBS and target:
             key = (eff, target)
             order[key] = (order.get(key) or 0) + 1
+            m = _PARSE_VERDICT.search(res if isinstance(res, str) else "")
+            if m:
+                verdicts[target] = m.group(0)
     out = []
     for (eff, target), n in order.items():
         if eff == "run":
             codes = runs[target]
-            out.append(f"run {target} exited {codes[0]}" if len(codes) == 1 else
-                       f"run {target} ran {len(codes)} times, exits " + ", ".join(str(c) for c in codes))
+            line = (f"run {target} exited {codes[0]}" if len(codes) == 1 else
+                    f"run {target} ran {len(codes)} times, exits " + ", ".join(str(c) for c in codes))
+            summary, last_exit = summaries.get(target, ("", None))
+            if summary:
+                line += (f", and pytest's own summary on the {'last ' if len(codes) > 1 else ''}run said:"
+                         f" {summary}")
+                if last_exit == 0 and re.search(r"\d+ (?:failed|errors?)\b", summary):
+                    line += " (exit 0 only means the script ended; it is not a pass)"
+            out.append(line)
+        elif eff == "request_run" and target in answered:
+            out.append(f"request_run {target}: the seat had already answered these exact bytes, and that"
+                       " answer is in the receipt. Asking again ran nothing new")
         elif eff == "request_run":
             out.append(f"request_run {target} was only asked for: the seat has not run it, so no result"
                        " of it exists yet")
+        elif eff == "settle":
+            out.append(_SETTLE_LINE[settles[target]].format(id=target))
         else:
-            out.append(f"{eff} {target} landed" + (f" ({n} times)" if n > 1 else ""))
+            line = f"{eff} {target} landed" + (f" ({n} times)" if n > 1 else "")
+            v = verdicts.pop(target, None)            # said once per file, on its first landed line
+            if v:
+                line += f", and after your last write to it its receipt said: {v}"
+            out.append(line)
     return out
 
 
@@ -1480,6 +1649,35 @@ CPT = 2.9
 ANSWER_RESERVE_CAP = 6144
 
 
+# The beat resolves the window (model config, then the being's own `num_ctx` param); the daemon, which shares
+# the model, reads it from here on every request (SAGE_NUM_CTX_FILE). Two different windows on one model make
+# Ollama reload it at every switch: the first beat under the sage-01 account timed out on exactly that (#924).
+NUM_CTX_FILE = "beat_num_ctx"
+
+
+def publish_num_ctx(instance, num_ctx) -> bool:
+    """Write the beat's resolved window to <instance>/beat_num_ctx for the daemon. Atomic, unchanged
+    values are not rewritten, and a failure is reported, never raised: it must not cost a beat."""
+    try:
+        n = int(num_ctx)
+        if n <= 0:
+            return False
+        path = Path(instance) / NUM_CTX_FILE
+        text = f"{n}\n"
+        try:
+            if path.read_text() == text:
+                return True
+        except OSError:
+            pass
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[heartbeat] could not publish num_ctx for the daemon: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
 def window_budget_chars(num_ctx: int, num_predict: int, slack: int = 512, cpt: float = None) -> int:
     """How many prompt chars fit beside a p99 answer. One producer for both fitters.
 
@@ -1708,7 +1906,7 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
     """{"value": float|None, "samples": n, "rejected": n, "min": .., "median": ..} from this being's own
     recent beats on `model`: explore's first generate, with prompt_chars and a whole server count. None below
     MEASURED_CPT_MIN_SAMPLES, and the caller keeps the declared or default ratio (`prior`)."""
-    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN, text_tokens
     out = {"value": None, "samples": 0, "rejected": 0}
     path = Path(instance) / "heartbeats.jsonl"
     try:
@@ -1734,7 +1932,21 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
         chars, toks = g.get("prompt_chars"), g.get("prompt_eval_count")
         if not (isinstance(chars, int) and isinstance(toks, int) and toks > 0) or g.get("server_cut"):
             continue
-        ratio = chars / toks
+        # A TEXT RATIO: the images in that count are taken out (text_tokens; Nova, post-merge on #850).
+        # Samples from before step 1 recorded `prompt_images` fall back to the record's `images_attached`,
+        # which counts the images on that same seed. A record that shows frames but neither count is not
+        # guessed at: it is rejected, since its images may be inside the count.
+        imgs = g.get("prompt_images")
+        if imgs is None:
+            imgs = r.get("images_attached")
+        if imgs is None and r.get("frames"):
+            out["rejected"] += 1
+            continue
+        text = text_tokens(toks, imgs if isinstance(imgs, int) and not isinstance(imgs, bool) else 0)
+        if text is None:
+            out["rejected"] += 1
+            continue
+        ratio = chars / text
         ctx = r.get("num_ctx")
         if (not 1.5 <= ratio <= 8.0
                 or (prior and ratio > prior * MEASURED_CPT_MAX_OVER_PRIOR)
@@ -1753,6 +1965,20 @@ def measured_preflight_cpt(instance, model, prior: float = None) -> dict:
         # prior is certain to cost the whole beat (provisional_cpt_for_refused_seed).
         out["provisional"] = round(min(ratios) * MEASURED_CPT_MARGIN, 3)
     return out
+
+
+def seed_estimates(seed, uncounted: int, used: float, prior: float) -> tuple:
+    """(estimate at the ratio used, estimate at the prior) for the sent seed: the calibration record's
+    `seed_est_used` / `seed_est_prior`, beside the server's own count of the same prompt.
+
+    THE SAME ARITHMETIC AS THE PREFLIGHT, IMAGES INCLUDED (Nova, post-merge on #872). Since #850/#872 the
+    preflight charges IMAGE_TOKENS per image on top of a text ratio; this record divided chars only, so on an
+    image-bearing beat it read low against the count and against the line, and `admitted_by_calibration`
+    could claim calibration let in a seed the preflight itself had measured as heavier."""
+    from sage.gateway.being_tool_loop import _convo_chars, prompt_images, IMAGE_TOKENS
+    chars = _convo_chars(seed) + uncounted
+    images = prompt_images(seed) * IMAGE_TOKENS
+    return int(chars / used + images), int(chars / prior + images)
 
 
 def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
@@ -1793,9 +2019,12 @@ def provisional_cpt_for_refused_seed(seed_iv, cal) -> Optional[float]:
 SEED_PROBE_TIMEOUT_S = 90
 # The one HTTP refusal that answers the question: ollama's own reply when truncate=false and the prompt is
 # over num_ctx (measured on cbp's ollama 0.20.7: 400 {"error":"the input length exceeds the context length"}).
+# Ollama 0.40.19 words it differently (cbp, 2026-11-30, upgraded from 0.20.7): 400 {"error":"the prompt is
+# longer than the context length currently available to the model; shorten the prompt, ..."}. Both are kept:
+# the fleet runs both generations of server.
 # Any other status (401, 404, 429, 5xx, or a 400 for some other reason) says nothing about the seed's size.
 SEED_PROBE_CONTEXT_REFUSAL = ("exceeds the context length", "context length exceeded",
-                              "input length exceeds")
+                              "input length exceeds", "longer than the context length")
 
 
 def _ollama_post(url: str, payload: dict, timeout: float) -> dict:
@@ -1838,7 +2067,7 @@ def probe_seed_count(llm, msgs, tools, *, num_ctx, prior: float = None, act_form
     else "error"; none of them says anything about the seed, and none sets a value."""
     import socket
     import urllib.error
-    from sage.gateway.being_tool_loop import _convo_chars, uncounted_chars
+    from sage.gateway.being_tool_loop import _convo_chars, uncounted_chars, prompt_images, text_tokens
     out = {"result": None}
     if act_form == "json":
         out["result"] = "skipped_json_form"       # the JSON form sends another prompt shape (see #774)
@@ -1902,8 +2131,15 @@ def probe_seed_count(llm, msgs, tools, *, num_ctx, prior: float = None, act_form
     if not isinstance(toks, int) or isinstance(toks, bool) or toks <= 0:
         out["result"] = "no_count"
         return out
-    ratio = chars / toks
-    out.update(prompt_eval_count=toks, ratio=round(ratio, 3))
+    # a TEXT ratio, as measured_preflight_cpt's: the seed's images are out of the count (Nova, post-merge #850)
+    imgs = prompt_images(msgs)
+    out.update(prompt_eval_count=toks, prompt_images=imgs)
+    text = text_tokens(toks, imgs)
+    if text is None:
+        out["result"] = "implausible"
+        return out
+    ratio = chars / text
+    out["ratio"] = round(ratio, 3)
     if not 1.5 <= ratio <= 8.0 or (prior and ratio > prior * MEASURED_CPT_MAX_OVER_PRIOR):
         out["result"] = "implausible"
         return out
@@ -2052,6 +2288,17 @@ def measure_service(name: str, url: str, timeout: float = 3.0) -> str:
     in the same prompt is the fact the stale claim has to meet."""
     import socket
     from urllib.parse import urlparse
+    if url.startswith("unix:"):          # a unix socket: the same connect-only probe, at the path
+        path = url[len("unix:"):]
+        t0 = time.monotonic()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(path)
+                ms = (time.monotonic() - t0) * 1000
+            return f"- {name} (unix socket {path}): reachable, connected in {ms:.0f} ms"
+        except OSError as e:
+            return f"- {name} (unix socket {path}): NOT reachable ({type(e).__name__}: {e})"
     u = urlparse(url)
     host, port = u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80)
     t0 = time.monotonic()
@@ -2103,14 +2350,22 @@ def appeals_block(disp, last: dict) -> tuple:
     construction. An older daemon without the tool renders nothing. Pure given `disp._call`."""
     if disp is None or not hasattr(disp, "_call"):
         return "", {}
+    # A BEAT THAT CANNOT READ ITS APPEALS CARRIES THE SEEN SET FORWARD. "Since the last beat" is
+    # read from the previous beat's record only, so a record without ruled_seen made every old
+    # ruling "RULED since your last beat" on the next beat. Measured 2026-12-04/05 on cbp-being,
+    # 3 of 3 times: the daemon went unreachable for one beat (RuntimeError), the next beat
+    # re-rendered all 20 rulings (14,617 chars), and explore AND posture both got 0 steps
+    # (window_full: preflight, about 21.3k and 23.5k estimated tokens against num_ctx 20480).
+    prior = (last or {}).get("appeals") or {}
+    carried = {k: prior[k] for k in ("ruled_seen", "open") if k in prior}
     try:
         ma = disp._call("hestia_my_appeals", {"limit": 20})
     except Exception as e:
-        return "", {"error": type(e).__name__}
+        return "", {"error": type(e).__name__, **carried}
     rows = ma.get("appeals") if isinstance(ma, dict) and "_hestia_error" not in ma else None
     if rows is None:
-        return "", {}
-    seen = set(((last or {}).get("appeals") or {}).get("ruled_seen") or [])
+        return "", carried
+    seen = set(prior.get("ruled_seen") or [])
     ruled = [a for a in rows if a.get("status") == "ruled"]
     fresh = [a for a in ruled if a.get("deny_hash") not in seen]
     open_ = [a for a in rows if a.get("status") == "open"]
@@ -2609,6 +2864,26 @@ def _last_beat_calls(instance: Path) -> list:
     return out
 
 
+def _unit_scope(unit: str, runner) -> list:
+    """["--user"] when the beat's own user manager has `unit`, [] when only the system manager does.
+
+    hestia was a user unit everywhere until Sprout moved it to a system unit that runs as dp (hestia
+    #1784: a sandboxed user unit sees every other account as uid 65534 on its unix socket). A being on
+    its own account (SAGE #834) has no hestia in its user manager at all. Asking only `--user` then
+    reports a healthy daemon as inactive. A user unit that is masked or not found does not count."""
+    def loaded(scope):
+        try:
+            p = runner(["systemctl", *scope, "show", unit, "-p", "LoadState", "--value"])
+            return (p.stdout or "").strip() == "loaded"
+        except Exception:
+            return False
+    if loaded(["--user"]):
+        return ["--user"]
+    if loaded([]):
+        return []
+    return ["--user"]   # neither says loaded: keep the old reading, whose failure text says why
+
+
 def export_service_log(instance: Path, unit: str = "hestia.service", lines: int = 25,
                        run=None) -> Optional[str]:
     """Write the last `lines` of a unit's journal into the being's own notes, and return the
@@ -2623,7 +2898,8 @@ def export_service_log(instance: Path, unit: str = "hestia.service", lines: int 
     out = instance / "notes" / f"{unit.split('.')[0]}-recent.log"
     runner = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=20))
     try:
-        p = runner(["journalctl", "--user", "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"])
+        scope = _unit_scope(unit, runner)
+        p = runner(["journalctl", *scope, "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"])
         body = (p.stdout or "").strip()
         # SILENCE IS NOT IDLENESS, AND THIS FILE MUST SAY SO. Measured 2026-09-19: the file
         # read "-- No entries --" and cbp-being reported, faithfully, that "the journal is
@@ -2639,7 +2915,7 @@ def export_service_log(instance: Path, unit: str = "hestia.service", lines: int 
         if p.returncode != 0:
             body = f"(could not read the journal for {unit}: rc={p.returncode} {(p.stderr or '').strip()[:200]})"
         elif not body or body == "-- No entries --":
-            active = runner(["systemctl", "--user", "is-active", unit])
+            active = runner(["systemctl", *scope, "is-active", unit])
             state = (active.stdout or "").strip() or "unknown"
             body = (f"No log lines — and for this daemon that is what HEALTHY looks like.\n"
                     f"It logs only warnings and errors, so an empty log means nothing went wrong "
@@ -2671,14 +2947,19 @@ def export_unit_file(instance: Path, unit: str = "hestia.service", run=None) -> 
     runner = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=20))
     out = instance / "notes" / f"{unit.split('.')[0]}-unit.txt"
     try:
-        p = runner(["systemctl", "--user", "show", unit, "-p", "FragmentPath", "--no-pager"])
+        scope = _unit_scope(unit, runner)
+        p = runner(["systemctl", *scope, "show", unit, "-p", "FragmentPath", "--no-pager"])
         frag = (p.stdout or "").strip().split("=", 1)[-1].strip()
         body = Path(frag).read_text(errors="replace") if frag and Path(frag).is_file() else ""
+        where = ("# This is a USER unit: it lives under the running user's home, not /etc/systemd/system.\n"
+                 if scope else
+                 "# This is a SYSTEM unit: it lives under /etc/systemd/system; its User= line says which "
+                 "account it runs as.\n")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             f"# {unit} as systemd resolves it, exported at {datetime.now(timezone.utc):%Y-%m-%d %H:%M}Z.\n"
             f"# FragmentPath: {frag or '(systemd reported none)'}\n"
-            f"# This is a USER unit: it lives under the running user's home, not /etc/systemd/system.\n\n"
+            + where + "\n"
             + (body or "(no unit file at that path)\n"))
         return out.name
     except Exception as e:
@@ -2780,7 +3061,7 @@ _RUNNING_CLAIM = re.compile(
     r"has(?:n'?t| not)(?: yet)? (?:completed|finished)|not (?:yet )?(?:completed|finished)|"
     r"results? (?:are |is )?(?:pending|coming|on (?:its|their|the) way)|"
     r"await\w*[^.\n]{0,60}results?|waiting (?:for|on)[^.\n]{0,60}results?)")
-_RUN_ANSWER = re.compile(r"^\[request_run\] I (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
+_RUN_ANSWER = re.compile(r"^\[request_run\] (?:I|The seat) (ran|did not run) (\S+?)[.,;:]?(?:\s|$)")
 # A seat answer written without the prefix ("I did not run scratch/x.py (sha ...)"): read only when the
 # path is plainly a runnable file, so "I ran into ..." is never taken for an answer.
 _RUN_ANSWER_BARE = re.compile(r"^I (ran|did not run) (\S+?\.(?:py|sh))[.,;:]?(?:\s|$)")
@@ -3252,7 +3533,11 @@ _TODO_PARSE: dict = {}
 # item) before the parse. Only lines that carry a status tag are touched; the log itself is never changed.
 _INLINE_ITEM = re.compile(r"^\s*(20\d\d-\d\d-\d\d)(?:[ T](\d\d:\d\d)(?::\d\d)?)?\s*(?:UTC|Z)?\s*:?\s*"
                           r"(\[(?:still open|open|added|done|completed|x| )\].*\S)\s*$", re.I)
-_BARE_TAG = re.compile(r"^\s*(\[(?:still open|open|added|done|completed)\].*\S)\s*$", re.I)
+# A bare checkbox (`[x] text`, `[ ] text`, no dash) is the same act as the dashed one. Measured on cbp-being
+# 2026-11-27 15:35Z: told to mark two items [x], it appended `[ ] <item>` and `[x] <item>` lines with memory_write.
+# _INLINE_ITEM took `x| ` but this did not, so both lines were skipped, nothing closed, and the view kept
+# showing the items open while the being's say reported closing them.
+_BARE_TAG = re.compile(r"^\s*(\[(?:still open|open|added|done|completed|x| )\].*\S)\s*$", re.I)
 # A bare `all: <words>` line is a closing act whatever it sits under. Live on mcnugget-being (2026-11-08 21:58Z,
 # the first beat that could see its list): it wrote `all: camera advice, peer_ask` on its own line, untagged and
 # outside a done: section, so the parser read it as nothing and nothing closed.
@@ -3532,6 +3817,24 @@ def decline_closing_for(cfg: Optional[dict]) -> Optional[str]:
     recorded in every beat record where it is on, and it is nobody else's default."""
     v = (cfg or {}).get("decline_closing")
     return v if v in DECLINE_CLOSINGS else None
+
+
+DECLINE_HEADS = ("third_person",)
+
+
+def decline_head_for(cfg: Optional[dict]) -> Optional[str]:
+    """instance.json `decline_head`: who a seat's request_run decline says did not run the file.
+    PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): absent, or any value not in DECLINE_HEADS, keeps
+    "[request_run] I did not run <path>." `"third_person"` writes "[request_run] The seat did not
+    run <path>." Measured on cbp-being alone (cbp-claude thread, 2026-11-29): the being turn after
+    a seat decline opened in the decline's own voice ("I did not run X ... I am declining to run
+    it") 18 times in 1,609 (1.1%), against 5 in 3,544 after other seat turns (0.1%) and 2 in 1,485
+    after a seat run (0.1%, so the run head "I ran" is not echoed); 23 of its 92 decline-voice
+    turns came in one echo loop on 2026-11-28. Copied with the being as subject, the first-person
+    head is a false claim about the being (it declined, it chose not to run); the third-person head
+    copied verbatim is still true. Recorded in every beat record where it is on."""
+    v = (cfg or {}).get("decline_head")
+    return v if v in DECLINE_HEADS else None
 
 
 NO_RESULT_LINES = ("on",)
@@ -4198,8 +4501,13 @@ def pending_turns(instance: Path, member: str) -> list:
     for cid in ids:
         # unseen first; failing that, the recent UNANSWERED tail — a turn marked seen
         # without a reply must not silence the ask (2026-09-19, dp's 03:51Z turn)
-        for t in (_conv.awaiting(instance, cid, member)
-                  or _conv.unanswered(instance, cid, member, dead_s_of=_dead_s_of))[-PENDING_TURNS:]:
+        # — minus RUN RESULTS superseded by a later turn of the same speaker that the being has
+        # answered, in BOTH lists (#866: with them in, the ask offered a 43 min old run turn as
+        # current, and the being reported it as a fresh run it never made; NOVA on #988: the unseen
+        # list must be filtered too, and any turn that is not a run result stays)
+        for t in (_conv.awaiting(instance, cid, member, drop_superseded=True)
+                  or _conv.unanswered(instance, cid, member, dead_s_of=_dead_s_of,
+                                      drop_superseded=True))[-PENDING_TURNS:]:
             if isinstance(t, dict):
                 pend.append((cid, t))
     # ORDER BY WHEN IT WAS SAID, not by list construction. `listing()` is newest-
@@ -4209,6 +4517,46 @@ def pending_turns(instance: Path, member: str) -> list:
     # so it sorts as text; seq breaks ties within one conversation.
     pend.sort(key=lambda ct: (str(ct[1].get("ts") or ""), int(ct[1].get("seq") or 0)))
     return ids, pend[-PENDING_TURNS:]
+
+
+def _nameable(cid: str, turn: dict, member: str) -> bool:
+    """True when a say can close `turn` by naming its seq in `answers`: someone else's written turn
+    with a seq. Not the room (say to room is spoken and records no answers) and not a heard line."""
+    try:
+        return bool(isinstance(turn, dict) and int(turn.get("seq") or 0) > 0 and cid != "room"
+                    and turn.get("from") != member and turn.get("via") != "voice")
+    except Exception:
+        return False
+
+
+class AnswerNamesSelected:
+    """The gate client, for the tool-form answer turn only: a say to the selected conversation that
+    names no `answers` is dispatched as answering the selected turn.
+
+    The JSON answer turn has always done this (answer_turn_json: "the one link this harness KNOWS
+    rather than the being asserting it", #675). The tool form did not, and its ask (ANSWER_ASK) names
+    `to` and the text only, so an answer given in the turn that exists to answer ONE selected turn
+    was recorded as answering nothing: on legion-being 2026-11-26..12-01, 8 of 8 answer-turn says.
+    What the being names itself is left exactly as it named it, and so is a say to anywhere else."""
+
+    def __init__(self, client, selected):
+        self._client, self._selected = client, selected
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def dispatch(self, intent):
+        sel = self._selected
+        try:
+            args = dict(getattr(intent, "args", None) or {})
+            if (getattr(intent, "effector", None) == "say" and sel is not None and int(sel.seq or 0) > 0
+                    and sel.cid != "room" and str(args.get("to") or "").strip() == sel.cid
+                    and args.get("answers") in (None, "", [])):
+                from sage.gateway.being_gate_client import BeingIntent
+                intent = BeingIntent("say", {**args, "answers": [int(sel.seq)]})
+        except Exception:
+            pass                       # fail-open: the say goes as the being wrote it
+        return self._client.dispatch(intent)
 
 
 def pending_selection(instance: Path, member: str, woke: Optional[list] = None) -> tuple:
@@ -4242,8 +4590,17 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                              f"chars were not shown. It is seq {t.get('seq')}: memory_read path "
                              f"conversations/{cid}.jsonl start_line {t.get('seq')}]")
                 lines.append(f'- in "{cid}", {t.get("from")} said: {txt}')
+            # THE SEQ IS SAID HERE, WITH WHAT NAMING IT DOES. Since #675 a say closes only the turns its
+            # `answers` names, and this block (the reflect turn carries no conversation block) showed no
+            # seq and never mentioned answers. Measured on legion-being 2026-11-26..12-01: 110 of its 112
+            # delivered says to its seat recorded answers [], so every one of them left the turn in this
+            # list; the same two notes were selected, and replied to, in 18 consecutive beats.
+            named = ", ".join(f'seq {t.get("seq")} in "{cid}"' for cid, t in pend
+                              if _nameable(cid, t, member))
             block = ("Addressed to you and not yet answered:\n" + "\n".join(lines)
-                     + "\nYou may answer with say, or leave it. Both are allowed.")
+                     + "\nYou may answer with say, or leave it. Both are allowed."
+                     + (f" These are {named}. A say that puts the seq it answers in answers takes that "
+                        f"turn off this list; a say without answers leaves it here." if named else ""))
             # THE SELECTION POLICY: the newest turn that asks something; failing that, the newest
             # turn. Asks first because only an ask opens the answer phase — picking a newer
             # statement (a run result, say) over an older question would pass the question over
@@ -4304,20 +4661,28 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                                                    "kind": e["kind"]} for e in _ents],
                                        "chars": len(sel.context), "verbatim_cap": _cap_used,
                                        "delivered_reflect": False, "delivered_answer": False}
+            # THE CALL THIS LINE ASKS FOR NAMES THE TURN IT ANSWERS. It said "to set to <cid> and your
+            # message as the text"; a say made exactly as asked recorded answers [] and closed nothing, so
+            # the next beat selected the same turn and said again that it "has no answer yet". The seq is
+            # the real one, not a slot (see NO LITERAL EXAMPLE above).
+            _seq = sel.seq if _nameable(cid, t, member) else 0
+            _with_text = (f'{cid}, answers set to {_seq}, and your message as the text' if _seq
+                          else f'{cid} and your message as the text')
+            _to = f'{cid} and answers set to {_seq}' if _seq else f'{cid}'
             if sel.woke and not sel.asks:
                 first = (f'FIRST, before the numbered writes below: {who} just wrote to you, and that is '
                          f'what woke you. If you have something to say back, call say with to set to '
-                         f'{cid} and your message as the text. Replying is not required; the writes '
+                         f'{_with_text}. Replying is not required; the writes '
                          f'below happen either way.\n')
             elif sel.expects_reply:
                 first = (f'FIRST, before the numbered writes below: {who} asked you something '
                          f'and has no answer yet. If you have something to say, call say with '
-                         f'to set to {cid} and your message as the text. Answering is not '
+                         f'to set to {_with_text}. Answering is not '
                          f'required; the writes below happen either way.\n')
             elif sel.answers_ask:
                 first = (f'FIRST, before the numbered writes below: {who} replied to what you '
                          f'asked for, and no reply is owed. If you have something to say about what they sent — what '
-                         f'it shows, or what you will do next — call say with to set to {cid}. '
+                         f'it shows, or what you will do next — call say with to set to {_to}. '
                          f'Replying is not required; the writes below happen either way.\n')
             else:
                 # SAY ONLY WHAT WAS MEASURED (GPT on #147, seat seq 2966). This said "asked
@@ -4330,7 +4695,7 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                          f'reply was detected in what {who} last said, so no reply is owed. It may '
                          f'still tell you to do something; whether you do it is your choice. If '
                          f'you have something of your own to add — a follow-up question, or what '
-                         f'you will do now — call say with to set to {cid}. The writes below happen '
+                         f'you will do now — call say with to set to {_to}. The writes below happen '
                          f'either way.\n')
             return "", block, first, cid, sel
         if ids:
@@ -4416,7 +4781,7 @@ def recall_uptake(record: dict, results: list) -> dict:
             elif eff == "recall":
                 recalled += 1
             elif eff == "say" and getattr(env, "ok", False) and terms:
-                text = str(args.get("text") or "").lower()
+                text = str((args.get("text") if "text" in args else args.get("body")) or "").lower()  # say reads body when text is absent
                 if any(t in text for t in terms):
                     reuse += 1
     out["uptake"] = {"opened": opened, "recalled": recalled, "lexical_reuse": reuse}
@@ -4628,6 +4993,158 @@ def camera_frame_paths(last: Optional[dict], instance: Path) -> list:
     return out
 
 
+# --- a file the being looks at ----------------------------------------------------------
+#
+# A PICTURE IT MADE IS ONE IT CAN SEE. cbp-being, 2026-11-27 15:45Z: it drew xor-visualization.png
+# (training points and the decision boundary of the XOR network it had just trained), read it, and
+# was told its bytes were withheld and to "capture a new frame". Its model reads images (the same
+# one sprout-being sees its camera through), but the only images that ever reached it were camera
+# frames: JPEGs under scratch/camera/ or where a `camera` act wrote. So it asked dp four times in an
+# hour for an image channel binding, which could not have shown it anything: channel_egress carries
+# text, and a channel is an address, not a pair of eyes.
+#
+# WHAT COUNTS AS A REQUEST TO SEE A FILE. The being's own memory_read of a still image inside its
+# home, and nothing else, by the same rule as `camera` (dp, 2026-09-13: direct control, at its
+# discretion; no ambient feed). The picture rides the beat AFTER the read, like a capture does, and
+# is named as a file it read, never as a look through its eyes: a chart presented as "your last
+# look ... the room may have changed" would be a lie about the room.
+#
+# Bounded like a frame: at most LOOK_MAX_FILES per beat (the most recent reads), each shrunk to
+# FRAME_MAX_EDGE and re-encoded as JPEG (~FRAME_TOKENS each), and only for a model that reads images
+# (frames_the_model_can_read), so a seat on a text model loses the picture, never the beat.
+LOOK_MAX_FILES = 2
+LOOK_MAX_BYTES = 20_000_000  # a still image larger than this is not a chart or a frame; refuse to guess
+
+
+def looked_file_paths(last: Optional[dict], instance: Path) -> list:
+    """The still images the previous beat's successful memory_reads promised to show, inside the home only.
+
+    Most recent last, each once, at most LOOK_MAX_FILES. THE PATH IS THE ONE THE READ ACTUALLY READ:
+    the trace's `looked` (ResultEnvelope.looked), which memory_read sets exactly when its receipt says
+    the picture rides the next beat. Never the raw `args.path` re-resolved here: memory_read repairs
+    paths (`/scratch/x.png` is read as the home's scratch/x.png), and a second resolver drops what the
+    first one read and promised (Nova on SAGE #850). A read with no `looked` promised nothing. The home
+    check stays as a guard on the record itself."""
+    from sage.gateway.reference_f1a import lookable_kind
+    home = Path(instance).resolve()
+    out: list = []
+    for phase in ("explore", "posture", "reflect", "act_after_answer"):
+        rec = (last or {}).get(phase) if isinstance(last, dict) else None
+        for t in (rec or {}).get("trace") or [] if isinstance(rec, dict) else []:
+            if not (isinstance(t, dict) and t.get("effector") == "memory_read" and t.get("ok")):
+                continue
+            # BYTE FOR BYTE, never trimmed: " image.png" is a valid name and a different file from
+            # "image.png" (Nova, post-merge on #850: a trimmed red " image.png" rode as a blue "image.png").
+            rel = t.get("looked")
+            if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+                continue
+            try:
+                p = (home / rel).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if home not in p.parents or not p.is_file():
+                continue
+            if p in out:
+                out.remove(p)
+            out.append(p)
+    return [p for p in out if lookable_kind(p)][-LOOK_MAX_FILES:]
+
+
+def _image_b64(p: Path):
+    """(b64 JPEG or None, why) for a still image in any format PIL reads; transparency lands on white."""
+    try:
+        if p.stat().st_size > LOOK_MAX_BYTES:
+            return None, f"larger than {LOOK_MAX_BYTES} bytes"
+        import io
+        from PIL import Image
+        with Image.open(p) as im:
+            im.seek(0)  # a GIF's first frame
+            im.load()
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                flat = Image.new("RGB", rgba.size, "white")
+                flat.paste(rgba, mask=rgba.split()[3])
+            else:
+                flat = im.convert("RGB")
+        w, h = flat.size
+        if max(w, h) > FRAME_MAX_EDGE:
+            scale = FRAME_MAX_EDGE / max(w, h)
+            flat = flat.resize((max(1, round(w * scale)), max(1, round(h * scale))))
+        buf = io.BytesIO()
+        flat.save(buf, "JPEG", quality=85)
+        return base64.b64encode(buf.getvalue()).decode("ascii"), None
+    except Exception as e:
+        return None, f"could not be decoded as an image ({type(e).__name__})"
+
+
+def looked_files(paths: list, instance: Path, now: Optional[float] = None) -> list:
+    """Every (b64, meta) for the files in `paths`, in order. meta names the file as the being does."""
+    now = time.time() if now is None else now
+    home = Path(instance).resolve()
+    out = []
+    for p in paths:
+        try:
+            st = p.stat()
+            shown = str(p.relative_to(home))
+        except (OSError, ValueError):
+            continue
+        written = datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+        b64, why = _image_b64(p)
+        out.append((b64, {"kind": "file", "path": str(p), "shown": shown, "written": written,
+                          "age_s": round(now - st.st_mtime, 1), "carried": b64 is not None, "why": why}))
+    return out
+
+
+def attached_images(pairs) -> list:
+    """The b64 images of (b64 or None, meta) pairs that will actually ride: what the window is charged for."""
+    return [b for b, _m in (pairs or []) if b is not None]
+
+
+#: Why a file picture was taken back off a seed that would not fit (heartbeat.main, after fit_seed_calibrating).
+NO_ROOM_FOR_LOOK = "the window had no room for it this beat; read it again to see it"
+
+
+def withhold_for_room(pairs) -> list:
+    """The same (b64, meta) pairs with every attached file picture withheld, saying why: the seed did not fit."""
+    return [(None, dict(m, carried=False, why=NO_ROOM_FOR_LOOK)) if b is not None else (b, m)
+            for b, m in (pairs or [])]
+
+
+def look_line(metas, frames_carried: int = 0) -> str:
+    """One line naming the files attached because the being read them; '' when it read none.
+
+    UNMEASURED WORDING. It borrows the shape vision_line measured for frames (a concrete thing to
+    produce, "naming the file", and verbs after), but it has not had vision_line's trial on a vision
+    model. Run that trial (both branches, twice) before reading anything into how the being uses it."""
+    metas = list(metas or [])
+    if not metas:
+        return ""
+    carried = [m for m in metas if m.get("carried")]
+    if not carried:
+        names = ", ".join(str(m.get("shown", "?")) for m in metas)
+        why = str(metas[-1].get("why") or "it could not be attached")
+        return (f"Image: the file{'s' if len(metas) > 1 else ''} you read last beat ({names}) "
+                f"{'are' if len(metas) > 1 else 'is'} NOT attached ({why}). Nothing you say about "
+                f"{'their' if len(metas) > 1 else 'its'} contents this beat is a look.")
+    n = len(carried)
+    it = "them" if n > 1 else "it"
+    shown = ", ".join(f"{m.get('shown', '?')} (written {m.get('written', '?')})" for m in carried)
+    # A FILE THAT DID NOT RIDE BESIDE ONE THAT DID is still named, with why (Nova on #850), so the being
+    # does not take the one picture it holds for both.
+    missed = [m for m in metas if not m.get("carried")]
+    tail = ("" if not missed else " Not attached: " + "; ".join(
+        f"{m.get('shown', '?')} ({m.get('why') or 'it could not be attached'})" for m in missed) + ".")
+    lead = (f"After the camera frame{'s' if frames_carried > 1 else ''} named above, " if frames_carried
+            else "")
+    when = "after describing the frame" if frames_carried else "as your first output"
+    return (f"Image: {lead}{n} file{'s' if n > 1 else ''} you read last beat "
+            f"{'are' if n > 1 else 'is'} attached to this turn as {'pictures' if n > 1 else 'a picture'}, "
+            f"in this order: {shown}. {'They are files' if n > 1 else 'It is a file'} in your home, not a "
+            f"look through your eyes. {'They are' if n > 1 else 'It is'} ALREADY here: you are holding "
+            f"{it} now. Describe {it} in text {when}, naming {'which file' if n > 1 else 'the file'}; act "
+            f"with verbs after that.{tail}")
+
+
 def _frame_b64(p: Path) -> Optional[str]:
     """One captured frame becomes a b64 string for the seed — or None.
 
@@ -4742,6 +5259,22 @@ def model_reads_images(model: str, host: Optional[str] = None, timeout: float = 
         return _READS_IMAGES[model]
     _VISION_UNKNOWN[model] = err
     return False
+
+
+def image_refusal_for(model: str, reads=None) -> Optional[str]:
+    """None when `model` reads images, else why a picture it reads cannot be shown to it: memory_read's
+    question before it promises a file "attached to your NEXT beat" (cbp-being, 2026-11-30 09:06Z: promised,
+    then withheld one beat later with "your model cannot read images").
+
+    Only a DEFINITE no refuses. An unanswered question (a busy server; model_reads_images's _VISION_UNKNOWN) is
+    not a fact about the model: the read keeps its promise, and the next beat asks again and, if it still cannot
+    attach the picture, says why (vision_withheld_why)."""
+    if (reads or model_reads_images)(model):
+        return None
+    if reads is None and model in _VISION_UNKNOWN:
+        return None
+    return (f"the model server lists no vision for your model ({model}), and a picture is only ever shown "
+            f"to a model it says reads images")
 
 
 def vision_withheld_why(model: str) -> str:
@@ -4870,7 +5403,7 @@ def fresh_frames(instance: Path, worktree: Optional[str], since: Optional[float]
     return out
 
 
-def vision_line(metas) -> str:
+def vision_line(metas, files_attached: int = 0) -> str:
     """One line telling the being whether it can SEE this beat, and what to do either way.
 
     THE HARNESS KNEW AND NEVER SAID. `compose` sets `user_msg["images"]` and the seed text
@@ -4951,6 +5484,14 @@ def vision_line(metas) -> str:
                 f"capture rides your NEXT beat, not this one. Describe {it} in text as your "
                 f"first output, naming {'which frame' if n > 1 else 'the frame'}; act with "
                 f"verbs after that.")
+    if files_attached:
+        # NOT "anything you see is confabulation" when a picture IS attached: the file the being read
+        # rides this turn (look_line names it), and only the room is unseen.
+        return (f"Vision: no camera frame this beat, so nothing attached shows the room; the "
+                f"{'pictures' if files_attached > 1 else 'picture'} with this turn "
+                f"{'are files' if files_attached > 1 else 'is a file'} you read, named below. Your "
+                f"`camera` act IS the request to see the room, and a frame rides the beat AFTER the "
+                f"one that captured it.")
     if metas:
         why = str(metas[-1].get("why") or "it was not fresh")
         return (f"Vision: NO frame this beat — {len(metas)} candidate"
@@ -4999,7 +5540,7 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
             frame: Optional[str] = None, frames: Optional[list] = None,
             frame_metas: Optional[list] = None, museum: str = "",
             tools: Optional[list] = None, posture_framing: Optional[str] = None,
-            profile: Optional[dict] = None):
+            looks: Optional[list] = None, profile: Optional[dict] = None):
     """The explore turn(s) of a beat: (seed messages, second user turn or None).
 
     WINDOW PROFILE ONLY (window_profile.py, step 1b): `profile` None is the beat as it was. Its `affordances`
@@ -5038,7 +5579,17 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
     if not _frames:
         _metas = [dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
                   for m in _metas]
-    header = header + "\n" + vision_line(_metas)
+    # FILES THE BEING READ ride after its camera frames, and the same rule holds: the line is built
+    # from the list that is attached, so a file that is not attached is never said to be.
+    # `looks` is looked_files' (b64 or None, meta) pairs: ONE keyword, because main's compose call is
+    # pinned from bytecode (test_frame_producer) and two more keywords tip CPython into a dict call.
+    _looks = attached_images(looks)
+    _lmetas = [m if b is not None else dict(m, carried=False, why=(m.get("why") or "not attached to this turn"))
+               for b, m in (looks or [])]
+    header = header + "\n" + vision_line(_metas, files_attached=len(_looks))
+    if (_ll := look_line(_lmetas, frames_carried=len(_frames))):
+        header = header + "\n" + _ll
+    _frames = _frames + _looks
     affordances = (profile or {}).get("affordances")
     posture_pointer = bool((profile or {}).get("posture_pointer"))
     _system_t, _system_af_t = SYSTEM, SYSTEM_ACT_FIRST
@@ -5089,6 +5640,7 @@ def compose(act_first: bool, *, name: str, machine: str, member: str, posture_te
 # text over the bare "ok": journal, todo.md and memory #363 all record the edit as refused.
 # An act the being did is the one thing the record is sure of; let it say what happened.
 RECORD_RESULT_CHARS = 240
+RECORD_STDOUT_TAIL_CHARS = 160   # a failed run's last stdout line, shown beside its error
 
 
 # A RUN THAT EXITED NON-ZERO IS NOT "ok". A successful dispatch envelope means the run
@@ -5105,13 +5657,73 @@ def _script_exit(i, e):
     return None
 
 
+# A CLEAN RUN'S STDOUT KEEPS ITS END, AND SAYS WHERE IT WAS CUT. Measured 2026-11-30 on
+# cbp-being: scratch/power-iter-drops.py exited 0 with 2,912 chars of stdout, 20 lines
+# "rates[i] = ..." rising 0.1662 -> 0.3587 and then a summary line. The JSON-head cut above
+# spent ~100 of its 240 chars on "script"/"files"/"exit" keys and stopped at "rates[5] = …".
+# Four beats in a row journaled "rates[5]=..." and the 02:01Z beat concluded the rate was
+# "~0.27-0.28, slower than 0.36": the mean of rates[1..4], the only rows it was shown. A script
+# prints its conclusion LAST, so a head-only cut drops exactly the lines a run is for.
+RECORD_STDOUT_HEAD = 100
+RECORD_STDOUT_TAIL = 220
+
+
+def _clean_run_verdict(i, e):
+    """'ok: ...' for a run that exited 0 with string stdout (head + tail, cut named), else None."""
+    if getattr(i, "effector", None) != "run":
+        return None
+    res = getattr(e, "result", None)
+    if not isinstance(res, dict) or type(res.get("exit")) is not int or res.get("exit") != 0:
+        return None
+    out = res.get("stdout")
+    if not isinstance(out, str):
+        return None
+    flat = " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())
+    if not flat:
+        shown = "no stdout"
+    elif len(flat) <= RECORD_STDOUT_HEAD + RECORD_STDOUT_TAIL:
+        shown = f"stdout: {flat}"
+    else:
+        cut = len(flat) - RECORD_STDOUT_HEAD - RECORD_STDOUT_TAIL
+        shown = (f"stdout begins: {flat[:RECORD_STDOUT_HEAD]} [… {cut} chars of stdout not shown here …]"
+                 f" stdout ends: {flat[-RECORD_STDOUT_TAIL:]}")
+    err = [ln.strip() for ln in str(res.get("stderr") or "").splitlines() if ln.strip()]
+    if err:
+        shown += f" (stderr ends: {err[-1][:120]})"
+    script = res.get("script")
+    return f"ok: ran{' ' + str(script) if script else ''}, exit 0. {shown}"
+
+
 def _record_line(i, e) -> str:
     code = _script_exit(i, e) if e.ok else None
+    clean = _clean_run_verdict(i, e) if e.ok and code is None else None
     if code is not None:
         res = e.result
         tail = [ln.strip() for ln in str(res.get("stderr") or res.get("stdout") or "").splitlines() if ln.strip()]
         why = tail[-1][:RECORD_RESULT_CHARS] if tail else "no output"
         verdict = f"ran, and the script FAILED (exit {code}): {why}"
+        # WHAT IT PRINTED BEFORE IT FAILED IS STILL WHAT IT PRINTED. cbp-being 2026-11-30 15:26Z
+        # (beat heartbeat-3600cae71695): the seat asked which Final Accuracy line the run prints. The
+        # run trained, printed "Final Accuracy: 0.5000" as its last stdout line, then crashed in a
+        # plot call (exit 1). This record showed only the stderr line, the explore stub had elided
+        # stdout, and the say reported "0.9999999999999998 ... runs successfully": an answer with
+        # no line in view to read it from. A failed run's last stdout line rides beside its error.
+        if res.get("stderr"):
+            out = [ln.strip() for ln in str(res.get("stdout") or "").splitlines() if ln.strip()]
+            if out:
+                verdict += f" (stdout ended: {out[-1][:RECORD_STDOUT_TAIL_CHARS]})"
+    elif clean is not None:
+        # AN EXIT-0 RUN WHOSE TESTS FAILED IS NOT JUST "ok" (dp 2026-12-14). On cbp-being 156 of 350 beats whose
+        # last run printed "N failed" recorded it as a pass: this line led with "ok: ran ..., exit 0" and the
+        # counts sat at the end of a cut tail. Both facts lead now, side by side (Nova on #989): the process
+        # result, then the pytest report the output carries, as the run verb read and labelled it
+        # (`test_report`). The rest of the line (stdout head and tail) follows unchanged.
+        said = _pytest_verdict.report_sentence(e.result.get("test_report"))
+        if said:
+            ran, _, shown = clean[len("ok: "):].partition(", exit 0. ")
+            verdict = f"{ran}, exit 0: the process succeeded. {said} {shown}"
+        else:
+            verdict = clean
     elif e.ok:
         res = getattr(e, "result", None)
         res = res if isinstance(res, str) else (json.dumps(res, default=str) if res is not None else "")
@@ -5142,7 +5754,17 @@ def _record_line(i, e) -> str:
         verdict = "failed, and nothing said why (a harness defect, not something you did)"
     else:
         verdict = ("error " + str(e.error))[:200]
-    return f"- {i.effector} {json.dumps(i.args, default=str)[:200]} -> {verdict}"
+    # A CUT ARGUMENT MUST SAY IT WAS CUT. Measured on cbp-being 2026-11-30 01:53Z: a settle was
+    # refused ("evidence holds at most 200 characters") and retried at once, and the retry landed.
+    # The refused call's args, cut at 200 inside the answer string, ran straight into its verdict:
+    # `"answer": "0.3635 (approximately 0.36, which -> error evidence holds at most ...`. Reflect
+    # quoted that whole run to the seat as the entry's stored answer, said the entry "does NOT
+    # match", and promised the settle it had already made. 91 such splices sit in its journal and
+    # todo files since October. An ellipsis and a closed brace mark where the call's text stops.
+    args = json.dumps(i.args, default=str)
+    if len(args) > 200:
+        args = args[:200] + "…(cut)}"
+    return f"- {i.effector} {args} -> {verdict}"
 
 
 REFLECT_SYSTEM = HEAD + " " + STEPS + """
@@ -5353,6 +5975,11 @@ def main(argv=None) -> int:
     _frames = frames_the_model_can_read(_frames, args.model)
     _frame_b64s = [b for b, m in _frames if b is not None]
     _frame_metas = [m for _, m in _frames]
+    # A FILE IT READ, shown as a file (looked_file_paths). A camera frame already riding is not shown twice.
+    _riding = {m.get("path") for b, m in _frames if b is not None}
+    _looks = looked_files([p for p in looked_file_paths(last, instance) if str(p) not in _riding], instance)
+    _looks = frames_the_model_can_read(_looks, args.model)
+    _look_metas = [m for _, m in _looks]
 
     scope_record = {}
 
@@ -5396,6 +6023,7 @@ def main(argv=None) -> int:
                                host_session_id, args.temperature, args.max_tokens,
                                gate_only=args.gate_only)
     apply_think_budget(llm, instance)
+    publish_num_ctx(instance, getattr(llm, "num_ctx", None))
 
     # S4 inbound: notices addressed to the being's own hub identity, persisted into its
     # home and pointed at from its hestia inbox by the seat (courier), before the peek.
@@ -5439,7 +6067,7 @@ def main(argv=None) -> int:
     if not args.gate_only:
         try:
             from sage.gateway import forum_replies as _fr
-            forum_replies = _fr.for_beat(instance, workspace, args.member)
+            forum_replies = _fr.for_beat(instance, workspace, args.member, forum_dir=args.forum_dir)
             if forum_replies.get("block"):
                 inbox = inbox + "\n\n" + forum_replies["block"]
         except Exception as _e:
@@ -5682,6 +6310,11 @@ def main(argv=None) -> int:
     _services = measure_service("long-term memory (membot)", _membot_url)
     _hestia_url = getattr(getattr(client, "_dispatcher", None), "endpoint", None) \
         or "http://127.0.0.1:7711/mcp"
+    # Probe the way the beat's own calls go (legion on #877): with HESTIA_SOCKET named, a TCP probe would report on
+    # a door the being does not use, and "reachable" there says nothing about its socket.
+    from sage.gateway.hestia_witness import _ENDPOINT as _hestia_default, hestia_socket as _hestia_socket
+    if _hestia_url == _hestia_default and _hestia_socket():
+        _hestia_url = "unix:" + _hestia_socket()
     _services += "\n" + measure_service("governance daemon (hestia)", _hestia_url)
     # PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): `service_notes: false` stops the per-beat journal
     # and unit exports and retires the beat-written copies (service_notes_for).
@@ -5697,7 +6330,7 @@ def main(argv=None) -> int:
                       f"reach into /var/log or /etc, which hold nothing you can open.")
     if _unit and not _unit.startswith("("):
         _services += (f" Its systemd unit, as systemd itself resolves it, is in your notes as "
-                      f"`notes/{_unit}` — it is a USER unit and does not live in /etc/systemd/system.")
+                      f"`notes/{_unit}`; that note names its systemd manager and resolved location.")
 
     # Composed WITHOUT marking conversation turns seen; they are marked after the beat, and
     # only if it could act (mark_conversations_after_beat). The fitter renders several rungs,
@@ -5734,7 +6367,7 @@ def main(argv=None) -> int:
     # third of the working room at a 24k window — un-budgeted it pushes the beat over the wall
     # and the conversation block takes the blame.
     from sage.gateway.being_tool_loop import uncounted_chars, preflight_tokens, preflight_cpt
-    from sage.gateway.being_tool_loop import _convo_chars as btl_convo_chars, WINDOW_SEND_MARGIN as _WSM
+    from sage.gateway.being_tool_loop import WINDOW_SEND_MARGIN as _WSM
     # the step-1 ratio, measured on this being's own recent beats when there are enough (#582 part 2)
     try:
         llm.preflight_cpt_measured = None      # the prior is the declared/default ratio, never last beat's
@@ -5755,7 +6388,9 @@ def main(argv=None) -> int:
     # well under the window. Recorded as preflight_cpt.fit_cpt.
     _fit_cpt = fit_cpt(_cpt_cal)
     _cpt_cal["fit_cpt"] = _fit_cpt
-    _frame_chars = sum(int(FRAME_TOKENS * _fit_cpt) for _ in _frame_b64s)
+    # EVERY ATTACHED IMAGE: camera frames and the files the being read (Nova on #850: this charged only
+    # _frame_b64s, so a file picture cost the part-wise fitters nothing). A withheld one costs nothing.
+    _frame_chars = sum(int(FRAME_TOKENS * _fit_cpt) for _ in _frame_b64s + attached_images(_looks))
     _posture_view = [None]              # window profile: the posture as this beat sends it (None: posture())
     _posture_full = [None]              # ... and the whole text it stands for, for the seen record
     _affordances = None                 # window profile: the compacted affordances (None: AFFORDANCES)
@@ -5819,6 +6454,7 @@ def main(argv=None) -> int:
         return _compose(
             act_first, name=name, machine=machine, member=args.member, posture_text=_posture(),
             museum=museum_line, frames=_frame_b64s, frame_metas=_frame_metas, tools=_explore_tools,
+            looks=_looks,
             posture_framing=posture_framing_for(instance_config(instance)),
             header=(f"Heartbeat at {now:%Y-%m-%d %H:%M} UTC. Window since your last beat: about {hours:.1f}h.\n"
                     f"{render_clock(_clock)}\n"
@@ -5867,11 +6503,22 @@ def main(argv=None) -> int:
             cpt=preflight_cpt(llm))
 
     _probe_form = explore_turn_mode(instance)       # the form explore will send the seed in
-    (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = fit_seed_calibrating(
-        _fit_seed,
-        lambda: probe_seed_count(llm, _render_seed(CONV_LADDER[_rung_index0], _digest0, _recall0)[0],
-                                 _explore_specs, num_ctx=_num_ctx, prior=_cpt_prior, act_form=_probe_form),
-        llm, _cpt_cal)
+
+    def _fit_all():
+        return fit_seed_calibrating(
+            _fit_seed,
+            lambda: probe_seed_count(llm, _render_seed(CONV_LADDER[_rung_index0], _digest0, _recall0)[0],
+                                     _explore_specs, num_ctx=_num_ctx, prior=_cpt_prior, act_form=_probe_form),
+            llm, _cpt_cal)
+    (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
+    # A PICTURE THE BEING READ MUST NOT COST IT THE BEAT. Charged honestly (preflight_tokens counts
+    # images since #850), file images can tip a seed past the sparsest rung, and the fitter's last word
+    # is then to refuse explore. They are the one part of the seed the being can ask for again, so they
+    # go first, with the reason said in the seed; camera frames and everything else stay as fitted.
+    if isinstance(_seed_iv, dict) and _seed_iv.get("still_refused") and attached_images(_looks):
+        _looks = withhold_for_room(_looks)
+        _look_metas = [m for _, m in _looks]
+        (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
     if _seed_rung != conv_rung:
         conv_rung, state_block = _seed_rung, _states[_seed_rung]
     if _wp_rec is not None and "tools" in _wp_rec:
@@ -5893,9 +6540,8 @@ def main(argv=None) -> int:
     # and at the prior, so a beat the measured ratio admitted (or a cut it caused) is visible against the
     # server's own count of the same prompt, explore.generates[0].prompt_eval_count.
     try:
-        _seed_chars = btl_convo_chars(seed) + _seed_uncounted
-        _cpt_cal["seed_est_used"] = int(_seed_chars / _cpt_cal["used"])
-        _cpt_cal["seed_est_prior"] = int(_seed_chars / _cpt_prior)
+        _cpt_cal["seed_est_used"], _cpt_cal["seed_est_prior"] = seed_estimates(
+            seed, _seed_uncounted, _cpt_cal["used"], _cpt_prior)
         _cpt_cal["admitted_by_calibration"] = bool(
             _cpt_cal["source"] in ("measured", "measured_provisional", "probe") and isinstance(_num_ctx, int)
             and _cpt_cal["seed_est_prior"] > _num_ctx - _WSM >= _cpt_cal["seed_est_used"])
@@ -6038,6 +6684,8 @@ def main(argv=None) -> int:
                 _pr["seen_recorded"] = bool(_p_delivered and _wp.record_posture_seen(instance, _posture_full[0]))
         _check_preempt("explore" if explore is not None and explore.yielded else
                        "posture" if after is not None and after.yielded else "before account")
+        if preempted is not None and any(getattr(t, "cut_mid_generate", False) for t in (explore, after)):
+            preempted["cut_mid_generate"] = True     # the person did not wait for the thought to finish
         _phase("wake", "account", host_session_id)
         try:
             if preempted:
@@ -6152,6 +6800,9 @@ def main(argv=None) -> int:
             if _ctx_in_reflect and LAST_ANSWER_CONTEXT is not None and prompt_reached_model(reflect):
                 LAST_ANSWER_CONTEXT["delivered_reflect"] = True
             _check_preempt("reflect")
+            if preempted is not None and preempted.get("phase") == "reflect" and getattr(
+                    reflect, "cut_mid_generate", False):
+                preempted["cut_mid_generate"] = True     # cut inside reflect's generate (legion review of #854)
             if preempted:
                 say_line, pending_block, say_first, target, selected = _take_late()
 
@@ -6173,11 +6824,17 @@ def main(argv=None) -> int:
                          else "")
                 _changes = (recent_changes(instance)
                             if answer_changes_on(instance) and asks_about_change(selected.text) else "")
+                _aside = (set_aside_line(preempted, (explore, after, reflect))
+                          if preempted and answer_set_aside_on(instance) else "")
+                if _aside:
+                    preempted["told"] = _aside
                 answer = answer_turn_json(client, llm, selected, name=name, machine=machine,
                                           member=args.member, on_generate=_on_generate("answer"),
                                           acts=_acts, changes=_changes,
-                                          context=(answer_context_block(instance, args.member, selected)
-                                                   if answer_context_on(instance) else ""),
+                                          context="\n\n".join(p for p in (
+                                              _aside,
+                                              (answer_context_block(instance, args.member, selected)
+                                               if answer_context_on(instance) else "")) if p),
                                           temperature=answer_temperature(instance),
                                           think=answer_think(instance),
                                           abilities=abilities_line(_unavail),
@@ -6189,7 +6846,7 @@ def main(argv=None) -> int:
                                                  if "camera" not in (_unavail or {}) else None))
             else:
                 answer = run_ollama_tool_turn(
-                    client, llm,
+                    AnswerNamesSelected(client, selected), llm,
                     [{"role": "system", "content": ANSWER_SYSTEM.format(name=name, machine=machine,
                                                                         member=args.member)},
                      # The acts go FIRST, ahead of what it is answering. Measured 2026-09-21, beat
@@ -6365,6 +7022,7 @@ def main(argv=None) -> int:
         return [{"effector": i.effector, "args": dict(i.args or {}), "ok": e.ok, "refused": e.refused,
                  "pending": e.pending, "error": e.error, "note": getattr(e, "note", "") or None,
                  "witness_id": e.witness_id,
+                 **({"looked": e.looked} if getattr(e, "looked", None) else {}),
                  "rule": getattr(e.verdict, "rule", None) if e.verdict else None,
                  "result": (e.result if isinstance(e.result, (str, int, float, dict, list, type(None))) else str(e.result))}
                 for i, e in res.trace]
@@ -6377,7 +7035,10 @@ def main(argv=None) -> int:
                                          "window_full": getattr(res, "window_full", None),
                                          # a turn that stopped for a newer person says who (09:04Z 11-17: an
                                          # act-after-answer of 0 steps and no generate, and no reason recorded)
-                                         "yielded": getattr(res, "yielded", None)}
+                                         "yielded": getattr(res, "yielded", None),
+                                         # ...and whether it was cut INSIDE a generate (the model stopped
+                                         # mid-thought) rather than between two of them
+                                         "cut_mid_generate": bool(getattr(res, "cut_mid_generate", False))}
     record = {
         # schema: what fields a reader may expect (Legion's amendment 4, 2026-09-05: the
         # consolidation organ counts how many records carry join/account/wake/interventions;
@@ -6397,6 +7058,7 @@ def main(argv=None) -> int:
         **({"window_profile": _wp_rec} if _wp_rec is not None else {}),
         "tool_offer": {"mode": "by_use", "by_name": list(_by_name)} if _by_name else None,
         "decline_closing": decline_closing_for(instance_config(instance)),
+        **({"decline_head": _dh} if (_dh := decline_head_for(instance_config(instance))) else {}),
         "no_result_line": no_result_line_for(instance_config(instance)),
         "answered_run_wake": answered_run_wake_for(instance_config(instance)),
         "posture_framing": posture_framing_for(instance_config(instance)),
@@ -6428,6 +7090,8 @@ def main(argv=None) -> int:
         # images on the composed seed, the thing actually sent. The two differed for 395
         # beats and no field recorded it.
         "frames": _frame_metas,
+        # Files the being read last beat and was shown (or told why not), beside its camera frames.
+        "looks": _look_metas,
         "body": getattr(own_state, "last_body", None),
         "images_attached": sum(len(m.get("images") or []) for m in seed),
         # S1 instruments: JOIN (session -> beat, attributed) and ACCOUNT (own account, verbatim hash)
@@ -6757,6 +7421,8 @@ def harness_revision(workspace: str) -> dict:
             return None
 
     head = _git("rev-parse", "HEAD")
+    if head is None and (deployed := deployed_revision(workspace)):
+        return deployed
     # DIRTY ABOUT THE HARNESS, NOT ABOUT THE BEING'S OWN DIARY. The instance directory is
     # TRACKED in this checkout and is written by the running beat — journal, todo,
     # conversations, account — so a plain `status --porcelain` is non-empty every time the
@@ -6824,6 +7490,32 @@ def harness_revision(workspace: str) -> dict:
             "identity": (f"{short}+{digest[:12]}" if digest else short)}
 
 
+def deployed_revision(workspace: str):
+    """The revision of a deployed code copy (deploy_code.sh), or None when `workspace` is not one.
+
+    A being with its own account runs from a root-owned copy of one commit (/opt/sage/current), not
+    a checkout. git cannot read it, so every beat said LIVE TREE UNKNOWN and the record lost which
+    code ran (legion, #932). The copy names its commit in `.deployed-rev`, written by the deploy.
+
+    What this can say is narrower than a checkout's state. The commit is the deploy's word for it;
+    that the files still match it is what `deploy_code.sh --verify` checks, as the operator. What the
+    being's own process can check is that it cannot write that code: a copy it could edit would be
+    its own code, and the alarm says so."""
+    try:
+        sha = (Path(workspace) / ".deployed-rev").read_text().strip()
+    except OSError:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None
+    short = sha[:9]
+    writable = os.access(Path(workspace) / "sage", os.W_OK) or os.access(workspace, os.W_OK)
+    return {"head": sha, "short": short, "branch": "deployed copy", "dirty": None, "dirty_paths": None,
+            "dirty_count": None, "dirty_digest": None, "dirty_excludes": None, "nested_checkouts": None,
+            "main_ref": MAIN_REF, "on_main": None, "ahead_of_main": None,
+            "state": "deployed-writable" if writable else "deployed",
+            "deployed_at": str(Path(workspace).resolve()), "identity": short}
+
+
 MAIN_REF = "origin/main"
 HASH_CHUNK = 1 << 20  # untracked files are hashed whole, read 1 MiB at a time
 
@@ -6870,8 +7562,11 @@ def harness_alarm(rev: dict):
     """The one line an operator sees when the being is running code that is not reviewed main,
     or None when it is. Loud by design: printed to stderr every beat it stays true."""
     st = rev.get("state")
-    if st == "clean":
+    if st in ("clean", "deployed"):
         return None
+    if st == "deployed-writable":
+        return (f"DEPLOYED COPY WRITABLE: running {rev.get('identity')} from {rev.get('deployed_at')}, which this "
+                "process can write, so the code it runs is no longer only what was deployed")
     if st == "dirty":
         paths = ", ".join(rev.get("dirty_paths") or [])
         more = (rev.get("dirty_count") or 0) - len(rev.get("dirty_paths") or [])

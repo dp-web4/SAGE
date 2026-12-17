@@ -140,7 +140,8 @@ def test_without_a_worktree_the_verbs_still_fail_closed():
 # What each no-worktree refusal must say (2026-10-04). verb -> (words naming what it is FOR,
 # the home-file tool it points to or None, that tool's parameters it must name).
 # cbp-being asked dp three times to configure a worktree so `search` could find lines in its
-# own scratch file. Search cannot read the home at all; memory_read with find (#351) can.
+# own scratch file. Search could not read the home then; memory_read with find (#351) could.
+# Since 2026-12-10 search reads the home too (see _READS_THE_HOME), and still names find.
 _REFUSAL_MUST_SAY = {
     "search":      ("code-repository checkout", "memory_read", ("path", "find", "start_line")),
     "git_read":    ("git history", "memory_read", ("path", "start_line")),
@@ -194,6 +195,9 @@ _UNOBSERVED_CLAIMS = ("not part of any repository", "not in any repository",
 # clause naming a missing thing reads as a job to do. Where a home tool serves the need in full
 # (memory_read with find), the refusal points there and names nothing absent.
 _NAMES_NO_MISSING_THING = ("search",)
+# Worktree verbs that read the being's home as well (2026-12-10, dp: "let's fix the tool"). Their
+# refusal must say how to name a home path, not that the home is out of reach.
+_READS_THE_HOME = ("search",)
 
 
 def _assert_refusal_says_what_the_verb_is_for(verb, text):
@@ -205,11 +209,18 @@ def _assert_refusal_says_what_the_verb_is_for(verb, text):
     else:
         check(f"{verb}: says this seat has none, or that it is not enabled",
               "this seat has none" in text or "not enabled" in text)
+    if tool and verb in _READS_THE_HOME:
+        check(f"{verb}: says how to name a path in the being's home",
+              "in your home" in text and "relative to your home" in text)
+        check(f"{verb}: does not say the home is out of reach",
+              not any(s in text for s in ("not your home", "not read your home",
+                                          "not reach your home")))
     if tool:
-        check(f"{verb}: says what it works on is not the being's home",
-              any(s in text for s in ("not your home", "not in your home", "not read your home",
-                                      "not files in your home", "not reach your home",
-                                      "not anything in your home")))
+        if verb not in _READS_THE_HOME:
+            check(f"{verb}: says what it works on is not the being's home",
+                  any(s in text for s in ("not your home", "not in your home", "not read your home",
+                                          "not files in your home", "not reach your home",
+                                          "not anything in your home")))
         check(f"{verb}: points to {tool}", tool in text)
         schema_params = B._TOOL_SCHEMAS[tool][1]
         for p in params:
@@ -317,7 +328,8 @@ def test_no_worktree_ability_claims_the_home():
         low = txt.lower()
         for w in _HOME_CLAIMS:
             check(f"_ABILITIES {verb}: does not claim the home ({w!r} in {txt!r})", w not in low)
-        if "your home" in low:
+        if "your home" in low and verb not in toolset.REACH_VERBS:
+            # a REACH verb (search) reads the home since 2026-12-10, so it may say so
             check(f"_ABILITIES {verb}: 'your home' only as what it is NOT ({txt!r})", "not your home" in low)
         for w in _FIND_WORDS:
             for t in _HOME_TOOLS:

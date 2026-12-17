@@ -42,12 +42,13 @@ WORKTREE_VERBS = ("git_read", "search", "check", "patch_apply", "git_restore", "
 # full refusal the verb itself returns is being_gate_client.NO_WORKTREE_REFUSAL.
 #: Worktree verbs that still work with no worktree, on another target, so they are NOT marked
 #: unavailable there. search reads a grant outside the home by absolute path (CBP, 2026-10-21:
-#: 15 refused searches in 12 beats on the governance snapshot it holds read grants for).
+#: 15 refused searches in 12 beats on the governance snapshot it holds read grants for), and
+#: the home itself by a path relative to it (2026-12-10, dp: "let's fix the tool").
 REACH_VERBS = ("search",)
 NO_WORKTREE_HERE = {
-    "search": ("it searches a code-repository checkout (a worktree), or with none a folder outside "
-               "your home that you hold a grant for, by absolute path; not your home: to find a "
-               "line in your own files use memory_read with path and find"),
+    "search": ("it searches a code-repository checkout (a worktree), or with none your home by a "
+               "path relative to it, or a folder you hold a grant for by absolute path; for one "
+               "file, memory_read with path and find lists the lines that hold a literal text"),
     "git_read": ("it reads the git history of a code-repository checkout (a worktree), not "
                  "your home, and this seat has none; to read your own files use memory_read"),
     "check": ("it runs the test suites of a code-repository checkout (a worktree), not your "
@@ -250,6 +251,7 @@ LEAN_KEEP = frozenset({("run", "data"), ("request_run", "rerun"), ("memory_read"
     ("tune", "name"),              # picks which parameter `value` sets or resets
     ("skill", "name"),             # the anchor for a rewrite ("writing it again replaces it") and retire
     ("retire_thread", "settled"),  # picks which settled entries leave with the thread; 'all' takes every one named
+    ("search", "names"),           # a closed set (true or absent) that changes what pattern means
     ("say", "answers"),            # closes the turns it names; a misfilled seq closes a question nobody answered
 })
 # Every other optional parameter was REVIEWED and its prose may go: free text the being writes in
@@ -264,7 +266,8 @@ LEAN_DROP_REVIEWED = frozenset({
     ("memory_read", "end_line"), ("memory_read", "start_line"), ("pr_read", "repo"),
     ("pr_read", "last"), ("pr_sync", "message"), ("recall", "query"), ("recall", "top_k"),
     ("recall", "idx"), ("remember", "tags"), ("request_run", "why"), ("retire_thread", "reason"),
-    ("search", "path"), ("search", "n"), ("settle", "question"), ("settle", "answer"),
+    ("search", "path"), ("search", "n"), ("search", "context"), ("search", "skip"),
+    ("settle", "question"), ("settle", "answer"),
     ("settle", "evidence"), ("settle", "why"), ("skill", "query"),
     ("skill", "description"), ("skill", "when"), ("skill", "body"), ("skill", "why"),
     ("tune", "why"),

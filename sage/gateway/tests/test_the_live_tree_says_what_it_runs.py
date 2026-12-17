@@ -131,3 +131,40 @@ def test_the_harness_revision_never_takes_the_index_lock(monkeypatch, tmp_path):
     locking = [c for c in seen if any(v in c for v in ("status", "diff"))]
     assert locking, "expected the revision to run git status/diff"
     assert all(c[1] == "--no-optional-locks" for c in locking), locking
+
+
+def _deployed(tmp_path, sha="0123456789abcdef0123456789abcdef01234567"):
+    """A deploy_code.sh copy: no git, a sage/ tree, and the commit in .deployed-rev."""
+    d = tmp_path / "opt" / sha[:12]
+    (d / "sage" / "gateway").mkdir(parents=True)
+    (d / "sage" / "gateway" / "heartbeat.py").write_text("x = 1\n")
+    (d / ".deployed-rev").write_text(sha + "\n")
+    return d, sha
+
+
+def test_a_deployed_copy_names_its_commit_not_unknown(tmp_path, monkeypatch):
+    """#932: a being running from /opt/sage/current said LIVE TREE UNKNOWN every beat."""
+    d, sha = _deployed(tmp_path)
+    monkeypatch.setattr(H.os, "access", lambda p, mode: False)        # root-owned: the beat cannot write it
+    rev = H.harness_revision(str(d))
+    assert rev["head"] == sha and rev["short"] == sha[:9] and rev["identity"] == sha[:9]
+    assert rev["state"] == "deployed" and rev["branch"] == "deployed copy" and rev["deployed_at"] == str(d.resolve())
+    assert H.harness_alarm(rev) is None
+    assert S.main(["--workspace", str(d)]) == 0
+
+
+def test_a_deployed_copy_the_being_can_write_is_said(tmp_path):
+    d, sha = _deployed(tmp_path)                                       # owned by the test's own uid: writable
+    rev = H.harness_revision(str(d))
+    assert rev["state"] == "deployed-writable"
+    assert H.harness_alarm(rev).startswith("DEPLOYED COPY WRITABLE") and sha[:9] in H.harness_alarm(rev)
+    assert S.main(["--workspace", str(d)]) == 1
+
+
+def test_a_copy_without_a_readable_commit_stays_unknown(tmp_path):
+    for body in ("", "not a sha\n", "0123abc\n"):
+        d, _ = _deployed(tmp_path / body.strip().replace(" ", "_") or tmp_path / "empty")
+        (d / ".deployed-rev").write_text(body)
+        assert H.harness_revision(str(d))["state"] == "unknown", body
+    plain = tmp_path / "plain"; plain.mkdir()
+    assert H.harness_revision(str(plain))["state"] == "unknown"

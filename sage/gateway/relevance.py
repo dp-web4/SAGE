@@ -190,7 +190,8 @@ def earlier_requests_said(found: List[dict], shown: int = 3) -> str:
         if f["answer"] and f["answer_seq"] is not None:
             replies.setdefault(f["answer_seq"], f["answer"])
     ran = sum(1 for a in replies.values() if a.startswith("[request_run] I ran"))
-    declined = sum(1 for a in replies.values() if a.startswith("[request_run] I did not run"))
+    declined = sum(1 for a in replies.values()
+                   if a.startswith(("[request_run] I did not run", "[request_run] The seat did not run")))
     other = len(replies) - ran - declined
     covered = sum(1 for f in found if f["answer"] and f["answer_seq"] is not None)
     waiting = len(found) - covered

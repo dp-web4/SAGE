@@ -4,6 +4,8 @@ sprout-being 10-14..27: 612 of 1,010 requests were about one device, across 86 d
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 from sage.gateway import being_settled as st
 from sage.gateway import conversations as conv
 from sage.gateway import relevance as rv
@@ -327,3 +329,95 @@ def test_what_was_settled_comes_after_nothing_has_run_and_says_it_is_not_output(
     with_ev = [ln for ln in lines.values() if "port 7" in ln]
     assert no_ev and "no evidence given" in no_ev[0], said
     assert not with_ev or "no evidence given" not in with_ev[0], said
+
+
+def test_a_success_settled_about_another_script_is_not_attached():
+    # cbp 2026-12-06 (heartbeat 10:20:31Z, seq 20043/20045): the only entry attached to a request_run of
+    # xor-2d-visualization.py was a success settled about xor-3d-visualization.py ("runs successfully ... png
+    # (140043 bytes)"); the beat wrote a "complete and running" note for the 2D file citing 140043 bytes while
+    # the real run exited 1.
+    d, home = _seat_home()
+    st.settle(home, {"question": "did the test plot (plot-3d.py) run now?",
+                     "answer": "yes, plot-3d.py runs and saves the png (999 bytes)"})
+    for k in range(8):
+        st.settle(home, {"question": f"what colour is test sky number {k}?", "answer": f"shade {k} of blue"})
+    r = _ask(d, home, "plot-2d.py", "run the test plot script after fixing it")
+    assert "999 bytes" not in r.result.get("you_settled", ""), r.result
+
+
+def _match(home, entry, rel):
+    from sage.gateway.hestia_dispatch import HestiaF1aDispatcher as H
+    h = H.__new__(H)
+    h.memory_root = str(home)
+    return h._settled_script_match(entry if isinstance(entry, dict) else {"question": entry}, rel)
+
+
+def test_an_entry_naming_no_script_or_this_one_is_kept(tmp_path):
+    rel = "scratch/plot-2d.py"
+    assert _match(tmp_path, {"question": "does plot-3d.py run?", "answer": "yes"}, rel) == "other"
+    assert _match(tmp_path, {"question": "does scratch/plot-2d.py run?", "answer": "not yet",
+                             "evidence": "plot-3d.py has it right"}, rel) == "same"
+    assert _match(tmp_path, "can I reach /dev/gadget7 directly?", "notes/probe_a.py") == ""
+    assert _match(tmp_path, "is matplotlib.pyplot fixed?", rel) == ""
+
+
+def test_a_file_name_is_not_a_file(tmp_path):
+    """Nova on #964: the folder and the whole name decide, and a bare name decides nothing."""
+    home, rel = tmp_path / "inst", "scratch/plot.py"
+    (home / "scratch").mkdir(parents=True)
+    for said, want in {
+        "scratch/plot.py runs": "same",
+        "./scratch/plot.py runs": "same",
+        f"{home}/scratch/plot.py runs": "same",
+        "(scratch/plot.py): exit 0": "same",
+        "I ran scratch/plot.py.": "same",
+        "scratch/plot.py:45 raises": "same",
+        "sage/instances/yours/scratch/plot.py runs": "other",
+        "plot.py runs": "name_only",
+        "plot.py and other/plot.py": "name_only",
+        "other/plot.py and scratch/plot.py": "same",
+        "other/plot.py runs": "other",
+        "/srv/plot.py runs": "other",
+        "scratch/old/plot.py runs": "other",
+        "plot.py.bak runs": "other",
+        "scratch/plot.py.old runs": "other",
+        "scratch/plot.py~ runs": "other",
+        "my-plot.py runs": "other",
+        "plot.pyc is stale": "",
+    }.items():
+        assert _match(home, said, rel) == want, said
+
+
+def test_a_path_from_a_checkouts_root_is_this_file_only_when_it_is_this_home(tmp_path):
+    home = tmp_path / "repo" / "instances" / "mine"
+    (home / "scratch").mkdir(parents=True)
+    assert _match(home, "instances/mine/scratch/plot.py runs", "scratch/plot.py") == "same"
+    assert _match(home, "instances/yours/scratch/plot.py runs", "scratch/plot.py") == "other"
+    # part of this file's own path: it may be <home>/b/plot.py or this one
+    assert _match(home, "b/plot.py runs", "a/b/plot.py") == "name_only"
+    # two files named with a slash between them are two files
+    assert _match(home, "plot-2d.py/plot-3d.py both run", "scratch/plot-3d.py") == "name_only"
+
+
+def test_a_link_is_matched_by_the_name_it_was_asked_for_under(tmp_path):
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "scratch" / "real.py").write_text("print(1)\n")
+    (tmp_path / "scratch" / "link.py").symlink_to("real.py")
+    assert _match(tmp_path, "scratch/link.py runs", "scratch/link.py") == "same"
+
+
+@pytest.mark.parametrize("said,attached,labelled", [
+    ("notes/plot.py", True, False),
+    ("plot.py", True, True),
+    ("other/plot.py", False, False),
+    ("notes/plot.py.bak", False, False),
+])
+def test_what_the_receipt_says_about_a_same_named_file(said, attached, labelled):
+    d, home = _seat_home()
+    st.settle(home, {"question": f"did the test plot ({said}) run now?", "answer": f"yes, {said} saved 999 bytes"})
+    for k in range(8):
+        st.settle(home, {"question": f"what colour is test sky number {k}?", "answer": f"shade {k} of blue"})
+    r = _ask(d, home, "plot.py", "run the test plot script after fixing it")
+    got = r.result.get("you_settled", "")
+    assert ("999 bytes" in got) == attached, got
+    assert ("without its folder, so it may be about a different file than notes/plot.py" in got) == labelled, got

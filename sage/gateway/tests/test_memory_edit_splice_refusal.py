@@ -115,3 +115,20 @@ def test_the_in_range_path_gets_the_splice_note_too():
     assert not env.ok, env.result
     assert f.read_text() == SRC
     assert "matched part of line 3, starting at column 19" in env.error, env.error
+
+
+def test_the_route_quotes_the_whole_line_not_only_the_tail():
+    """cbp-being 2026-12-01 01:38Z: the only literal in the route was the tail, and the next
+    edit took it as old=, cutting 'e=32, ' out of batch_size=32. The route must hold the line."""
+    d, f = _file()
+    env = _edit(d, old="y_batch = y", new="y_batch = y.reshape(-1, 1)")
+    assert not env.ok
+    assert "old set to the whole of line 4, '        y_batch = y_shuffled[i:i + batch_size]'" in env.error, env.error
+    assert "is not the line" in env.error, env.error
+
+
+def test_the_mid_line_route_quotes_the_whole_line_too():
+    d, f = _file()
+    env = _edit(d, old="X_shuffled[i", new="X_shuffled[i:i+batch_size].reshape(-1, 1)")
+    assert not env.ok
+    assert "the whole of line 3, '        X_batch = X_shuffled[i:i + batch_size]'" in env.error, env.error

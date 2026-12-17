@@ -52,13 +52,16 @@ const location = { port: '8760', hostname: 'sprout' };
 const escapeHtml = s => String(s);
 const convWritable = c => (c.writable_by || []).includes('dp');
 async function loadConversation(id) { loaded.push(id); }
+// #926: with no conversation to open, the chat box is closed and says why.
+const closed = [];
+function closeChatInput(why) { closed.push(why); }
 const BASE = '';
 const RESP = JSON.parse(process.argv[1]);
 async function fetch() { return { ok: RESP.ok, status: RESP.status, json: async () => RESP.body }; }
 """ + _function("loadConversations") + """
 loadConversations().then(() => process.stdout.write(JSON.stringify({
   note: convNote.textContent, refused: convRefused, convId, options: convSelect.options, loaded,
-  classes: [...classes], labels: convSelect.labels, tips })));
+  classes: [...classes], labels: convSelect.labels, tips, closed })));
 """
     r = subprocess.run(["node", "-e", prog, json.dumps(response)], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
@@ -88,6 +91,7 @@ def test_a_refused_list_is_reported_as_refused_not_as_empty():
     # #397: shown AS a refusal (dp over Tailscale saw only a blank dropdown), with the way in.
     assert "refused" in out["classes"] and out["labels"] == ["(not readable from this device)"]
     assert any("ssh -N -L 8760:127.0.0.1:8760" in t for t in out["tips"]), out["tips"]
+    assert out["closed"] == ["Read-only: conversations are not readable from this device."], out["closed"]
 
 
 def test_an_empty_list_says_whose_move_it_is():
@@ -97,7 +101,9 @@ def test_an_empty_list_says_whose_move_it_is():
     assert "No conversations exist for mcnugget-being" in out["note"]
     assert "refused" not in out["classes"], "an answered list is not shown as refused"
     assert "The seat creates them" in out["note"], "empty is a provisioning gap; say who closes it"
-    assert "raw model, not the being" in out["note"], "and what the box below talks to until then"
+    # #926: nothing to send to, so the box is read-only, and the history below is named as the raw model's.
+    assert "nowhere to send to" in out["note"] and "raw model's old history, read-only" in out["note"]
+    assert out["closed"] == ["Read-only: no conversation with mcnugget-being exists yet."], out["closed"]
 
 
 def test_a_populated_list_opens_the_writable_conversation():

@@ -54,11 +54,15 @@ def main(argv=None) -> int:
     if a.json:
         print(json.dumps({"live": rev, "last_beats": beats}, indent=2))
     else:
-        print(harness_alarm(rev) or f"LIVE TREE CLEAN: {rev.get('identity')} on {rev.get('branch')}, "
-                                    f"reachable from {rev.get('main_ref')}")
+        if rev.get("state") == "deployed":
+            print(f"DEPLOYED COPY: {rev.get('identity')} at {rev.get('deployed_at')}, not writable here "
+                  "(deploy_code.sh --verify checks its files against the commit)")
+        else:
+            print(harness_alarm(rev) or f"LIVE TREE CLEAN: {rev.get('identity')} on {rev.get('branch')}, "
+                                        f"reachable from {rev.get('main_ref')}")
         for name, b in beats.items():
             print(f"  {name}: last beat {b['ts']} ran {b['identity']} ({b['state']})")
-    return 0 if rev.get("state") == "clean" else 1
+    return 0 if rev.get("state") in ("clean", "deployed") else 1
 
 
 if __name__ == "__main__":

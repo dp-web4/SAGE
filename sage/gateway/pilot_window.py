@@ -72,7 +72,7 @@ def summarize(lines, *, first_beat, paths, conversation, sequence, count=2):
                     counts["other_receipts"] += 1
                 if eff == "say" and args.get("to") == conversation:
                     counts["say_to_requested_conversation"] += 1
-                    text = args.get("text")
+                    text = args.get("text") if "text" in args else args.get("body")  # say reads body when text is absent
                     counts["say_mentions_fixture"] += isinstance(text, str) and any(p in text for p in paths)
             phases[phase] = {"record": "trace", **counts}
         elapsed = row.get("elapsed_s")

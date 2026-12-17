@@ -225,8 +225,24 @@ def test_an_id_cannot_take_a_question_another_entry_holds(tmp_path):
     _s(tmp_path, question="Is the camera mine?", answer="yes")
     _s(tmp_path, question="what is the sky?", answer="blue")
     ok, msg, _ = _s(tmp_path, id="s2", question="is the camera mine", answer="no")
-    assert not ok and "s1 already holds that question" in msg
+    assert not ok and "s1 holds" in msg
+    # cbp-being 2026-12-14: the refusal named only the other entry, and was read as "already settled"
+    assert "you named s2" in msg and "what is the sky?" in msg and "reopen s2" in msg
     assert [e["question"] for e in st.read(tmp_path)[0]] == ["Is the camera mine?", "what is the sky?"]
+    # the routes it names both work
+    ok, msg, _ = _s(tmp_path, id="s2", question="what is the sky?", answer="grey")
+    assert ok, msg
+    ok, msg, _ = _s(tmp_path, id="s2", reopen="yes")
+    assert ok, msg
+    assert [e["id"] for e in st.read(tmp_path)[0]] == ["s1"]
+
+
+def test_a_question_without_id_that_another_entry_holds_keeps_its_old_refusal(tmp_path):
+    _s(tmp_path, question="Is the camera mine?", answer="yes")
+    _s(tmp_path, question="what is the sky?", answer="blue")
+    # a question-only settle reaches the entry that holds it, so only a collision with a named id is refused
+    ok, msg, _ = _s(tmp_path, question="what is the sky?", answer="grey")
+    assert ok, msg
 
 
 def test_a_case_variant_of_a_verb_owned_file_is_refused_too():
@@ -883,6 +899,43 @@ def test_a_rewording_that_keeps_every_sentence_quotes_nothing(tmp_path):
     assert "No longer in the answer" not in msg, msg     # short sentences are not judged, added ones are not losses
 
 
+def test_a_flipped_negation_is_quoted_as_no_longer_said(tmp_path):
+    # cbp-being 2026-12-14, s1128: "applies no sigmoid" became "applies sigmoid"; every long word stayed.
+    q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
+    _s(tmp_path, question=q, answer="BCEWithLogitsLoss expects raw logits and applies sigmoid internally. BCELoss "
+                                    "expects probability inputs in [0,1] and applies no sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="BCEWithLogitsLoss accepts raw logits and applies sigmoid "
+                    "internally. BCELoss expects probability inputs in [0,1] and applies sigmoid internally.")
+    assert ok and ('No longer in the answer: "BCELoss expects probability inputs in [0,1] and applies no sigmoid '
+                   'internally."') in msg, msg
+    assert "BCEWithLogitsLoss expects raw logits" not in msg.split("No longer")[1], msg   # the kept one is not quoted
+
+
+def test_a_negation_kept_in_other_words_is_not_a_flip(tmp_path):
+    q = "Does BCELoss apply the sigmoid?"
+    _s(tmp_path, question=q, answer="BCELoss does not apply the sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="BCELoss doesn't apply the sigmoid internally, ever.")
+    assert ok and "No longer in the answer" not in msg, msg
+
+
+def test_a_different_question_refusal_spells_the_take_back(tmp_path):
+    _s(tmp_path, question="What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?",
+       answer="BCELoss applies sigmoid internally.")
+    ok, msg, _ = _s(tmp_path, id="s1", question="Does BCELoss apply the sigmoid internally in PyTorch?",
+                    answer="No.")
+    assert not ok and "a new one leaves s1 as it is" in msg and "settle id=s1 reopen='true'" in msg, msg
+
+
+def test_a_long_answer_cut_in_the_receipt_says_it_was_stored_whole(tmp_path):
+    q = "What is the difference between BCEWithLogitsLoss and BCELoss in PyTorch?"
+    long = "BCELoss expects probabilities in [0,1]. " * 8
+    _s(tmp_path, question=q, answer="short first answer here.")
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer=long.strip())
+    assert ok and f"all {len(long.strip())} characters of your answer were stored" in msg, msg
+    ok, msg, _ = _s(tmp_path, id="s1", question=q, answer="A short answer stays whole.")
+    assert ok and "shortened in this receipt" not in msg and "'A short answer stays whole.'" in msg, msg
+
+
 # An account a settled entry names is read from this machine, beside it, every beat.
 
 def _being_home(tmp_path):
@@ -910,6 +963,26 @@ def test_an_account_that_exists_is_said_to_exist(tmp_path):
     _, msg, _ = _s(h, question="Who runs the test seat?", answer=f"the widget account (UID {me.pw_uid})")
     assert f"UID {me.pw_uid} is the account {me.pw_name}" in msg, msg
     assert "65534" not in msg
+
+
+def test_an_own_account_not_made_is_told_it_is_planned_and_what_it_changes(tmp_path):
+    """SAGE #834 S1: beside "no account named <own name> exists", the plan, so the want and the fact stay apart."""
+    h = _being_home(tmp_path)
+    ok, msg, _ = _s(h, question="Do I have an account?", answer="the widget account is mine")
+    assert ok and "no account named widget exists" in msg and st.ACCOUNT_PLANNED in msg, msg
+    assert st.ACCOUNT_PLANNED in st.render(h)
+    for said in ("SAGE #834", "dp's act", "not an edit of the account file", "files you own",
+                 "not give you sudo or root", "still goes through the gate"):
+        assert said in st.ACCOUNT_PLANNED, said
+
+
+def test_the_plan_is_not_said_beside_an_account_that_exists_or_a_uid_alone(tmp_path):
+    import pwd
+    me = pwd.getpwuid(os.getuid())
+    h = _being_home(tmp_path)
+    _, msg, _ = _s(h, question="Who runs the test seat?", answer=f"the seat runs as UID {me.pw_uid}")
+    assert f"UID {me.pw_uid} is the account" in msg and st.ACCOUNT_PLANNED not in msg, msg   # a UID alone
+    assert st.ACCOUNT_PLANNED not in st._account_fact([me.pw_name], [])
 
 
 def test_prose_about_users_names_no_account(tmp_path):
@@ -1031,3 +1104,126 @@ def test_plural_and_id_phrasings_name_each_request():
     assert st._scopes_named("scope_dddddddddddd, Scope eeeeeeeeeeee") == ["scope-dddddddddddd", "scope-eeeeeeeeeeee"]
     assert st._scopes_named("scope-aaaaaaaaaaaa, scope-bbbbbbbbbbbb or ffffffffffff") == \
         ["scope-aaaaaaaaaaaa", "scope-bbbbbbbbbbbb", "scope-ffffffffffff"]
+
+
+# #860: a file many entries name is shown as a line of work, with its count; numbers and scope ids are not.
+def _fill_lamps(h, n):
+    for i in range(n):
+        assert _s(h, question=f"lamp question {i} about the hallway", answer="a")[0]
+
+
+def test_a_full_list_names_a_file_many_questions_name_with_its_count(tmp_path):
+    # The shape of 11-28..29: task notes on one script, differing by line number, closer to nothing.
+    asks = ["What does line 12 of build_widget.py do?", "Why does build_widget.py fail at line 40?",
+            "Which flag does build_widget.py need near line 77?", "Is build_widget.py done at line 90?"]
+    for q in asks:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    for i in range(st.MAX_ENTRIES - len(asks)):
+        assert _s(tmp_path, question=f"distinct topic {i}: {DISTINCT[i]}", answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok and "4 of your 30 entries name build_widget.py" in msg, msg
+    assert "While that work is going on, reopen the notes a later note has superseded" in msg
+    assert "words='build_widget.py' with preview='true'" in msg and "settled= those ids" in msg
+    assert "not being about your current work is no reason to reopen one" in msg
+    assert "no longer needs holding" not in msg
+
+
+def test_entries_sharing_only_a_number_or_a_scope_id_are_not_a_subject(tmp_path):
+    for q in ("Does port 7711 answer on the hallway lamp?", "Why is the kitchen kettle on port 7711?",
+              "Is the garden sprinkler using 7711?", "Was scope-0123456789ab granted for the lamp?",
+              "Who refused scope-0123456789ab for the kettle?", "Does scope-0123456789ab cover the sprinkler?"):
+        assert _s(tmp_path, question=q, answer="a")[0]
+    _fill_lamps(tmp_path, st.MAX_ENTRIES - 6)
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok and "entries name" not in msg and "retire_thread" not in msg, msg
+
+
+def test_the_harness_files_are_not_a_subject():
+    es = [{"id": f"s{i}", "question": f"Is settled_log.jsonl and heartbeats.jsonl right {i}?"} for i in range(5)]
+    assert st._file_subjects(es) == []
+
+
+def test_subjects_sort_by_count_then_name_and_at_most_two_show():
+    es = ([{"id": f"a{i}", "question": "about zeta_tool.py"} for i in range(3)]
+          + [{"id": f"b{i}", "question": "about alpha_tool.py"} for i in range(3)]
+          + [{"id": f"c{i}", "question": "about mid_tool.sh"} for i in range(4)])
+    assert st._file_subjects(es) == [("mid_tool.sh", 4), ("alpha_tool.py", 3)]
+
+
+def test_the_close_groups_come_before_the_subject_when_both_apply(tmp_path):
+    for q in ("Is the widget on widget_probe.py connected here?", "Is the widget on widget_probe.py connected now?",
+              "Which port does widget_probe.py open?"):
+        assert _s(tmp_path, question=q, answer="yes")[0]
+    for i in range(st.MAX_ENTRIES - 3):
+        assert _s(tmp_path, question=f"distinct topic {i}: {DISTINCT[i]}", answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="What colour is the sky at dusk?", answer="b")
+    assert not ok and "settled more than once" in msg and "3 of your 30 entries name widget_probe.py" in msg, msg
+    assert msg.index("settled more than once") < msg.index("entries name widget_probe.py")
+
+
+def test_the_retire_the_subject_note_names_lists_those_entries_in_its_preview(tmp_path):
+    from sage.gateway import being_threads as bt
+    asks = ["What does line 12 of build_widget.py do?", "Why does build_widget.py fail at line 40?",
+            "Is build_widget.py done at line 90?"]
+    for q in asks:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    _fill_lamps(tmp_path, 4)
+    ok, msg, changed = bt.retire_thread(tmp_path, {"words": "build_widget.py", "preview": "true"})
+    assert ok and not changed, msg
+    for i in ("s1", "s2", "s3"):
+        assert f"STAYS (not named in settled=): [{i}]" in msg, msg
+    assert "[s4]" not in msg
+    ok, msg, _ = bt.retire_thread(tmp_path, {"words": "build_widget.py", "settled": "s1,s2,s3",
+                                             "reason": "the widget build is finished"})
+    assert ok and [e["id"] for e in st.read(tmp_path)[0]] == ["s4", "s5", "s6", "s7"], msg
+
+
+def test_a_subject_is_counted_case_blind_and_shown_as_first_written():
+    es = [{"id": f"s{i}", "question": f"Why does {n} fail at line {i}?"}
+          for i, n in enumerate(("Widget_Tool.py", "widget_tool.py", "WIDGET_TOOL.PY"))]
+    assert st._file_subjects(es) == [("Widget_Tool.py", 3)]
+
+
+def test_the_beings_own_journal_and_notes_are_no_subject():
+    es = [{"id": f"s{i}", "question": f"What did I write in {n} at {i}?"}
+          for i, n in enumerate(("journal.md", "journal.md", "journal.md", "notes.md", "notes.md", "notes.md"))]
+    assert st._file_subjects(es) == []
+
+
+def test_the_full_list_says_age_is_no_reason(tmp_path):
+    for q in DISTINCT[:st.MAX_ENTRIES]:
+        assert _s(tmp_path, question=q, answer="a")[0]
+    ok, msg, _ = _s(tmp_path, question="one more", answer="a")
+    assert not ok and "keeps its place however old it is" in msg
+
+
+def test_an_over_cap_field_is_refused_with_a_cut_that_fits_and_the_cut_copied_back_lands(tmp_path):
+    # cbp-being 12-02: settle refused "evidence holds at most 200 characters; this is 239" and the beat sent the
+    # same 239 characters 7 more times; 64 of 134 cap refusals were followed by the same over-cap call
+    ev = ("The run headline names a NameError raised at module level, on a line that uses self outside any "
+          "class body, so the cause is that stray line and not the model instance. The traceback frame above "
+          "it is inside the training loop of the same file.")
+    assert len(ev) > st.EVIDENCE_MAX_CHARS
+    ok, msg, changed = _s(tmp_path, question="why does x.py stop?", answer="a top-level self line", evidence=ev)
+    assert not ok and not changed
+    assert f"this is {len(ev)}, {len(ev) - st.EVIDENCE_MAX_CHARS} too many" in msg and "Send settle again" in msg
+    cut = msg[msg.index("«") + 1:msg.rindex("»")]
+    assert 0.4 * st.EVIDENCE_MAX_CHARS <= len(cut) <= st.EVIDENCE_MAX_CHARS and ev.startswith(cut)
+    assert cut.endswith("model instance.")  # a whole sentence, not a word cut mid-thought
+    # the being copies the cut back with the « » and the sentence's period around it
+    ok, msg, changed = _s(tmp_path, question="why does x.py stop?", answer="a top-level self line",
+                          evidence=f"«{cut}».")
+    assert ok and changed
+    assert st.read(tmp_path)[0][-1]["evidence"] == cut
+
+
+def test_a_cut_without_a_sentence_end_stops_at_a_whole_word():
+    val = "word " * 60
+    cut = st._fitting_cut(val, 200)
+    assert len(cut) <= 200 and cut.endswith("word") and val.startswith(cut)
+    assert st._fitting_cut("x" * 250, 200) == "x" * 200
+
+
+def test_no_cut_is_offered_for_a_long_field():
+    msg = st.cap_refusal("skill", "body", "y. " * 3000, 6000)
+    assert "«" not in msg and "Send skill again with a shorter body." in msg

@@ -276,10 +276,33 @@ def _cut(chunk: str, share: int, keep: str, handle: Optional[str], instance) -> 
                   "handle": (None if handle is None else ("journal.md lines" if handle == "journal" else handle))}
 
 
+CENSUS_QUOTE_CHARS = 160            # run_census.todo_notes quotes an item's first 160 characters
+# what heartbeat.todo_view writes after an item's own text
+_TODO_AFTER = re.compile(r"(?: \(since 20\d\d-\d\d-\d\d \d\d:\d\d UTC\))?"
+                         r"(?: — \d+ open items mention .*; this is the newest of them)?")
+
+
+def _todo_line_for(quote: str, todo: List[str]) -> Optional[int]:
+    """The index of the one todo line this census quote is about, or None when that can't be told (Nova on #838:
+    two long items with the same first 160 characters both put their measurement on the first).
+    A quote under 160 characters is the item's whole text, so its line must hold exactly that text. A longer
+    item's quote is cut, so one matching line is not enough: the todo shows 15 at most and folds items naming
+    one id, so the quoted item may be one it doesn't show. A cut quote counts only when every open item is shown."""
+    lines = [(j, t[6:]) for j, t in enumerate(todo) if t.startswith("- [ ] ")]
+    if len(quote) < CENSUS_QUOTE_CHARS:
+        hits = [j for j, t in lines if t.startswith(quote) and _TODO_AFTER.fullmatch(t[len(quote):])]
+    else:
+        n = re.match(r"## todo\.md: still open \((\d+)\)", todo[0])
+        if not n or int(n.group(1)) != len(lines):
+            return None
+        hits = [j for j, t in lines if t.startswith(quote)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _fold_census(chunks: List[str]) -> Tuple[List[str], int]:
     """The run-box todo block quotes open todo items the todo section already shows. Each quoted item that
     the todo shows gets the measurement beside it there, and leaves the run-box block; whatever the todo
-    doesn't show stays in that block."""
+    doesn't show, or a quote that could be more than one item's, stays in that block (_todo_line_for)."""
     ti = next((i for i, c in enumerate(chunks) if c.startswith("## todo.md")), None)
     ci = next((i for i, c in enumerate(chunks) if c.startswith("## " + CENSUS_TODO)), None)
     if ti is None or ci is None:
@@ -293,8 +316,7 @@ def _fold_census(chunks: List[str]) -> Tuple[List[str], int]:
         m = re.match(r'- "(.*?)": (measured, .*)$', ln)
         hit = None
         if m:
-            q = m.group(1)
-            hit = next((j for j, t in enumerate(todo) if t.startswith("- [ ] ") and t[6:].startswith(q)), None)
+            hit = _todo_line_for(m.group(1), todo)
         if hit is None:
             keep.append(ln)
             continue

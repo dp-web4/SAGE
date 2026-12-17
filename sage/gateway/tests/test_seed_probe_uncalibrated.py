@@ -93,6 +93,15 @@ def test_a_seed_the_server_will_not_hold_is_a_refusal_not_a_ratio():
     assert "exceeds the context length" in p["error"]
 
 
+def test_ollama_040s_wording_of_the_same_refusal_is_a_refusal_too():
+    # verbatim from cbp's ollama 0.40.19, 2026-11-30 (truncate=false, num_ctx 1024, a ~3,000-token prompt)
+    body = (b'{"error":"the prompt is longer than the context length currently available to the model; '
+            b'shorten the prompt, adjust the context length in settings, or use a model with a longer '
+            b'context length"}')
+    p = probe_seed_count(_llm(), _seed(90000), TOOLS, num_ctx=CTX, prior=2.9, post=_Post(refuse=(400, body)))
+    assert p["result"] == "refused_by_server" and "value" not in p and p["http_status"] == 400
+
+
 def test_only_the_context_length_400_is_a_refusal_every_other_status_is_an_http_error():
     # NOVA on #777: a 401/404/429/5xx, or a 400 for another reason, says nothing about the seed's size
     cases = [(400, b'{"error":"invalid tool schema"}'), (401, b'unauthorized'),

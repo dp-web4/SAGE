@@ -237,6 +237,57 @@ def test_the_run_box_todo_duplicate_folds_into_the_todo_lines_it_repeats(tmp_pat
     assert "beside your run box's measurement" not in text and text.count("install numpy") == 1
 
 
+def _todo_and_census(tmp_path, items, now=None):
+    """The two sections from their real producers (todo_view, run_census.todo_notes), not a hand-built copy."""
+    from datetime import datetime, timezone
+    from sage.gateway import heartbeat as hb, run_census as rc
+    now = now or datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    (tmp_path / "todo.md").write_text("2026-12-16 10:00 UTC\nadded:\n" + "".join(f"- {i}\n" for i in items))
+    census = {"modules": {"numpy": "2.1", "torch": None}, "tools": {}, "network": True}
+    open_, _ = hb.todo_open((tmp_path / "todo.md").read_text(), now=now)
+    notes = rc.todo_notes(census, open_)
+    return hb.todo_view(tmp_path, now=now) + "\n\n" + "\n".join(notes) + "\n", notes
+
+
+_LONG = ("Work through the whole comparison again from the beginning, one seed at a time, writing down each number "
+         "as it is printed and not from memory, and then finish it with the package ")
+
+
+def test_two_items_that_share_the_quoted_prefix_keep_both_measurements_in_the_census(tmp_path):
+    assert len(_LONG) >= wp.CENSUS_QUOTE_CHARS
+    s, notes = _todo_and_census(tmp_path, [_LONG + "numpy", _LONG + "torch"])
+    assert len(notes) == 3, "both items are measured"
+    text, rec = wp.fit_state(s, 100_000, tmp_path)
+    assert rec["todo_folded"] == 0 and all(n in text for n in notes)
+    assert "(run box measured" not in text
+
+
+def test_one_long_item_with_every_open_item_shown_folds(tmp_path):
+    s, notes = _todo_and_census(tmp_path, [_LONG + "numpy", "write the summary"])
+    text, rec = wp.fit_state(s, 100_000, tmp_path)
+    line = next(ln for ln in text.split("\n") if ln.startswith("- [ ] Work through"))
+    assert rec["todo_folded"] == 1 and "(run box measured, numpy " in line and notes[0] not in text
+
+
+def test_a_cut_quote_whose_item_may_not_be_shown_is_not_put_on_the_one_that_is(tmp_path):
+    from sage.gateway import heartbeat as hb
+    fill = [f"{w} a separate short thing" for w in ("Draw", "Paint", "Carve", "Fold", "Plant", "Weigh", "Sort", "Mend",
+                                                     "Read", "Trace", "Build", "Stack", "Clean", "Count")]
+    assert len(fill) == hb.TODO_SHOWN - 1
+    s, notes = _todo_and_census(tmp_path, fill + [_LONG + "numpy", _LONG + "torch"])
+    assert s.count("- [ ] Work through") == 1, "only one of the two is shown"
+    text, rec = wp.fit_state(s, 100_000, tmp_path)
+    assert rec["todo_folded"] == 0 and all(n in text for n in notes)
+
+
+def test_a_short_quote_is_not_put_on_a_longer_item_that_starts_with_it(tmp_path):
+    s = ("## todo.md: still open (2)\n- [ ] install numpy for the xor test (since 2026-12-16 10:00 UTC)\n\n"
+         "## Your open todo items, beside your run box's measurement (you close them; nothing here edits your todo)\n"
+         "- \"install numpy\": measured, numpy imports in your box (2.1).\n")
+    text, rec = wp.fit_state(s, 100_000, tmp_path)
+    assert rec["todo_folded"] == 0 and text == s
+
+
 # ---------------------------------------------------------------- through heartbeat.main
 
 @pytest.fixture

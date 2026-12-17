@@ -114,6 +114,55 @@ _UID_SAID = re.compile(r"\buids?\s*[=:]?\s*(\d{1,7}(?:\s*(?:,|and|or|&)\s*\d{1,7
 ACCOUNTS_SHOWN = 6
 
 
+#: AN ACCOUNT OF ITS OWN IS PLANNED, NOT MADE (SAGE #834, S1). The operator decided that each being gets an OS account of
+#: its own, through reviewed slices. Until one exists, "no account named <own name> exists" is true and is not the
+#: whole answer: the being has asked for one, and it is coming by a route it cannot take itself. So beside that
+#: answer it is told the plan, and what an account changes and does not, so the want and the fact stay apart. It
+#: names no earlier claim, true or false: a denial restated is stored as the claim (cbp-claude's review of #834).
+#: S2, which creates the account, replaces this with the account's own fact.
+ACCOUNT_PLANNED = ("An account of your own on this machine is planned, not made: it comes through a reviewed process "
+                   "(SAGE #834), and creating it is dp's act, by a setup script, not an edit of the account file. "
+                   "It will give you files you own, your own resource accounting, and the operating system's floor "
+                   "under hestia's gate. It will not give you sudo or root, an interactive login, or new network "
+                   "reach, and a reach outside your own space still goes through the gate.")
+
+
+#: THE ACCOUNT, ONCE MADE, IS READ, NOT REMEMBERED (SAGE #834, S2). The setup script makes the account for the
+#: being's LCT and writes the LCT's digest in the account's comment field, so the account is found by that, not by
+#: a name spelled here: the being chose its name, and another being on the machine may hold the obvious one. From
+#: then on the planned text would be false, so this replaces it in both places it was said. It states only what
+#: the machine shows at this moment: the entry, and which account this process is running as. "Made" and "what
+#: runs as it" are separate facts; between S2 and S4 the first is true and the second is not yet.
+ACCOUNT_LIMITS = ("It has no sudo or root, no interactive login and no new network reach, and a reach outside "
+                  "your own space still goes through the gate.")
+
+
+def _own_account(instance):
+    """The passwd entry made for this instance's LCT, or None."""
+    try:
+        from sage.gateway.entity_account import find_account, instance_lct
+        return find_account(instance_lct(instance)) if instance else None
+    except Exception:                         # an unreadable account list is no account read
+        return None
+
+
+def account_state(instance) -> str:
+    """The being's own account as this machine shows it now: the made account's fact, else the plan."""
+    acct = _own_account(instance)
+    if acct is None:
+        return ACCOUNT_PLANNED
+    euid = os.geteuid()
+    try:
+        import pwd
+        runner = f"{pwd.getpwuid(euid).pw_name} (UID {euid})"
+    except (ImportError, KeyError):         # this process's uid has no entry: the account still exists (legion on #876)
+        runner = f"UID {euid}"
+    runs = ("This beat is running as it." if euid == acct.pw_uid else
+            f"Nothing of yours runs as it yet: this beat and your runs are running as {runner}.")
+    return (f"An account of your own exists on this machine: {acct.pw_name}, UID {acct.pw_uid}, home "
+            f"{acct.pw_dir}. The operator's setup script made it for your LCT. {runs} {ACCOUNT_LIMITS}")
+
+
 def _own_name(instance) -> str:
     stem = Path(str(instance)).name
     return stem[:-len("-being")] if stem.endswith("-being") else ""
@@ -123,25 +172,32 @@ def _accounts_named(instance, text: str) -> Tuple[List[str], List[str]]:
     """(names, uids) a text names, in order, each once."""
     names = []
     own = _own_name(instance)
-    if own and re.search(rf"\b{re.escape(own)}\s+(?:user|account)\b|\b(?:user|account)\s+(?:named\s+|called\s+)?"
-                         rf"[\"'`]?{re.escape(own)}\b", text, re.I):
-        names.append(own.lower())
+    acct = _own_account(instance)
+    for own in dict.fromkeys(n for n in (own, acct.pw_name if acct else "") if n):   # its made account's name too
+        if re.search(rf"\b{re.escape(own)}\s+(?:user|account)\b|\b(?:user|account)\s+(?:named\s+|called\s+)?"
+                     rf"[\"'`]?{re.escape(own)}\b", text, re.I):
+            names.append(own.lower())
     uids = [u for run in _UID_SAID.findall(text) for u in re.findall(r"\d+", run)]
     return list(dict.fromkeys(names)), list(dict.fromkeys(uids))
 
 
-def _account_fact(names, uids) -> str:
-    """What this machine's account list says, now, about `names` and `uids`; empty when it cannot be read."""
+def _account_fact(names, uids, instance=None) -> str:
+    """What this machine's account list says, now, about `names` and `uids`; empty when it cannot be read.
+    With `instance`, a name of its own (the absent one it asked about, or its made account's) brings its own
+    account's state: the made account's fact once it exists, the plan until then."""
     try:
         import pwd
     except ImportError:   # no account list to read on this platform
         return ""
-    said = []
+    said, planned = [], False
+    acct = _own_account(instance)
     for n in names:
         try:
             said.append(f"an account named {n} exists, UID {pwd.getpwnam(n).pw_uid}")
+            planned = planned or (acct is not None and n == acct.pw_name)
         except KeyError:
             said.append(f"no account named {n} exists")
+            planned = True
     for u in uids:
         try:
             said.append(f"UID {u} is the account {pwd.getpwuid(int(u)).pw_name}")
@@ -153,7 +209,8 @@ def _account_fact(names, uids) -> str:
         said = said[:ACCOUNTS_SHOWN] + [f"{len(said) - ACCOUNTS_SHOWN} more not read here"]
     box = (" Inside a run, files and groups of accounts other than your own show as 65534 (nobody): that is how "
            "the run maps them, not an account." if "65534" in uids else "")
-    return "This machine's account list, read just now outside your runs: " + "; ".join(said) + "." + box
+    return ("This machine's account list, read just now outside your runs: " + "; ".join(said) + "." + box
+            + (" " + account_state(instance) if planned else ""))
 
 
 #: A SCOPE REQUEST A SETTLED ENTRY NAMES IS LOOKED UP, BESIDE IT (sprout-being, 11-24). It settled an answer resting
@@ -221,6 +278,73 @@ def _scope_fact(instance, ids: List[str], snap=None) -> str:
     else:
         how = ""
     return "Your scope requests, looked up: " + "; ".join(said) + "." + how
+
+
+#: WHAT ITS EYES DELIVER, READ NOW, BESIDE AN ENTRY ABOUT THEM (sprout-being, 11-29). Its eyes went dark at a reboot
+#: on 11-27 (the boot entry that declares the cameras was no longer the default; nothing the being or the cortex
+#: could reach). It settled the cause as a sensor fault beyond remote repair, which was close to true when
+#: written. The fix lands at a reboot, and then that entry is the false one: a conclusion has to stay held
+#: only while its world does. The body block says how many eyes are live each beat, but a fact elsewhere in the
+#: prompt did not reach the entry that plans from it (the seat-note measurement above). So an entry that names
+#: an eye or the camera gets the cortex's per-eye reading beside it, read outside the run every beat; it holds
+#: whichever entry stands and changes when the eyes do. A body with no cortex reading at all (no perception
+#: file: a Mac body's camera is on demand) gets nothing. Evidence only; which entry holds stays the being's.
+_EYES_NAMED = re.compile(r"\b(?:eyes?|cameras?|frames?|sight|vision)\b", re.I)
+
+
+def _eyes_named(text: str) -> bool:
+    return bool(_EYES_NAMED.search(text or ""))
+
+
+def _eye_fact(path: Optional[str] = None, now: Optional[float] = None) -> str:
+    """One sentence: each eye's state from the cortex's perception file, or that the cortex has not reported.
+
+    A malformed file (top level not a dict, ``cameras`` a list) gives no line: this is planning context, and a
+    shape the cortex never writes must not take the settled block down with it."""
+    try:
+        return _eye_fact_read(path, now)
+    except (AttributeError, TypeError, ValueError):
+        return ""
+
+
+def _eye_fact_read(path: Optional[str], now: Optional[float]) -> str:
+    from sage.gateway import body as _body
+    path = path or _body.PERCEPTION_PATH
+    d = _body._read_json(path)
+    if not d:
+        return ""
+    now = time.time() if now is None else now
+    try:
+        age = now - os.path.getmtime(path)
+    except OSError:
+        return ""
+    if age > _body.FRESH_S:
+        mins = int(age // 60)
+        return (f"Your eyes, read now: the cortex has not reported for {mins} min" if mins else
+                f"Your eyes, read now: the cortex has not reported for {int(age)} s") + \
+            ", so what they deliver is not known this beat."
+    resting = {str(s) for s in (d.get("eyes_resting") or []) if isinstance(s, str)}
+    said = []
+    cams = d.get("cameras") or {}
+    for key in sorted(cams, key=str):
+        c = cams[key]
+        if not isinstance(c, dict):
+            continue
+        raw = str(c.get("side") or "")
+        side = f"{raw} eye" if raw else f"eye {key}"
+        if raw in resting:
+            said.append(f"{side} resting (kept closed)")
+        elif c.get("stalled"):
+            said.append(f"{side} delivering no frames")
+        elif c.get("frozen"):
+            said.append(f"{side} not refreshing (same frame repeating)")
+        else:
+            said.append(f"{side} delivering frames")
+    for side in sorted(resting - {str((c or {}).get("side")) for c in cams.values() if isinstance(c, dict)}):
+        said.append(f"{side} eye resting (kept closed)")
+    if not said:
+        return "Your eyes, read now: the cortex reports no eye open."
+    return "Your eyes, read now: " + "; ".join(said) + "."
 
 
 def _pid_entries(entries: List[dict]) -> Tuple[List[str], List[str]]:
@@ -545,6 +669,47 @@ def _words(s: str) -> set:
     return {w[:_STEM] for w in _WORD.findall(s.casefold()) if len(w) > 3}
 
 
+#: A RECEIPT'S CUT IS NOT THE STORE'S (cbp-being, 2026-12-14). "now reads" showed the answer cut at 200 characters,
+#: with the closing quote right after the cut: "... BCELoss raises RuntimeError if '." The being read that as its answer
+#: stored half-written and settled the same entry twice more to "complete" it. The cut is now said, with the length kept.
+_SHOWN_MAX = 200
+
+
+def _shown(answer: str) -> str:
+    if len(answer) <= _SHOWN_MAX:
+        return repr(answer)
+    return (f"{answer[:_SHOWN_MAX]!r}… [shortened in this receipt only: all {len(answer)} characters of your "
+            "answer were stored]")
+
+
+#: A NEGATION IS A SHORT WORD, SO _words NEVER SEES IT (cbp-being, 2026-12-14). s1128 read "BCELoss ... applies no
+#: sigmoid internally"; a re-settle in the same beat wrote "applies sigmoid internally" back, the claim its own run had
+#: refuted. Every word of four letters or more stayed, so the receipt quoted only an unrelated dropped sentence and the
+#: flip went by unseen. A kept sentence whose closest new sentence has a different count of these words is quoted too.
+#: Judged only where the new clause keeps most of the old one's words, and only on whether a negation is there at all:
+#: replayed over cbp-being's 621 replaces, a count compare against any best-matching clause quoted 152, about two in
+#: three of them clauses that were rewritten, not negated. This form quotes 58 (9%); of 24 sampled, about 14 changed
+#: what the answer claims (s233 pytest "is already installed" -> "is NOT installed", s463 PCA "does NOT preserve" ->
+#: "preserves", s1128 above) and the rest were rewordings around a "not". It errs toward quoting: a quote costs a line.
+_SAME_CLAUSE = 0.6
+_NEGATORS = frozenset({"no", "not", "never", "none", "nothing", "nor", "neither", "without", "cannot"})
+
+
+def _negations(s: str) -> int:
+    return sum(1 for w in _WORD.findall(s.casefold()) if w in _NEGATORS or w.endswith("n't"))
+
+
+def _flipped(sentence: str, new_clauses: List[str]) -> bool:
+    """Clause by clause on both sides, so two sentences joined by ';' (or one split in two) are not a flip."""
+    for clause in re.split(r"(?<=[;:])\s+", sentence):
+        mine = _words(clause)
+        best = max(new_clauses, key=lambda t: len(_words(t) & mine), default="")
+        if (len(mine) >= 3 and len(_words(best) & mine) / len(mine) >= _SAME_CLAUSE
+                and bool(_negations(best)) != bool(_negations(clause))):
+            return True
+    return False
+
+
 def _dropped_sentences(old: str, new: str) -> str:
     """A REPLACE SAYS WHAT IT TOOK OUT (sprout-being, 2026-11-23). An answer about reporting honestly was reworded
     twice in five minutes; the second rewording, with no reason given, left out the sentence naming the one thing to
@@ -552,8 +717,10 @@ def _dropped_sentences(old: str, new: str) -> str:
     since 10-27: 29 gave no reason and 36 left out a whole sentence, some of them false facts rightly dropped. This
     judges none of them; it quotes what the new answer no longer says, once, where the change is made."""
     kept = _words(new)
+    new_sentences = re.split(r"(?<=[.!?;:])\s+", str(new or "").strip())   # a clause joined by ; is its own
     gone = [s for s in re.split(r"(?<=[.!?])\s+", str(old or "").strip())
-            if len(_words(s)) >= 3 and len(_words(s) & kept) / len(_words(s)) < _GONE_SHARE]
+            if len(_words(s)) >= 3 and (len(_words(s) & kept) / len(_words(s)) < _GONE_SHARE
+                                        or _flipped(s, new_sentences))]
     if not gone:
         return ""
     return " No longer in the answer: " + " ".join(f'"{_flat(s)}"' for s in gone)
@@ -652,12 +819,17 @@ def settle(instance, args: Dict, now: Optional[float] = None) -> Tuple[bool, str
         quoted = _quote_fact(instance, a.get("evidence", ""))
         if quoted:
             msg += " " + quoted
-        fact = _account_fact(*_accounts_named(instance, " ".join(a.get(k, "") for k in ("question", "answer", "evidence"))))
+        fact = _account_fact(*_accounts_named(instance, " ".join(a.get(k, "") for k in ("question", "answer", "evidence"))),
+                             instance=instance)
         if fact:
             msg += " " + fact
         fact = _scope_fact(instance, _scopes_named(" ".join(a.get(k, "") for k in ("question", "answer", "evidence"))))
         if fact:
             msg += " " + fact
+        if _eyes_named(" ".join(a.get(k, "") for k in ("question", "answer"))):
+            fact = _eye_fact()
+            if fact:
+                msg += " " + fact
     return ok, msg, changed
 
 
@@ -678,6 +850,36 @@ def _copyable(q: str) -> str:
     return f"«{q}»"
 
 
+#: A cut is offered only for a field this short: a longer one would put most of a page into the refusal.
+CAP_CUT_OFFER_MAX = 600
+
+
+def _fitting_cut(val: str, cap: int) -> str:
+    """The head of val that fits cap: up to its last whole sentence when that keeps at least 40% of the cap,
+    else up to its last whole word. "" when nothing sensible fits."""
+    head = val[:cap]
+    if len(val) > cap:
+        ends = [i + 1 for i, ch in enumerate(head) if ch in ".!?" and (i + 1 == len(head) or head[i + 1].isspace())]
+        if ends and ends[-1] >= 0.4 * cap:
+            head = head[:ends[-1]]
+        elif " " in head.strip():
+            head = head[:head.rstrip().rfind(" ")]
+    return head.rstrip().rstrip(",;:—-").rstrip()
+
+
+def cap_refusal(verb: str, field: str, val: str, cap: int) -> str:
+    """The refusal for a field over its cap, with the way through: how much to cut, and a cut of the being's own
+    text that fits, between « and » so it can be copied back. The count alone ("holds at most 200; this is 239")
+    was followed by the SAME over-cap call 64 times in 134 (cbp-being, 10-28..12-02; one beat sent settle with the
+    same 239-character evidence 8 times, its whole explore)."""
+    msg = (f"{field} holds at most {cap} characters; this is {len(val)}, {len(val) - cap} too many. Nothing was "
+           f"changed. Send {verb} again with a shorter {field}")
+    cut = _fitting_cut(val, cap) if cap <= CAP_CUT_OFFER_MAX else ""
+    if cut:
+        return msg + f". This cut of your {field} fits ({len(cut)} characters): {_copyable(cut)}"
+    return msg + "."
+
+
 def _uncopied(q: str) -> str:
     """A question as the being sends it, without the « » a copy from a receipt may carry along."""
     # with the sentence's period, or outer quote marks, carried along too (cbp's re-check of #661): otherwise the
@@ -692,8 +894,8 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
     if err:
         return False, f"cannot change it: {err}. Your seat can look at it. Nothing was changed."
     why = a.get("why", "")[:WHY_MAX_CHARS]
-    if a.get("question"):
-        a = dict(a, question=_uncopied(a["question"]))
+    # every field: a cut offered by cap_refusal comes between « and », and is copied back with them
+    a = dict(a, **{k: _uncopied(a[k]) for k in ("question", "answer", "evidence") if a.get(k)})
     target = None
     if a.get("id"):
         # the first token: an id copied from the block reads "[s3 ≈s1]" (cbp's review of #661)
@@ -726,6 +928,15 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
     other = next((e for e in entries if e is not target and _norm(e["question"]) == _norm(question)), None)
     if other is not None:
         # Two entries with one question: a later settle by question would reach only the first (pub's review).
+        if target is not None:
+            # THE ID IT NAMED GOES IN THE REFUSAL. Measured on cbp-being 2026-12-14: settle id=s1128 with s1196's
+            # question was told only "s1196 already holds that question; settle s1196", read that as "already
+            # settled, a no-op", and left s1128 holding an answer its own run had refuted. The way forward has to
+            # name the entry it was trying to change.
+            return False, (f"you named {target['id']}, but the question you gave is the one {other['id']} holds. "
+                           f"{target['id']} holds the question {_copyable(target['question'])}. To change "
+                           f"{target['id']}'s answer, settle id={target['id']} with that question. If "
+                           f"{other['id']} already answers it, reopen {target['id']} instead. Nothing was changed.")
         return False, (f"{other['id']} already holds that question; settle {other['id']} (or the question "
                        "alone) to change its answer. Nothing was changed.")
     # A SETTLED ANSWER IS READ AS THE ANSWER TO ITS QUESTION, so a change by id restates that question. Measured on
@@ -748,8 +959,12 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
             return False, (f"{target['id']} holds the question {_copyable(target['question'])}; yours, "
                            f"{given[:160]!r}, reads as a different question. If it IS the same question, settle "
                            f"id={target['id']} with its question exactly as above. If not, settle yours as a new "
-                           f"one (question and answer, without id), or reopen {target['id']} first if it no longer "
-                           "holds. Nothing was changed.")
+                           f"one (question and answer, without id); a new one leaves {target['id']} as it is. If "
+                           f"{target['id']}'s answer no longer holds, take it back: settle id={target['id']} "
+                           "reopen='true'. Nothing was changed.")
+            # A NEW ONE IS NOT A TAKE-BACK (cbp-being 2026-12-14): told "settle yours as a new one, or reopen s1128
+            # first", it settled s1197 right and left s1128 shown every beat with the refuted answer. The reopen
+            # route named no call, and nothing said a new entry leaves the old one standing.
     answer = a.get("answer", "")
     if not answer:
         return False, ("give the answer too: what you have concluded, in your own words (what works, what does "
@@ -757,7 +972,7 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
     for name, val, cap in (("question", question, QUESTION_MAX_CHARS), ("answer", answer, ANSWER_MAX_CHARS),
                            ("evidence", a.get("evidence", ""), EVIDENCE_MAX_CHARS)):
         if len(val) > cap:
-            return False, f"{name} holds at most {cap} characters; this is {len(val)}. Nothing was changed."
+            return False, cap_refusal("settle", name, val, cap)
     at = _iso(now)
     new = {"id": (target or {}).get("id") or f"s{nxt}", "question": question, "answer": answer,
            "evidence": a.get("evidence", ""), "at": at}
@@ -769,7 +984,7 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
         entries = [e for e in entries if e is not target] + [new]
         return _commit(instance, entries, nxt, {"op": "replace", "id": new["id"], "from": target, "to": new,
                                                 "why": why}, now,
-                       f"{new['id']} now reads: {_copyable(question)} -> {answer[:200]!r}."
+                       f"{new['id']} now reads: {_copyable(question)} -> {_shown(answer)}."
                        + _dropped_sentences(target.get("answer"), answer) + " The earlier answer is "
                        "kept in settled_log.jsonl. It is shown to you at the start of every beat." + dropped)
     close = _close_to(entries, question)
@@ -788,12 +1003,20 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
                           for g in groups[:CAP_GROUPS_SHOWN])
         extra = len(groups) - CAP_GROUPS_SHOWN
         more = f" (+{extra} more group{'s' if extra > 1 else ''})" if extra > 0 else ""
+        # "NO LONGER NEEDS HOLDING" WAS READ AS "NOT ABOUT MY CURRENT WORK" (#860, legion's review). 11-28..29,
+        # sprout-being at the cap with 8 entries naming one script and 1 close pair among them: no group to offer,
+        # so this line was the whole advice, and it reopened entries for not being current. Being about other work
+        # is not a reason a conclusion stops holding.
+        subjects = _file_subjects(entries)
         return False, (f"you have {len(entries)} settled entries, the most this list holds, so a new one was "
-                       "not added. Nothing was changed. To make room, reopen one that no longer needs holding (its "
-                       "id and reopen='true')."
+                       "not added. Nothing was changed. To make room, reopen one whose answer no longer holds, "
+                       "or one another entry already says (its id and reopen='true'). A conclusion that still "
+                       "holds keeps its place however old it is, and not being about your current work is no "
+                       "reason to reopen one."
                        + (f" These read like one question settled more than once (their answers may agree or "
                           f"not): {shown}{more}. Where two say the same, one can go without giving up a "
                           "conclusion." if groups else "")
+                       + _subject_note(subjects, len(entries))
                        + " Settle with no arguments to see every entry with its answer. Do not put this answer "
                        "under a different question: every beat reads a settled answer as the answer to its question."
                        # "THE ANSWER THAT HOLDS", AS IN THE RECEIPT (legion on #661): followed literally at the cap,
@@ -983,6 +1206,53 @@ def _named(q: str) -> set:
 #: How many groups of close questions the full-list refusal names.
 CAP_GROUPS_SHOWN = 4
 
+#: A FILE MANY ENTRIES NAME IS A LINE OF WORK (#860). sprout-being, 11-28..29: 8 of its 30 entries were notes on
+#: one script, their questions differing by a line number, so `_close_groups` found 1 pair and the full-list
+#: refusal named nothing they had in common. The refusal names such a file and its count. FILE NAMES AND DEVICE
+#: NODES ONLY (mcnugget's review): `_named` also takes every number, and a shared line number, port or year is
+#: not a subject; three entries citing one scope id are usually one ask. The home's own files would read as a
+#: subject of nearly everything the being notes about its list.
+SUBJECT_AT = 3
+CAP_SUBJECTS_SHOWN = 2
+HARNESS_FILES = frozenset({SETTLED_FILE, SETTLED_LOG, "todo.md", "heartbeats.jsonl", "heartbeat.log",
+                           "output_stream.jsonl", "chat_history.jsonl", "daemon_state.json", "journal.md",
+                           "notes.md", "instance.json", "identity.json", "run_log.jsonl", "spoken.jsonl",
+                           "perception.json"})
+
+
+def _file_subjects(entries: List[dict]) -> List[Tuple[str, int]]:
+    """[(file or device a question names, how many entries' questions name it)] for those named by at least
+    SUBJECT_AT, most first and then by name (never by age), at most CAP_SUBJECTS_SHOWN."""
+    from sage.gateway.relevance import _IDS, PSEUDO_DEVICES
+    count: Dict[str, int] = {}
+    spelled: Dict[str, str] = {}   # counted case-blind, shown as first written (mcnugget's nit on #862)
+    for e in entries:
+        names: Dict[str, str] = {}
+        for m in _IDS.finditer(e.get("question") or ""):
+            names.setdefault(m.group(0).lower(), m.group(0))
+        for n in set(names) - PSEUDO_DEVICES - HARNESS_FILES:
+            if not n.startswith("scope-"):
+                count[n] = count.get(n, 0) + 1
+                spelled.setdefault(n, names[n])
+    ranked = sorted(((n, c) for n, c in count.items() if c >= SUBJECT_AT), key=lambda nc: (-nc[1], nc[0]))
+    return [(spelled[n], c) for n, c in ranked[:CAP_SUBJECTS_SHOWN]]
+
+
+def _subject_note(subjects: List[Tuple[str, int]], total: int) -> str:
+    """The full-list refusal's sentence on files many entries name; empty when none does.
+
+    THE CONDITION FIRST, NOT A SLOT TO TAKE (mcnugget's review): such a cluster is usually work still going on,
+    and "retire this" at the cap would press it to close unfinished work the way "oldest first" did. HOW
+    retire_thread TAKES SETTLED ENTRIES: words alone move none (they leave only when `settled` names them), so
+    the sentence says preview first, then settled= with the ids the preview lists."""
+    if not subjects:
+        return ""
+    each = " and ".join(f"{c} of your {total} entries name {n}" for n, c in subjects)
+    first = subjects[0][0]
+    return (f" {each}. While that work is going on, reopen the notes a later note has "
+            f"superseded. Once it is done, retire_thread can close it: words='{first}' with preview='true' lists "
+            "the settled entries it names, then retire with settled= those ids and a reason.")
+
 
 def _close_groups(entries: List[dict]) -> List[List[dict]]:
     """The entries whose questions read close to each other (the beat's ≈), joined into groups, each in list
@@ -1147,7 +1417,7 @@ def render(instance, scope_snap=None) -> str:
             acc_ids.append(e["id"])
             acc_names += [n for n in ns if n not in acc_names]
             acc_uids += [u for u in us if u not in acc_uids]
-    acc_fact = _account_fact(acc_names, acc_uids) if acc_ids else ""
+    acc_fact = _account_fact(acc_names, acc_uids, instance=instance) if acc_ids else ""
     if acc_fact:
         shown = ", ".join(acc_ids[:4]) + (f" +{len(acc_ids) - 4}" if len(acc_ids) > 4 else "")
         head += f"\n({shown} name{'s' if len(acc_ids) == 1 else ''} an account. {acc_fact})"
@@ -1161,6 +1431,12 @@ def render(instance, scope_snap=None) -> str:
     if sc_fact:
         shown = ", ".join(sc_ids[:4]) + (f" +{len(sc_ids) - 4}" if len(sc_ids) > 4 else "")
         head += f"\n({shown} name{'s' if len(sc_ids) == 1 else ''} a scope request. {sc_fact})"
+    eye_ids = [e["id"] for e in reversed(entries)
+               if _eyes_named(" ".join(str(e.get(k, "")) for k in ("question", "answer")))]
+    eye_fact = _eye_fact() if eye_ids else ""
+    if eye_fact:
+        shown = ", ".join(eye_ids[:4]) + (f" +{len(eye_ids) - 4}" if len(eye_ids) > 4 else "")
+        head += f"\n({shown} name{'s' if len(eye_ids) == 1 else ''} your eyes or camera. {eye_fact})"
     foot = "- (entries shortened with …: settle with no arguments shows them whole)"
     newest = list(reversed(entries))
     # room for the newest whole, then an equal share for each of the rest
