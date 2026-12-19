@@ -51,6 +51,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -296,14 +297,18 @@ def premove_rows(lay: dict, old: str, rows: List[dict], again=None) -> List[dict
     out = []
     sock = er_socket(lay)
     for r in rows:
-        if r["what"] == eu.SEAT_RUNNER_ROW and not os.path.lexists(sock):
+        if r["what"] == eu.SEAT_RUNNER_ROW and not os.path.lexists(sock) and "for uid " in str(r["where"]):
             # THE RUNNER IS ONE OF THE UNITS THE CUTOVER STARTS, so before it there is nothing to connect to. What can
-            # be known now is whether the seat's account reaches the socket's directory through the being's group.
-            seat = int(str(r["where"]).split("for uid ")[1].split(",")[0]) if "for uid " in str(r["where"]) else None
-            ok, why = (ea.can_reach(os.path.dirname(sock), seat, {lay["uid"]}, os.X_OK)
-                       if seat is not None else (False, "no seat uid named"))
-            out.append({**r, "ok": ok, "why": (why or f"not running before the cutover starts it; the seat reaches "
-                                                     f"{os.path.dirname(sock)}; check `ss -xl` after the cutover")})
+            # be known now is only a prerequisite: whether the seat's account reaches the socket's directory through
+            # the being's group. That is not the runner answering, so the row is marked deferred and asked again,
+            # as the row asks it, once the units are started (post_start; NOVA on #996). A row with no seat uid
+            # is left as readiness answered it, and refuses as before.
+            seat = int(str(r["where"]).split("for uid ")[1].split(",")[0])
+            ok, why = ea.can_reach(os.path.dirname(sock), seat, {lay["uid"]}, os.X_OK)
+            out.append({**r, "ok": ok, "deferred": ok,
+                        "why": why or (f"deferred: not running before the cutover starts it. The seat reaches "
+                                       f"{os.path.dirname(sock)}; whether the runner accepts a connection is asked "
+                                       f"after the units start")})
             continue
         if r["what"] in fresh:
             n = dict(fresh[r["what"]])
@@ -313,6 +318,24 @@ def premove_rows(lay: dict, old: str, rows: List[dict], again=None) -> List[dict
         else:
             out.append(r)
     return out
+
+
+def post_start(lay: dict, rows: List[dict], again=None, tries: int = 10, pause: float = 1.0,
+               sleep: Optional[Callable[[float], None]] = None) -> List[str]:
+    """Ask each deferred row again once the units are started, as readiness asks it, a few times while the
+    runner comes up. Empty means every deferred row is answered ok now; otherwise what is still not, and why."""
+    wanted = sorted({r["where"] for r in rows if r.get("deferred")})
+    again, sleep = again or eu.seat_run_rows, sleep or time.sleep
+    left = []
+    for i in range(tries if wanted else 0):
+        now = {r["where"]: r for r in again(lay) if r["what"] == eu.SEAT_RUNNER_ROW}
+        left = [f"{eu.SEAT_RUNNER_ROW} at {w}: {(now.get(w) or {}).get('why') or 'not answered'}"
+                for w in wanted if not (now.get(w) or {}).get("ok")]
+        if not left:
+            break
+        if i + 1 < tries:
+            sleep(pause)
+    return left
 
 
 def refusals(lay: dict, old: str, rows: List[dict], beat_state: str, grant: dict, record_ack: bool,
@@ -474,8 +497,8 @@ def main(argv=None) -> int:
             print(f"  hestia would move: {m.get('from')} -> {m.get('to')}")
         if grant.get("probe") == "":
             print(f"  not checked whether hestia can see inside {lay['home']}: no directory in it to ask about yet")
-    why = refusals(lay, old, [] if a.undo else premove_rows(lay, old, eu.readiness(lay)), _beat_state(a.operator, a.beat_unit),
-                   grant, a.record_still_in_home, undo=a.undo)
+    rows = [] if a.undo else premove_rows(lay, old, eu.readiness(lay))
+    why = refusals(lay, old, rows, _beat_state(a.operator, a.beat_unit), grant, a.record_still_in_home, undo=a.undo)
     order = list(reversed(todo)) if a.undo else todo
     key = "undo" if a.undo else "do"
     print(("Putting the being back:" if a.undo else f"Moving {a.member} onto its account {lay['name']}:"))
@@ -492,6 +515,9 @@ def main(argv=None) -> int:
         for w in why:
             print(f" - {w}")
         return 1
+    deferred = [r for r in rows if r.get("deferred")]
+    for r in deferred:
+        print(f"\nDeferred until the units start, and asked then: {r['what']} at {r['where']}")
     if not a.apply:
         print("\nAll checks pass. Dry run: nothing changed. Add --apply (as root).")
         return 0
@@ -505,6 +531,16 @@ def main(argv=None) -> int:
         print(f"\nStopped at '{failed}'. It and the steps before it were put back; read the lines above before "
               f"trying again. The unit files written under {lay['unit_dir']} were left in place; nothing starts them.")
         return 1
+    left = [] if a.undo else post_start(lay, rows)
+    if left:
+        # THE MOVE IS DONE BUT NOT WITNESSED READY. Nothing is put back on its own: the files and grant are moved
+        # and the units started, and whether to fix the runner or --undo is the operator's call.
+        print(f"\nINCOMPLETE: {a.member} is moved onto {lay['name']} and its units are started, but a row deferred "
+              f"to after the start still does not answer:")
+        for w in left:
+            print(f" - {w}")
+        print(f"Check: systemctl --user -M {lay['name']}@ status sage-seat-runner.service ; or put it back with --undo")
+        return 3
     print("\nThe being is back under the operator's units." if a.undo else
           f"\n{a.member} is running as {lay['name']}. Check: systemctl --user -M {lay['name']}@ list-units ; ps -u {lay['name']}"
           f"\nA waker of {a.operator}'s that was already running (the presence feeder) knocks only after a restart; "
