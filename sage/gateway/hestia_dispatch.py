@@ -1870,6 +1870,19 @@ class HestiaF1aDispatcher:
             return f"not asked: {type(e).__name__}: {e}"[:200]
         return out["summary"] if out else None
 
+    def _git_manager_fetch_shadow(self, ref: str, verb: str) -> Optional[str]:
+        """The same, for a FETCH: what the manager's `checkout` would answer for `ref`, asked before
+        the fetch runs (afterwards the worktree holds the head and the answer is always up to date).
+        Advisory: nothing is taken from the manager and the fetch still goes to origin."""
+        try:
+            from sage.gateway import git_manager_shadow
+            out = git_manager_shadow.ask_checkout(self.worktree, ref, verb,
+                                                  memory_root=getattr(self, "memory_root", None),
+                                                  env=_worktree_env())
+        except Exception as e:  # a shadow must never be the reason a verb failed
+            return f"not asked: {type(e).__name__}: {e}"[:200]
+        return out["summary"] if out else None
+
     def _do_git_restore(self, intent: BeingIntent) -> ResultEnvelope:
         """Put one file back to a committed state. Same composed shape as check/git_read:
         the being names a rev and a path, the SEAT builds the command, the law judges that
@@ -2182,7 +2195,7 @@ class HestiaF1aDispatcher:
         shadow: dict = {}   # the manager's advisory answer, when one was asked (M2)
 
         def with_shadow(result: dict) -> dict:
-            return {**result, "git_manager": shadow["git_manager"]} if shadow.get("git_manager") else result
+            return {**result, **{k: v for k, v in shadow.items() if v}}
 
         if op == "abort":
             r = subprocess.run(shlex.split(cmd), cwd=self.worktree, env=_worktree_env(),
@@ -2215,6 +2228,7 @@ class HestiaF1aDispatcher:
 
         # op == start
         base = proposal_base(self.worktree, self._git_ctx())
+        shadow["git_manager_fetch"] = self._git_manager_fetch_shadow(base, "pr_sync")   # before the fetch
         f = git("fetch", "-q", "origin", base, timeout=300)
         if f.returncode != 0:
             outcome(False, "fetch")
@@ -2222,22 +2236,22 @@ class HestiaF1aDispatcher:
                                   error=f"pr_sync: could not fetch origin/{base}: {f.stderr[:300]}")
         if git("merge-base", "--is-ancestor", f"origin/{base}", "HEAD").returncode == 0:
             outcome(True)
-            return ResultEnvelope(ok=True, witness_id=action_id, result={
+            return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
                 "state": "up_to_date", "branch": branch, "base": base,
-                "note": f"your branch already contains origin/{base}; nothing to merge"})
+                "note": f"your branch already contains origin/{base}; nothing to merge"}))
         r = subprocess.run(shlex.split(cmd), cwd=self.worktree, env=_worktree_env(),
                            text=True, capture_output=True, timeout=300)
         conflicted = unmerged()
         if r.returncode != 0 and conflicted:
             found = markers(conflicted)
             outcome(True)
-            return ResultEnvelope(ok=True, witness_id=action_id, result={
+            return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
                 "headline": (f"CONFLICTED: merging origin/{base} into {branch} stopped in "
                              f"{len(conflicted)} file(s): {', '.join(conflicted)}. Nothing is "
                              f"committed or pushed. Resolve each <<<<<<< block, then pr_sync "
                              f"op='continue'; or pr_sync op='abort'."),
                 "state": "conflicted", "branch": branch, "base": base,
-                "files": [{"path": p, "marker_lines": found.get(p, [])} for p in conflicted]})
+                "files": [{"path": p, "marker_lines": found.get(p, [])} for p in conflicted]}))
         if r.returncode != 0:
             git("merge", "--abort")
             outcome(False, (r.stderr or r.stdout)[:200])
@@ -2322,6 +2336,7 @@ class HestiaF1aDispatcher:
         # here and the base, git refuses and nothing moves: the being is told which files.
         from sage.gateway.being_gate_client import pr_base_branch, PROPOSAL_BASE_KEY
         base = pr_base_branch(self.worktree, self._git_ctx())
+        fetch_shadow = self._git_manager_fetch_shadow(base, "pr_open")      # before the fetch (M2)
         f = git("fetch", "-q", "origin", base)
         if f.returncode != 0:
             return fail("fetch", f)
@@ -2441,6 +2456,7 @@ class HestiaF1aDispatcher:
                                       "steps": steps, "action_id": action_id,
                                       "review_queued": queued, "carries": carry,
                                       **({"git_manager": manager} if manager else {}),
+                                      **({"git_manager_fetch": fetch_shadow} if fetch_shadow else {}),
                                       "note": "your worktree is now on this branch; a reviewer "
                                               "who is not you decides. You cannot merge it."
                                               + ("" if carry.get("mine_only") or not carry.get("known") else
