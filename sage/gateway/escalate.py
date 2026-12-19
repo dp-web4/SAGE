@@ -163,6 +163,108 @@ def _file_scope_request(member: str, path: str, why: str, endpoint: str,
     return out
 
 
+# What a note may say about the refused call. The note is committed and pushed (`_git_land` below), so
+# every value in it leaves the being's machine, while a being's journal, todo and notes stay on it
+# (dp, 2026-12-16). Until that day the note carried `json.dumps(intent.args)[:300]`, which for a refused
+# memory_write is the opening of the very entry the being tried to keep. A ruling needs WHERE the call
+# pointed, never what it would have written.
+#
+# Each (tool, argument) pair is listed with the shape its value must have. A pair nobody has listed is
+# withheld, and so is a listed one whose value has another shape: nothing upstream checks either, so
+# `context` is a line count on `search` and could be a paragraph on `memory_write` (kimi, SAGE #1012).
+_SHAPES = {
+    "path": re.compile(r"\S{1,200}"),                     # prose has spaces; a path here almost never does
+    "word": re.compile(r"[\w.:/~^@-]{1,80}"),
+    "count": re.compile(r"-?\d{1,9}"),
+    "flag": re.compile(r"(?i:true|false|yes|no|0|1)"),
+    "said": re.compile(r"(?s:.*)"),                       # words for whoever rules, or a search pattern
+}
+_NOTE_ARGS = {
+    "memory_read": {"path": "path", "start_line": "count", "end_line": "count", "from_line": "count",
+                    "lines": "count"},
+    "memory_write": {"path": "path", "file_path": "path"},
+    "memory_edit": {"path": "path", "start_line": "count", "end_line": "count"},
+    "retire_note": {"path": "path"},
+    "run": {"path": "path"},
+    "request_run": {"path": "path", "file_path": "path", "why": "said"},
+    "request_scope": {"path": "path", "reason": "said"},
+    "appeal": {"deny_hash": "word", "reason": "said"},
+    "search": {"path": "path", "pattern": "said", "n": "count", "context": "count", "skip": "count",
+               "names": "flag"},
+    "git_read": {"op": "word", "path": "path", "rev": "word", "rev2": "word", "n": "count",
+                 "start_line": "count"},
+    "git_restore": {"path": "path", "rev": "word"},
+    "git_clean": {"path": "path"},
+    "check": {"target": "path"},
+    "camera": {"out_path": "path", "device": "path"},
+    "pr_sync": {"op": "word"},
+    "pr_read": {"repo": "word", "number": "count", "last": "count"},
+    "pr_review": {"repo": "word", "number": "count"},
+    "recall": {"top_k": "count", "idx": "count"},
+    "peer_ask": {"to": "word"},
+    "say": {"to": "word"},
+    "mesh": {"to": "word", "kind": "word"},
+    "channel_egress": {"channel": "word"},
+}
+_ARG_NAME = re.compile(r"[A-Za-z_]\w{0,39}")
+
+
+def _may_show(effector: str, name: str, value: Any) -> bool:
+    shape = _NOTE_ARGS.get(effector, {}).get(name)
+    return bool(shape) and isinstance(value, (str, int)) and bool(_SHAPES[shape].fullmatch(str(value)))
+
+
+def _args_for_note(intent: BeingIntent) -> Dict[str, Any]:
+    """The refused call's arguments, safe to leave the machine: what `_NOTE_ARGS` lists as it was, any
+    other value as its size."""
+    out: Dict[str, Any] = {}
+    for i, (k, v) in enumerate((intent.args or {}).items()):
+        if _may_show(intent.effector, k, v):
+            out[k] = v[:200] if isinstance(v, str) else v
+        else:
+            size = len(v if isinstance(v, str) else json.dumps(v, default=str))
+            # the NAME is the being's text too when a call is malformed
+            name = k if _ARG_NAME.fullmatch(str(k)) else f"<argument {i + 1}, name not copied here>"
+            out[name] = f"<{size} chars, not copied here>"
+    return out
+
+
+# THE GATE'S SENTENCE IS NEVER COPIED (kimi, SAGE #1012, second review). It quotes the resolved target, a
+# composed command, the name of a nearby file, an exception's message: text of the call in spellings
+# `intent.args` does not hold, so removing the argument's own spelling leaves the others in. The line is
+# built instead from what the rule name and these fixed-form tokens say.
+_REASON_TOKENS = (
+    # the escalation a peer is asked to rule, in both forms `_ESC_ID` classifies on
+    re.compile(r"\b(?:esc-[0-9a-f]{6,}|escalation[-_ ]id[:= ]+[0-9a-f][0-9a-f-]{5,35})\b"),
+    re.compile(r"\bcause=(?:timeout|refused|unknown|superseded)\b"),    # why a referee gave no verdict
+)
+_ROUTING_WORD = re.compile(r"[\w.:+/~-]{1,200}")
+
+
+def _reason_for_note(reason: str) -> str:
+    """What the verdict line says in place of the gate's own sentence."""
+    found = [m.group(0) for rx in _REASON_TOKENS for m in [rx.search(reason or "")] if m]
+    said = f"reason: {len(reason or '')} chars, not copied here; the being's heartbeats.jsonl has it"
+    return "; ".join(found + [said])
+
+
+def _routing_for_note(extra: Dict[str, Any]) -> Dict[str, Any]:
+    """What was filed, without the daemon's sentences: an error can quote the path it was given."""
+    out: Dict[str, Any] = {k: extra[k] for k in ("kind", "effector") if k in extra}
+    req = extra.get("scope_request")
+    if isinstance(req, dict):
+        shown: Dict[str, Any] = {}
+        for k in ("request_id", "status", "expires_at", "origin", "root", "needs", "error"):
+            if k not in req:
+                continue
+            v = req[k]
+            ok = (v is None or isinstance(v, (int, float)) or k == "needs"      # `needs` is ours, in escalate()
+                  or (k != "error" and isinstance(v, str) and _ROUTING_WORD.fullmatch(v)))
+            shown[k] = v if ok else f"<{len(str(v))} chars, not copied here>"
+        out["scope_request"] = shown
+    return out
+
+
 def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str, extra: Dict[str, Any]) -> str:
     Path(NOTE_DIR).mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y-%m-%d-%H%M%S")
@@ -180,9 +282,9 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
         "Otherwise leave it for dp and say so in the thread. Record every decision with a reason.\n")
     body = (f"---\nkind: {kind}\nmember: {member}\neffector: {intent.effector}\nrule: {v.rule if v else ''}\n"
             f"stage: {v.stage if v else ''}\nts: {ts}\n---\n\n# {member}: {kind} — `{intent.effector}` refused\n\n"
-            f"**intent**: `{intent.effector}({json.dumps(intent.args)[:300]})`\n\n"
-            f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {(v.reason if v else env.error or '')[:500]}\n\n"
-            f"**routing**: {json.dumps(extra)[:600]}\n\n")
+            f"**intent**: `{intent.effector}({json.dumps(_args_for_note(intent))[:600]})`\n\n"
+            f"**verdict**: {v.decision if v else '?'} / {v.rule if v else ''} — {_reason_for_note((v.reason if v else env.error) or '')}\n\n"
+            f"**routing**: {json.dumps(_routing_for_note(extra))[:600]}\n\n")
     how = {
         "scope": ("## What the seat can do now\n- Pre-review: is the path inside the being's own memory and does the protocol below hold?\n"
                   "- If yes, RULE it (hestia #952): `hestia scope arbitrate <request_id> --grant --reason '<why>' --as claude-code`\n"
@@ -197,7 +299,7 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
         "society": ("## What the seat can do now\n- A law verdict. If plainly wrong, open an appeal on the being's behalf and corroborate; never override.\n"),
     }.get(kind, "")
     if kind == "scope" and (extra.get("scope_request") or {}).get("status") == "exact_grant":
-        root = str((extra.get("scope_request") or {}).get("root"))
+        root = str(_routing_for_note(extra)["scope_request"].get("root"))
         how = ("## What the seat can do now\n"
                "- There is NO request_id to arbitrate: the being already holds `" + root + "`, EXACT, and the\n"
                "  refused path lies beneath it (hestia #1002: a bare grant reaches its path and nothing under it).\n"
@@ -225,7 +327,9 @@ def write_note(member: str, intent: BeingIntent, env: ResultEnvelope, kind: str,
                # (cbp 10-27: scope-765d7b2baba1, scope-2771c4945557), and the question it served is answered
                # in-grant. Whether the daemon stalled at that second is the operator's to read.
                "- The one thing worth a seat's look: did a refused WRITE lose content the being believes it\n"
-               "  kept? Read the being's own `journal.md` and its `heartbeats.jsonl`, both in your grant. This\n"
+               "  kept? Read the being's own `journal.md` and its `heartbeats.jsonl`, both in your grant. The\n"
+               "  note leaves out what the call would have written, because the note leaves this machine and the\n"
+               "  being's private writes do not: keep them out of your disposition too. This\n"
                "  note names only the FIRST society refusal of the beat; that beat's record in the being's\n"
                "  heartbeats.jsonl lists every refused call, and a later one may be the one that lost something.\n"
                "- The `ts` above is when this note was written, after the turns ended. It is not when the call\n"
