@@ -9,6 +9,7 @@ nothing, and the being's verbs push as they always have. What is pinned here:
   * the shadow is never in the way: unconfigured it does nothing, and an absent or silent manager
     still lets the verb succeed, saying it was not asked.
 """
+import hashlib
 import json
 import os
 import socket
@@ -268,7 +269,7 @@ def test_pr_open_asks_about_its_fetch_before_it_fetches_and_the_refusal_reaches_
 def test_a_served_checkout_is_counted_and_dropped_never_taken(tmp_path, monkeypatch):
     blob = os.urandom(300_000)       # many reads past the answer line: every one of them must be drained
     served = ({"ok": True, "up_to_date": False, "commits": 3, "bundle_bytes": len(blob),
-               "bundle_sha256": "0" * 64, "head": "a" * 40}, blob)
+               "bundle_sha256": hashlib.sha256(blob).hexdigest(), "head": "a" * 40}, blob)
     sock = tmp_path / "gm.sock"
     mgr = FakeManager(sock, tmp_path / "origin.git", answer={"ok": True}, checkout=served,
                       worktree=str(tmp_path / "wt"))
@@ -282,6 +283,7 @@ def test_a_served_checkout_is_counted_and_dropped_never_taken(tmp_path, monkeypa
     rec = [json.loads(x) for x in (tmp_path / "home" / gms.JOURNAL).read_text().splitlines()]
     fetch = [r for r in rec if r.get("kind") == "checkout"][0]
     assert fetch["answer"]["received_bytes"] == len(blob), fetch      # drained, all of it, and counted
+    assert fetch["answer"]["delivery"] == "complete", fetch
     assert g("for-each-ref", "refs/remotes/git-manager").stdout == "", "a shadow takes nothing"
     up = gms.summarize({"asked": True, "kind": "checkout", "answer": {"ok": True, "up_to_date": True}})
     assert up == "would answer: already up to date (advisory: the fetch still went to origin)"
@@ -307,6 +309,106 @@ def test_unconfigured_a_fetch_is_not_asked_about(tmp_path, monkeypatch):
     assert gms.ask_checkout(str(tmp_path), "main", "pr_open") is None
     _, _, _, _, env = _open(tmp_path, monkeypatch)
     assert env.ok and "git_manager_fetch" not in env.result, env.result
+
+
+class _ScriptedSocket:
+    """Stands in for the unix socket: what the manager 'sends' is a script of byte chunks, an exception
+    (a reset mid-stream), and then EOF. Exercises the exact reader, as NOVA's control did (SAGE #1007)."""
+    script: list = []
+
+    def __init__(self, *a):
+        self.feed = list(type(self).script)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def settimeout(self, t):
+        pass
+
+    def connect(self, path):
+        pass
+
+    def sendall(self, b):
+        pass
+
+    def shutdown(self, how):
+        pass
+
+    def recv(self, n):
+        if not self.feed:
+            return b""
+        x = self.feed.pop(0)
+        if isinstance(x, BaseException):
+            raise x
+        return x
+
+
+BLOB = b"PACK" * 25          # 100 bytes
+
+
+def _served(**over):
+    a = {"ok": True, "up_to_date": False, "commits": 1, "bundle_bytes": len(BLOB),
+         "bundle_sha256": hashlib.sha256(BLOB).hexdigest()}
+    return (json.dumps({**a, **over}) + "\n").encode()
+
+
+@pytest.mark.parametrize("name,script,delivery", [
+    ("whole", [_served(), BLOB[:40], BLOB[40:]], "complete"),
+    ("truncated", [_served(), BLOB[:3]], "short"),                          # NOVA's control: 3 of 100, then EOF
+    ("extra", [_served(), BLOB + b"junk"], "extra"),
+    ("reset after header", [_served(), ConnectionResetError()], "reset"),
+    ("reset mid-bundle", [_served(), BLOB[:50], ConnectionResetError()], "reset"),
+    ("reset after all bytes", [_served(), BLOB, ConnectionResetError()], "reset"),
+    ("wrong bytes", [_served(), b"x" * len(BLOB)], "sha256_mismatch"),
+    ("bundle_bytes not a count", [_served(bundle_bytes="100"), BLOB], "bad_framing"),
+    ("bundle_bytes negative", [_served(bundle_bytes=-1)], "bad_framing"),
+    ("bundle_bytes a bool", [_served(bundle_bytes=True), b"x"], "bad_framing"),
+])
+def test_only_a_bundle_delivered_as_announced_is_a_measured_serve(monkeypatch, tmp_path, name, script, delivery):
+    monkeypatch.setattr(gms.socket, "socket", type("S", (_ScriptedSocket,), {"script": script}))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+    out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+    assert out["asked"] is True and out["answer"]["delivery"] == delivery, out
+    if delivery == "complete":
+        assert out["summary"] == "would serve 1 commit(s), 100 bytes (advisory: the fetch still went to origin)"
+    else:
+        assert out["summary"].startswith(f"incomplete transport: {delivery} — "), out["summary"]
+        assert "would serve" not in out["summary"], out["summary"]
+
+
+@pytest.mark.parametrize("script,expect", [
+    ([b"[1, 2]\n"], "ValueError"),                     # an answer line that is not an object
+    ([b'{"ok": tr'], "JSONDecodeError"),               # cut inside the answer line
+    ([ConnectionResetError()], "RuntimeError"),        # reset before any answer
+])
+def test_a_stream_that_is_not_the_protocol_is_not_asked(monkeypatch, tmp_path, script, expect):
+    monkeypatch.setattr(gms.socket, "socket", type("S", (_ScriptedSocket,), {"script": script}))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+    out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+    assert out["asked"] is False and out["why"].startswith(expect), out
+
+
+def test_bytes_after_a_refusal_or_up_to_date_are_flagged_not_counted_as_a_serve(monkeypatch, tmp_path):
+    for answer in ({"ok": False, "code": "law_denied"}, {"ok": True, "up_to_date": True}):
+        script = [(json.dumps(answer) + "\n").encode(), b"stray"]
+        monkeypatch.setattr(gms.socket, "socket", type("S", (_ScriptedSocket,), {"script": script}))
+        monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+        out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+        assert out["answer"]["delivery"] == "extra", out
+        assert "already up to date" not in out["summary"], out["summary"]
+
+
+def test_an_older_manager_without_the_verb_is_no_decision_never_a_refusal(monkeypatch, tmp_path):
+    old = {"ok": False, "code": "unknown_verb", "reason": "'checkout' is not a verb this manager has."}
+    monkeypatch.setattr(gms.socket, "socket",
+                        type("S", (_ScriptedSocket,), {"script": [(json.dumps(old) + "\n").encode()]}))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+    out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+    assert out["summary"] == "no decision: unknown_verb (this manager does not have the checkout verb)", out
+    assert "refuse" not in out["summary"]
 
 
 @pytest.mark.parametrize("answer,expect", [

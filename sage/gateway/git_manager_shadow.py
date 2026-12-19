@@ -25,6 +25,7 @@ anything sent here: this module cannot claim to be anyone.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -109,7 +110,8 @@ def _request(sock_path: str, header: dict, bundle: Optional[Path], deadline: flo
             s.shutdown(socket.SHUT_WR)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the manager answered early (a refusal before reading the bundle): read it
-        data, answer, rest = b"", None, 0
+        data, answer, rest, reset = b"", None, 0, False
+        digest = hashlib.sha256()
         try:
             while True:
                 budget("waiting for the manager's answer" if answer is None else "draining the bundle")
@@ -120,20 +122,52 @@ def _request(sock_path: str, header: dict, bundle: Optional[Path], deadline: flo
                     data += chunk
                     if b"\n" in data:
                         line, _, tail = data.partition(b"\n")
-                        answer = json.loads(line.decode("utf-8", "replace"))
+                        answer = _parse_answer(line)
                         rest = len(tail)
+                        digest.update(tail)
                 else:
                     rest += len(chunk)
+                    digest.update(chunk)
         except ConnectionResetError:
-            pass
+            reset = True
     if answer is None:
         text = data.decode("utf-8", "replace").strip()
         if not text:
             raise RuntimeError("the manager closed without answering")
-        answer = json.loads(text)
-    if answer.get("bundle_bytes"):
+        answer = _parse_answer(text.encode())
+    if header.get("verb") == "checkout" and answer.get("ok") and not answer.get("up_to_date"):
         answer["received_bytes"] = rest
+        answer["delivery"] = _delivery(answer, rest, reset, digest.hexdigest())
+    elif rest or reset:
+        # bytes, or a reset, after an answer that announced no bundle: the stream is not what it claimed
+        answer["received_bytes"] = rest
+        answer["delivery"] = "reset" if reset and not rest else "extra"
     return answer
+
+
+def _parse_answer(line: bytes) -> dict:
+    """The manager's answer line: a JSON object, or the stream is not the manager's protocol."""
+    answer = json.loads(line.decode("utf-8", "replace"))
+    if not isinstance(answer, dict):
+        raise ValueError(f"the manager's answer is not a JSON object: {type(answer).__name__}")
+    return answer
+
+
+def _delivery(answer: dict, rest: int, reset: bool, sha256: str) -> str:
+    """Whether a checkout's bundle arrived as announced (NOVA, SAGE #1007). Only "complete" is a measured serve:
+    the length the answer announced, exactly, and its sha256 where the answer gave one."""
+    want = answer.get("bundle_bytes")
+    if not isinstance(want, int) or isinstance(want, bool) or want < 0:
+        return "bad_framing"
+    if rest < want:
+        return "reset" if reset else "short"
+    if rest > want:
+        return "extra"
+    if reset:
+        return "reset"
+    if answer.get("bundle_sha256") is not None and answer.get("bundle_sha256") != sha256:
+        return "sha256_mismatch"
+    return "complete"
 
 
 ADVISORY_FETCH = "advisory: the fetch still went to origin"
@@ -146,11 +180,18 @@ def summarize(answer: dict) -> str:
     a = answer.get("answer") or {}
     if a.get("ok"):
         if answer.get("kind") == "checkout":
-            if a.get("up_to_date"):
+            if a.get("up_to_date") and not a.get("delivery"):
                 return f"would answer: already up to date ({ADVISORY_FETCH})"
+            if a.get("delivery") != "complete":
+                # the manager said yes, but the bundle did not arrive as announced: not a measured serve
+                return (f"incomplete transport: {a.get('delivery', '?')} — {a.get('received_bytes', '?')} of "
+                        f"{a.get('bundle_bytes', '?')} announced bytes ({ADVISORY_FETCH})")
             return (f"would serve {a.get('commits', '?')} commit(s), {a.get('bundle_bytes', '?')} bytes "
                     f"({ADVISORY_FETCH})")
         return "would publish (advisory: the manager published nothing)"
+    if a.get("code") == "unknown_verb":
+        # an older manager without this verb: nothing was measured, and it is not the law refusing
+        return f"no decision: unknown_verb (this manager does not have the {answer.get('kind') or 'push'} verb)"
     if a.get("code") == "law.unavailable":
         # not a refusal: the law gave no answer either way (NOVA, SAGE #973)
         line = "no decision: law.unavailable (the manager could not consult the law)"
