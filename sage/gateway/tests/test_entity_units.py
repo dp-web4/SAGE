@@ -537,3 +537,68 @@ def test_the_git_manager_socket_is_rendered_only_when_named_and_checked_for_the_
         asked.append((p, uid, gids, want)) or (True, "")) if p == str(closed) else real(p, uid, gids, want))
     row = {r["what"]: r for r in eu.readiness(_lay(tmp_path, git_manager_socket=str(closed)))}[eu.GIT_MANAGER_ROW]
     assert row["ok"] and asked == [(str(closed), 3000, {3000}, os.R_OK | os.W_OK)], (row, asked)
+
+
+def _installed(tmp_path):
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    lay["slice_dropin"] = str(tmp_path / "etc" / "user-3000.slice.d" / "50-sage-caps.conf")
+    files = eu.render(lay)
+    eu.install(files, lay, chown=lambda p, u, g: None)
+    unit = next(p for p in files if p.startswith(lay["home"]) and p.endswith(".service"))
+    return lay, files, unit
+
+
+def test_a_fifo_planted_at_a_unit_file_is_refused_not_waited_on(tmp_path):
+    """#905 (1): opening a FIFO with no reader for writing blocks, so the regular-file check never ran and the
+    operator had to kill a sudo command. Opened O_NONBLOCK, it is refused at once."""
+    import signal
+    import pytest
+    lay, files, unit = _installed(tmp_path)
+    for at in (unit, lay["pending_events"] + ".lock"):
+        os.rename(at, at + ".real")
+        os.mkfifo(at)
+        old = signal.signal(signal.SIGALRM, lambda *a: pytest.fail(f"install waited on the FIFO at {at}"))
+        signal.alarm(5)
+        try:
+            with pytest.raises(SystemExit, match="regular"):
+                eu.install(files, lay, chown=lambda p, u, g: None)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        os.unlink(at)
+        os.rename(at + ".real", at)
+
+
+def test_a_hard_link_planted_at_a_unit_file_is_refused_and_its_target_left_as_it_was(tmp_path):
+    """#905 (2): O_NOFOLLOW does not see a hard link. One link is required, so a file of root's linked into the
+    home is neither truncated nor given away, whether or not fs.protected_hardlinks is set."""
+    import pytest
+    lay, files, unit = _installed(tmp_path)
+    secret = tmp_path / "secret"
+    secret.write_text("root's")
+    os.chmod(secret, 0o600)
+    os.unlink(unit)
+    os.link(secret, unit)
+    owned = []
+    with pytest.raises(SystemExit, match="2 links"):
+        eu.install(files, lay, chown=lambda p, u, g: owned.append(str(p)))
+    assert secret.read_text() == "root's" and os.stat(secret).st_mode & 0o7777 == 0o600
+    assert unit not in owned
+
+
+def test_by_default_ownership_changes_on_the_held_descriptor_not_by_name(tmp_path, monkeypatch):
+    """#905 (2): the default gives each fresh directory and each file away with fchown on the descriptor that was
+    checked, so a name swapped after the check cannot redirect it. No lchown or chown by name is called."""
+    lay = _lay(tmp_path, body_dir="", no_body=True)
+    lay["slice_dropin"] = str(tmp_path / "etc" / "user-3000.slice.d" / "50-sage-caps.conf")
+    held = []
+    monkeypatch.setattr(os, "fchown", lambda fd, u, g: held.append((os.readlink(f"/proc/self/fd/{fd}"), u, g)))
+    for name in ("chown", "lchown"):
+        monkeypatch.setattr(os, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError(f"os.{name} by name")))
+    files = eu.render(lay)
+    eu.install(files, lay)
+    paths = {p for p, _, _ in held}
+    assert all(u == g == 3000 for _, u, g in held)
+    assert lay["home"] in paths and lay["env_file"] in paths and lay["wake_door"] in paths
+    assert lay["pending_events"] + ".lock" in paths
+    assert not any(p.startswith(str(tmp_path / "etc")) for p in paths)   # the slice cap stays root's
