@@ -52,6 +52,12 @@ def _no_systemd_and_no_live_pending_set(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("SAGE_PENDING_EVENTS", pend)
     from sage.gateway import arousal, being_join
     monkeypatch.setattr(arousal, "PENDING_PATH", pend)
+    # Nor a wake door the test process INHERITED. arousal reads SAGE_WAKE_DOOR once, at import; a seat
+    # running these tests inside a being's environment (Legion, 12-16) has one, so every wake test that
+    # expects systemd saw a knock instead: 20 failures, none of them the code's. A test that wants a door
+    # sets its own (test_speak_service).
+    monkeypatch.delenv("SAGE_WAKE_DOOR", raising=False)
+    monkeypatch.setattr(arousal, "WAKE_DOOR", "")
     _isolate_wake_marker(monkeypatch, tmp_path_factory, being_join)
     _isolate_the_ear(monkeypatch, tmp_path_factory)
     real_run = subprocess.run

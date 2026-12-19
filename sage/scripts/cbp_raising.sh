@@ -19,6 +19,14 @@ echo "[CBP-Raising] $(date -u +'%Y-%m-%d %H:%M UTC') — Starting raising sessio
 
 cd "$SAGE_DIR"
 
+# One run at a time with cbp_housekeeping.sh: both pull this checkout and publish the being's record
+# through the same private-context checkout. Held until this script exits.
+exec 9>>"${CBP_SAGE_LOCK:-/tmp/cbp-sage-shared.lock}"
+if ! flock -w "${CBP_SAGE_LOCK_WAIT:-3600}" 9; then
+    echo "[CBP-Raising] ERROR: another run held the shared lock too long. NOT raising." >&2
+    exit 4
+fi
+
 # --- Step 0: never raise on top of a failed restore ---
 # A conflicted `git stash pop` (Step 1, below) leaves unmerged paths in this tree and the being's
 # live state in the stash. A later firing must not raise on that tree either: refuse until a
@@ -94,7 +102,7 @@ if [ -z "$DAEMON_PID" ]; then
     # SAGE_BEING / SAGE_BEING_INSTANCE: the entity /chat and /conversations talk to (SAGE #81).
     SAGE_MACHINE=cbp SAGE_MODEL=qwen3.8-distill:4b SAGE_BEING=cbp-being \
     SAGE_BEING_INSTANCE="$SAGE_DIR/sage/instances/cbp-qwen3.8-distill-4b" \
-        nohup "$SAGE_DAEMON_BIN" > /tmp/sage-daemon.log 2>&1 &
+        nohup "$SAGE_DAEMON_BIN" > /tmp/sage-daemon.log 2>&1 9>&- &
     sleep 5
 fi
 # Rust binary is compiled — no interpreter-stale-code restart needed.

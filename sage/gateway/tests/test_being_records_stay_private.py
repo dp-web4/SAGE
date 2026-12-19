@@ -50,3 +50,32 @@ def test_no_beings_home_is_tracked():
     """An ignore rule does not untrack, and `git add -f` walks straight past it."""
     tracked = _git("ls-files", "sage/instances/*-being/*").stdout.split()
     assert tracked == [], f"being records tracked in public SAGE: {tracked[:5]}"
+
+
+def test_no_beings_private_writing_is_tracked_under_any_name():
+    """dp, 2026-12-16: a being's notes, journal, todo, memories and heartbeat files are private, in the
+    model-named homes too, and those were still tracked there. Two checks, because an ignore rule does
+    nothing for a tracked file and an untracked file with no rule goes back in with `git add -A`."""
+    private = ("notes/x.md", "journal/x", "journal.md", "memories/x", "todo.md", "heartbeat.partial.jsonl",
+               "heartbeat-2026-01-01-0000.md")
+    for leaf in private:
+        path = f"sage/instances/a-model-named-home/{leaf}"
+        assert _git("check-ignore", "-q", path).returncode == 0, f"{path} would be committed by `git add -A`"
+    tracked = _git("ls-files", *(f":(glob)sage/instances/*/{g}" for g in (
+        "notes/**", "journal/**", "journal.md", "memories/**", "todo.md", "heartbeat.partial.jsonl",
+        "heartbeat-*.md"))).stdout.splitlines()
+    assert tracked == [], f"private writing tracked in public SAGE: {tracked[:5]}"
+
+
+def test_cbps_model_named_home_tracks_only_what_is_listed_here():
+    """cbp-being's scratch, loose notes, inbox files and grafts left the index on 2026-12-17 (dp: scratch is
+    private until it is run or shared). It names its own files, so no list of private names would be complete:
+    this lists what may stay instead. Adding to it publishes a file. `snapshots/` waits for dp's answer."""
+    home = "sage/instances/cbp-qwen3.8-distill-4b/"
+    may_stay = ("sessions/", "snapshots/", "forum/", "backups/.gitkeep", "training/sessions/.gitkeep",
+                "MIGRATION.md", "RAISING_GUIDE.md", "account.json", "asks_sent.jsonl", "identity.attest.json",
+                "identity.sealed", "instance.json", "prompt_history.json", "raising_log.md")
+    tracked = _git("ls-files", "-z", home).stdout.split("\0")[:-1]
+    assert tracked, "the home moved or was untracked whole; this check needs rewriting"
+    extra = [n for n in tracked if not n[len(home):].startswith(may_stay)]
+    assert extra == [], f"tracked in public SAGE and not on the list: {extra[:5]}"
