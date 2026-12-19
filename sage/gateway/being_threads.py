@@ -199,11 +199,18 @@ def settled_arg(settled: Optional[List[str]]) -> str:
     return "all" if settled is None else ", ".join(sorted(set(settled), key=lambda i: (len(i), i)))
 
 
-def _left_list(instance: Path, ids: List[str]) -> Dict[str, str]:
-    """For ids no longer on the settled list: how each last left it, from settled_log.jsonl. Read only when
-    a call is being refused. An id the log does not explain is absent from the result."""
+def _left_list(instance: Path, ids: List[str]) -> Dict[str, Tuple[str, str]]:
+    """For ids no longer on the settled list: how each last left it, from settled_log.jsonl, as the text
+    (before, after) the ids go between. Read only when a call is being refused. An id the log does not
+    explain is absent from the result.
+
+    A RECORD IS DATA, NEVER A TEMPLATE (NOVA on #1015, 2026-12-17). The log is the being's own file, and a
+    JSON-valid record can still be the wrong shape: `ids: 7` made the iteration raise TypeError, and
+    `to: '{bad}'` inside a str.format template raised KeyError, where the base refused both. So each field is
+    type-checked before use (a record that fails explains nothing), and the log's text is joined around the
+    ids, never formatted."""
     from sage.gateway import being_settled as st
-    out: Dict[str, str] = {}
+    out: Dict[str, Tuple[str, str]] = {}
     try:
         with open(Path(instance) / st.SETTLED_LOG, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -213,15 +220,19 @@ def _left_list(instance: Path, ids: List[str]) -> Dict[str, str]:
                     continue
                 if not isinstance(d, dict):
                     continue
-                at = str(d.get("at") or "")[:16].replace("T", " ")
+                at = d.get("at")
+                at = at[:16].replace("T", " ") if isinstance(at, str) else ""
                 if d.get("op") == "retire_thread":
-                    how = f"your retire_thread at {at} UTC moved {{}} to {d.get('to')}"
-                    left = d.get("ids") or []
+                    left, to = d.get("ids"), d.get("to")
+                    if not isinstance(left, list) or not isinstance(to, str):
+                        continue
+                    how = (f"your retire_thread at {at} UTC moved ", f" to {to}")
                 elif d.get("op") == "reopen":
-                    how, left = f"{{}} was reopened at {at} UTC", [d.get("id")]
+                    left = [d.get("id")]
+                    how = ("", f" was reopened at {at} UTC")
                 else:
                     continue
-                out.update({i: how for i in left if i in ids})
+                out.update({i: how for i in left if isinstance(i, str) and i in ids})
     except OSError:
         return {}
     return out
@@ -249,10 +260,11 @@ def stray_refusal(instance: Path, settled: Optional[List[str]], entries, matched
     gone = [i for i in stray if i not in held]
     if gone:
         how = _left_list(instance, gone)
-        by: Dict[str, List[str]] = {}
+        by: Dict[Tuple[str, str], List[str]] = {}
         for i in gone:
-            by.setdefault(how.get(i, ""), []).append(i)
-        facts = [h.format(", ".join(i) if len(i) <= 5 else f"{len(i)} of them") for h, i in by.items() if h]
+            by.setdefault(how.get(i, ("", "")), []).append(i)
+        facts = [b + (", ".join(i) if len(i) <= 5 else f"{len(i)} of them") + a
+                 for (b, a), i in by.items() if b or a]
         out.append(f"settled names {', '.join(gone)}, which {'is' if len(gone) == 1 else 'are'} not on your settled "
                    f"list now" + (f": {'; '.join(facts[:3])}" if facts else "")
                    + (f"; and {len(facts) - 3} more" if len(facts) > 3 else "")

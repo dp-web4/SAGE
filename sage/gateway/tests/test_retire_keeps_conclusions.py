@@ -201,3 +201,21 @@ def test_the_refusal_stands_when_the_log_is_missing_or_broken(tmp_path):
             log.write_text(text)
         ok, msg, _ = bt.retire_thread(h, {"words": WORDS, "reason": REASON, "settled": "s7, s8"}, now=0)
         assert not ok and "settled names s7, s8, which are not on your settled list now. Leave them out" in msg, msg
+
+
+def test_a_json_valid_record_of_the_wrong_shape_is_refused_not_raised(tmp_path):
+    """NOVA on #1015 (fb147655): `ids: 7` raised TypeError, `to: '{bad}'` raised KeyError; base refused both."""
+    h = _home(tmp_path)
+    log = h / st.SETTLED_LOG
+    for rec, said in (({"op": "retire_thread", "ids": 7, "to": "x.md", "at": "2026-12-17T16:25"}, None),
+                      ({"op": "retire_thread", "ids": ["s7"], "to": 5}, None),
+                      ({"op": "reopen", "id": ["s7"], "at": 3}, None),
+                      ({"op": "retire_thread", "ids": ["s7", 8], "to": "{bad}", "at": "2026-12-17T16:25"},
+                       "your retire_thread at 2026-12-17 16:25 UTC moved s7 to {bad}")):
+        log.write_text(json.dumps(rec) + "\n")
+        before = {p.name: p.read_bytes() for p in h.iterdir() if p.is_file()}
+        ok, msg, changed = bt.retire_thread(h, {"words": WORDS, "reason": REASON, "settled": "s7"}, now=0)
+        assert not ok and not changed, msg
+        assert "settled names s7, which is not on your settled list now" in msg, msg
+        assert (said in msg) if said else ("moved" not in msg and "reopened" not in msg), msg
+        assert {p.name: p.read_bytes() for p in h.iterdir() if p.is_file()} == before
