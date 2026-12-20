@@ -6295,6 +6295,17 @@ def _daemon_answered_note(action_id: str) -> str:
             f"one began.")
 
 
+#: Words that make a number on the same line a port: "accuracy 0.7711" and "7711 samples" are not one.
+_PORT_WORDS = re.compile(r"(?<![a-z])ports?(?![a-z])|(?<![a-z])(?:localhost|sockets?|connect\w*|listen\w*|hestia)"
+                         r"(?![a-z])|\b\d{1,3}(?:\.\d{1,3}){3}\b", re.I)
+
+
+def _names_port(said: str, port: int) -> bool:
+    """Whether a line of `said` has `port` as a whole number, not part of a decimal, next to a port word."""
+    whole = re.compile(rf"(?<![\d.]){port}(?!\d|\.\d)")
+    return any(whole.search(ln) and _PORT_WORDS.search(ln) for ln in (said or "").splitlines())
+
+
 def _daemon_port_note(endpoint: str, said: str) -> str:
     """THE FACT NAMES THE PORT THE PROBE NAMES, AND SITS BESIDE THE PROBE'S VERDICT (#815). cbp-being,
     2026-12-14..20: 33 runs printed that port 7711 refused or was not listening, on receipts that all said the
@@ -6310,7 +6321,7 @@ def _daemon_port_note(endpoint: str, said: str) -> str:
         port = urlsplit(endpoint or "").port
     except ValueError:
         port = None
-    if not port or not re.search(rf"(?<!\d){port}(?!\d)", said or ""):
+    if not port or not _names_port(said, port):
         return ""
     return (f"Port {port}, which this run names, is the Hestia daemon's, and the daemon answered on it just before "
             f"this run started. The sandbox has no network, so a check of port {port} from inside it fails "

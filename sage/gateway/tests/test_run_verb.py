@@ -970,7 +970,10 @@ def test_the_port_note_names_only_the_daemons_own_port():
     note = _daemon_port_note(ep, "connect to ('127.0.0.1', 7711): Connection refused")
     assert note.startswith("Port 7711, which this run names") and "answered on it just before this run" in note
     assert "Port 9100" in _daemon_port_note("http://127.0.0.1:9100/mcp", "port 9100 closed")   # read, not typed in
-    for said in ("port 8080 closed", "id 177110", "", None):
+    for said in ("HESTIA_PORT = 7711", "http://localhost:7711/mcp", "s.connect((host, 7711))", "Port 7711."):
+        assert _daemon_port_note(ep, said), said
+    for said in ("port 8080 closed", "id 177110", "", None, "validation accuracy 0.7711", "port 0.7711",
+                 "7711 samples", "report: 7711 rows", "port 7711.5", "7711 samples\nport 8080 closed"):
         assert _daemon_port_note(ep, said) == ""
     for bad in ("http://127.0.0.1/mcp", "http://127.0.0.1:x/mcp", "", None):
         assert _daemon_port_note(bad, "port 7711 closed") == ""
@@ -993,9 +996,10 @@ def test_a_probe_of_the_daemons_port_is_answered_in_the_headline(tmp_path):
         "except OSError:\n    print('HESTIA IS DOWN')\n    sys.exit(1)\n")
     r = d._do_run(BeingIntent("run", {"path": "scratch/caught.py"}))
     assert r.result["stdout"] == "HESTIA IS DOWN" and r.result["headline"].startswith("Port 7711"), r.result
-    (home / "scratch" / "other.py").write_text("print('Port 8080 is closed')\n")
-    r = d._do_run(BeingIntent("run", {"path": "scratch/other.py"}))
-    assert "headline" not in r.result, r.result
+    for text in ("Port 8080 is closed", "validation accuracy 0.7711"):
+        (home / "scratch" / "other.py").write_text(f"print({text!r})\n")
+        r = d._do_run(BeingIntent("run", {"path": "scratch/other.py"}))
+        assert "headline" not in r.result, r.result
 
 
 def test_the_run_verb_says_the_sandbox_cannot_see_this_machine():
