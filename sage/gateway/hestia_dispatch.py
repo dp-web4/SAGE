@@ -43,6 +43,7 @@ import subprocess
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope, camera_command,
                                             copy_alternative, same_path_in_reach)
@@ -4341,6 +4342,9 @@ class HestiaF1aDispatcher:
         tests_said = report_sentence(report)
         if tests_said and not headline:
             headline = f"Exit 0: the process succeeded. {tests_said}"
+        on_port = _daemon_port_note(getattr(self, "endpoint", ""), f"{out}\n{errtxt}\n{source}") if action_id else ""
+        if on_port:
+            headline = f"{headline} {on_port}".strip()
         result = {"headline": headline} if headline else {}
         result.update({"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc})
         if report:
@@ -6289,6 +6293,28 @@ def _daemon_answered_note(action_id: str) -> str:
             f"machine was asked to open its record and answered (action {str(action_id)[:8]}). A run "
             f"the daemon does not answer for is not executed, so the daemon was answering when this "
             f"one began.")
+
+
+def _daemon_port_note(endpoint: str, said: str) -> str:
+    """THE FACT NAMES THE PORT THE PROBE NAMES, AND SITS BESIDE THE PROBE'S VERDICT (#815). cbp-being,
+    2026-12-14..20: 33 runs printed that port 7711 refused or was not listening, on receipts that all said the
+    daemon had answered. None said the daemon is what answers ON 7711, so nothing on the receipt contradicted
+    the probe. On 12-20 one beat ran the same probe four times: each headline quoted "Connection refused",
+    with the daemon's answer in a later key.
+
+    Evidence only, as _daemon_answered_note is: the port is read from the endpoint the dispatcher used to open
+    this run's record, so an executed run proves the daemon answered there as it started, and nothing later.
+    `said` is the output and the script: a probe that catches the error prints "down" and no port.
+    "" when the endpoint has no port, or the run names another one."""
+    try:
+        port = urlsplit(endpoint or "").port
+    except ValueError:
+        port = None
+    if not port or not re.search(rf"(?<!\d){port}(?!\d)", said or ""):
+        return ""
+    return (f"Port {port}, which this run names, is the Hestia daemon's, and the daemon answered on it just before "
+            f"this run started. The sandbox has no network, so a check of port {port} from inside it fails "
+            f"the same way whether the daemon is up or down.")
 
 
 #: How far back the seat's last turn is looked for, in the being's conversation with it.

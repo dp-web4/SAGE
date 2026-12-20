@@ -964,6 +964,40 @@ def test_a_run_that_reports_on_the_host_carries_the_daemons_answer(tmp_path):
     assert r.ok and "outside_the_sandbox" not in r.result and "action w-run" not in r.result["note"], r.result
 
 
+def test_the_port_note_names_only_the_daemons_own_port():
+    from sage.gateway.hestia_dispatch import _daemon_port_note
+    ep = "http://127.0.0.1:7711/mcp"
+    note = _daemon_port_note(ep, "connect to ('127.0.0.1', 7711): Connection refused")
+    assert note.startswith("Port 7711, which this run names") and "answered on it just before this run" in note
+    assert "Port 9100" in _daemon_port_note("http://127.0.0.1:9100/mcp", "port 9100 closed")   # read, not typed in
+    for said in ("port 8080 closed", "id 177110", "", None):
+        assert _daemon_port_note(ep, said) == ""
+    for bad in ("http://127.0.0.1/mcp", "http://127.0.0.1:x/mcp", "", None):
+        assert _daemon_port_note(bad, "port 7711 closed") == ""
+
+
+@needs_sandbox
+def test_a_probe_of_the_daemons_port_is_answered_in_the_headline(tmp_path):
+    """cbp-being 2026-12-20: one beat ran the same refused probe of 7711 four times, the daemon up throughout."""
+    d, home = _run_dispatcher(tmp_path)
+    d.endpoint = "http://127.0.0.1:7711/mcp"
+    (home / "scratch" / "raw.py").write_text(
+        "import socket\nsocket.create_connection(('127.0.0.1', 7711), timeout=2)\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/raw.py"}))
+    head = r.result["headline"]
+    assert r.result["exit"] == 1 and "Connection refused" in head and "Port 7711, which this run names" in head, head
+    assert list(r.result)[0] == "headline"
+    # the probe that catches the error names no port in its output: the script does
+    (home / "scratch" / "caught.py").write_text(
+        "import socket, sys\ntry:\n    socket.create_connection(('127.0.0.1', 7711), timeout=2)\n"
+        "except OSError:\n    print('HESTIA IS DOWN')\n    sys.exit(1)\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/caught.py"}))
+    assert r.result["stdout"] == "HESTIA IS DOWN" and r.result["headline"].startswith("Port 7711"), r.result
+    (home / "scratch" / "other.py").write_text("print('Port 8080 is closed')\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/other.py"}))
+    assert "headline" not in r.result, r.result
+
+
 def test_the_run_verb_says_the_sandbox_cannot_see_this_machine():
     from sage.gateway.being_gate_client import _TOOL_SCHEMAS
     assert "no view of this machine" in _TOOL_SCHEMAS["run"][0]
