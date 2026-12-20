@@ -779,6 +779,11 @@ def fold_library_frames(err: str) -> tuple[str, int]:
     return "\n".join(out), folded
 
 
+def _clipped(*streams: str | None) -> bool:
+    """Whether _block posts only the end of any of these."""
+    return any(len((s or "").rstrip()) > OUT_CAP for s in streams)
+
+
 def _block(name: str, s: str) -> str:
     s = (s or "").rstrip()
     if not s:
@@ -800,18 +805,20 @@ def _compose(header: str, out_block: str, lifted: list[str], dropped: int, err_b
 
 def run_answer(header: str, out: str, err: str, answers: str, cap: int | None = None) -> tuple[str, int, int]:
     """(the run answer, stdout lines copied into the shown tail, such lines that did not fit)."""
+    # "whole" is false once _block has kept only the last OUT_CAP chars (20649 said it of 3000 chars of
+    # 19161) or frames are folded. Both cuts are marked in place, so the closing only has to point there.
     whole = "That is the whole output, unedited. Nothing is owed by you on this."
-    text = _compose(header, _block("stdout", out), [], 0, _block("stderr", err), answers, whole)
+    cut = "Parts left out are marked where they were. Nothing is owed by you on this."
+    text = _compose(header, _block("stdout", out), [], 0, _block("stderr", err), answers,
+                    cut if _clipped(out, err) else whole)
     cap = cap or _window_cap()
     if len(text) <= cap:
         return text, 0, 0
     out_c, r1 = collapse_repeats(out or "")
     err_c, r2 = collapse_repeats(err or "")
     err_c, folded = fold_library_frames(err_c)
-    # "whole" is false once frames are folded or _block has kept only the last OUT_CAP chars (20649 said
-    # it of 3000 chars of 19161). Both cuts are marked in place, so the closing only has to point there.
-    if folded or any(len(x.rstrip()) > OUT_CAP for x in (out_c, err_c)):
-        closing = "Parts left out are marked where they were. Nothing is owed by you on this."
+    if folded or _clipped(out_c, err_c):
+        closing = cut
     elif r1 or r2:
         closing = ("That is the whole output; a run of repeated lines is shown once and counted. "
                    "Nothing is owed by you on this.")

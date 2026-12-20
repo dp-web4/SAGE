@@ -173,6 +173,19 @@ def test_an_answer_that_fits_is_unchanged():
                               "That is the whole output, unedited. Nothing is owed by you on this."])
 
 
+def test_a_clipped_stream_is_never_called_whole():
+    """Review of #1020: in a window wide enough for the answer, the early return still said "whole"."""
+    long = "x" * (srr.OUT_CAP + 1000)
+    for out, err, name in ((long, "", "stdout"), ("", long, "stderr")):
+        text, *_ = srr.run_answer(HEADER, out, err, ANSWERS, 10000)
+        assert f"{name} (last {srr.OUT_CAP} chars of {len(long)}):" in text
+        assert "whole output" not in text, name
+        assert text.endswith("Parts left out are marked where they were. Nothing is owed by you on this.")
+    at_cap = "x" * srr.OUT_CAP + "\n\n"
+    text, *_ = srr.run_answer(HEADER, at_cap, None, ANSWERS, 10000)
+    assert text.endswith("That is the whole output, unedited. Nothing is owed by you on this."), "only blank lines went"
+
+
 def test_collapse_repeats():
     assert srr.collapse_repeats("a\na\na\nb") == ("a\n[the line above, 2 more times]\nb", 2)
     assert srr.collapse_repeats("w\nx\nw\nx\ny") == ("w\nx\n[the 2 lines above, 1 more time]\ny", 2)
