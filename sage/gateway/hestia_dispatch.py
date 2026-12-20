@@ -49,6 +49,7 @@ from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultE
 from sage.gateway.hestia_witness import _ENDPOINT, _Mcp, _unwrap, make_hestia_witness_fn
 from sage.gateway.pytest_verdict import report_sentence, run_report
 from sage.gateway.reference_f1a import ReferenceF1aDispatcher, retired_copy_note
+from sage.gateway.unpaired_quote import explain as explain_syntax_error
 
 # The marker the seat's run-request reader keys on (sage/scripts/seat_run_requests.py).
 _RUN_MARKER = "[request_run]"
@@ -4332,6 +4333,8 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        if staged and not headline:
+            headline = _unpaired_quote_headline(rc, errtxt, staged)
         # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
         # outcome above stays the process result. The report is read only when the output holds a pytest
         # session block and the staged script invokes pytest; it is labelled as read from the output, not
@@ -6831,6 +6834,32 @@ def _run_headline(rc: int, stderr: str, files: list, stage: str = "") -> str:
     stop = "" if exc.endswith((".", ":", "…")) else "."
     return (f"Exit {rc}. The traceback at the end of stderr ends with: {exc}{stop}{where} "
             f"Text printed above the traceback in stderr is not what ended the run.")
+
+
+def _unpaired_quote_headline(rc: int, stderr: str, staged: list) -> str:
+    """A run that never started because a triple quote is unpaired, with the line that is wrong.
+
+    Python names the last quote in the file, so the being goes to a line with nothing wrong with it
+    (unpaired_quote). Said only when stderr ends with that error in a file this run staged."""
+    if rc == 0:
+        return ""
+    end = stderr.strip().splitlines()[-1:] or [""]
+    if not end[0].startswith("SyntaxError: unterminated triple-quoted"):
+        return ""
+    named = re.findall(r'^\s*File "([^"]+)", line \d+\s*$', stderr, re.M)
+    base = os.path.basename(named[-1]) if named else ""
+    data = next((d for b, d in staged if b == base), None)
+    if data is None:
+        return ""
+    src = data.decode("utf-8", "replace")
+    try:
+        compile(src, base, "exec")
+    except SyntaxError as e:
+        line, said = explain_syntax_error(src, e)
+        return f"Exit {rc}. Python could not parse {base}, so nothing in it ran. Line {line}: {said}"
+    except ValueError:
+        pass
+    return ""
 
 
 def _run_note_core(rc: int, stderr: str, files: list) -> str:

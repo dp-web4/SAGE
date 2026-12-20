@@ -36,6 +36,7 @@ from typing import Callable, Optional
 
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope,
                                             copy_alternative, same_path_in_reach)
+from sage.gateway.unpaired_quote import explain as explain_syntax_error, locate as locate_unpaired_quote
 
 try:
     import fcntl
@@ -282,8 +283,8 @@ def _python_status(p) -> str:
         src = p.read_text(errors="replace")
         compile(src, str(p), "exec")
     except SyntaxError as e:
-        return (f" Python cannot parse {p.name} now: {e.__class__.__name__} at line "
-                f"{e.lineno}: {e.msg}. It cannot run until that line is fixed.")
+        line, said = explain_syntax_error(src, e)
+        return f" Python cannot parse {p.name} now: {e.__class__.__name__} at line {line}: {said}"
     except (OSError, ValueError):
         return ""
     return f" Python can parse {p.name} now. That is not the same as running it." + _two_programs(src)
@@ -1144,14 +1145,16 @@ def _append_must_advance(content: str, before: str) -> str:
                 f"{where}. An append must leave a working file working.")
     if state == "incomplete" and after == "incomplete" and not _not_python(content, before):
         return ""
-    stop = (err.lineno if err else None) or "?"
+    real = locate_unpaired_quote(before, err) if err else None
+    stop = (real[0] if real else err.lineno if err else None) or "?"
+    why = real[1] if real else err.msg if err else "incomplete"
     if state == "incomplete":
         return (f"The file is an unfinished program (Python stops at line {stop}: "
-                f"{err.msg if err else 'incomplete'}), and this text does not continue it: "
+                f"{why}), and this text does not continue it: "
                 f"appended, the file would no longer be a program at all.")
-    return (f"The file does not parse now: Python stops at line {stop} ({err.msg}). Appending "
+    return (f"The file does not parse now: Python stops at line {stop} ({why}). Appending "
             f"below it cannot fix that. The file would still stop at line "
-            f"{(err_after.lineno if err_after else stop)}, so this write would change the file "
+            f"{(stop if real else err_after.lineno if err_after else stop)}, so this write would change the file "
             f"without repairing it. Fix line {stop} itself with memory_edit.")
 
 
