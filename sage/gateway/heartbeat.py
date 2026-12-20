@@ -4262,9 +4262,11 @@ class SelectedTurn:
     frozen when rendered. Anything that arrives mid-beat waits for the next beat; it must never
     change who an already-rendered context is addressed to.
     """
-    __slots__ = ("cid", "seq", "speaker", "text", "asks", "answers_ask", "expects_reply", "woke", "context")
+    __slots__ = ("cid", "seq", "speaker", "text", "asks", "answers_ask", "expects_reply", "woke", "context",
+                 "older")
 
-    def __init__(self, cid: str, turn: dict, answers_ask: bool = False, woke: bool = False):
+    def __init__(self, cid: str, turn: dict, answers_ask: bool = False, woke: bool = False,
+                 older: str = ""):
         self.cid = cid
         self.seq = int(turn.get("seq") or 0)
         self.speaker = turn.get("from")
@@ -4282,6 +4284,8 @@ class SelectedTurn:
         # What this turn replies to, rendered (conversations.render_directory, SG4); set by
         # pending_selection, "" when the turn answers no ask of the being's.
         self.context = ""
+        # conversations.older_turn_note: "" for the speaker's newest turn.
+        self.older = older
 
     def render(self) -> str:
         """Only THIS turn — for the answer phase, which sends to exactly one conversation. It
@@ -4289,7 +4293,7 @@ class SelectedTurn:
         target, which is a second way to splice one conversation's words into another. The ask
         it replies to is the same conversation's, so it travels with it."""
         txt = " ".join(self.text.split())[:PENDING_CHARS]
-        out = f'In "{self.cid}", {self.speaker} said: {txt}'
+        out = f'In "{self.cid}", {self.speaker} said{f" ({self.older})" if self.older else ""}: {txt}'
         return out + ("\n" + self.context if self.context else "")
 
 
@@ -4577,18 +4581,22 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
     LAST_PENDING_SCAN = None
     LAST_ANSWER_CONTEXT = None
     try:
+        from sage.gateway import conversations as _conv
         ids, pend = pending_turns(instance, member)
         LAST_PENDING_SCAN = [[cid, t.get("seq")] for cid, t in pend if isinstance(t, dict) and t.get("from") != member]
         if pend:
             lines = []
+            older = {}        # (cid, seq) -> conversations.older_turn_note, "" for a speaker's newest turn
             for cid, t in pend:
+                older[(cid, t.get("seq"))] = note = _conv.older_turn_note(
+                    _conv.recent(instance, cid, limit=200), member, t)
                 txt = " ".join(str(t.get("text") or "").split())
                 if len(txt) > PENDING_CHARS:
                     txt = (txt[:PENDING_CHARS].rstrip()
                            + f" …[the beat cut this turn here; {len(txt) - PENDING_CHARS} more "
                              f"chars were not shown. It is seq {t.get('seq')}: memory_read path "
                              f"conversations/{cid}.jsonl start_line {t.get('seq')}]")
-                lines.append(f'- in "{cid}", {t.get("from")} said: {txt}')
+                lines.append(f'- in "{cid}", {t.get("from")} said{f" ({note})" if note else ""}: {txt}')
             # THE SEQ IS SAID HERE, WITH WHAT NAMING IT DOES. Since #675 a say closes only the turns its
             # `answers` names, and this block (the reflect turn carries no conversation block) showed no
             # seq and never mentioned answers. Measured on legion-being 2026-11-26..12-01: 110 of its 112
@@ -4629,7 +4637,8 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
             # back to dp (91% verbatim). Before `say` refused placeholders the same slot was
             # filled with ".." (seq 52, 56, 58). A turn that asks nothing is not a debt.
             who = t.get("from")
-            sel = SelectedTurn(cid, t, answers_the_being(instance, cid, member, t), woke=woke_hit)
+            sel = SelectedTurn(cid, t, answers_the_being(instance, cid, member, t), woke=woke_hit,
+                               older=older.get((cid, t.get("seq")), ""))
             # THE BEING'S LAST ASK, beside the turn (SG4; conversations.prior_ask, the same predicate the
             # conversation block uses). The reflect turn's context is compact by design and carries no
             # conversation block, so "dp replied to what you asked for" was the whole of what it knew about
@@ -4690,8 +4699,10 @@ def pending_selection(instance: Path, member: str, woke: Optional[list] = None) 
                 # with no "?" and no request phrase; told "asked nothing", the being repeated
                 # that there was no instruction. Absence of a question is not absence of an
                 # instruction. The durable fix is speaker-declared `expects:` metadata.
+                # "last said" only of the speaker's newest turn: an older one can be selected.
+                _what = (f'seq {sel.seq} ({sel.older})' if sel.older else f'what {who} last said')
                 first = (f'FIRST, before the numbered writes below: no question or request for a '
-                         f'reply was detected in what {who} last said, so no reply is owed. It may '
+                         f'reply was detected in {_what}, so no reply is owed. It may '
                          f'still tell you to do something; whether you do it is your choice. If '
                          f'you have something of your own to add — a follow-up question, or what '
                          f'you will do now — call say with to set to {_to}. The writes below happen '
