@@ -1526,6 +1526,13 @@ def render_for_being(instance: Path, me: str, per_conv: int = 12,
         # being was paying rent on its own finished conversations.
         mine = [int(t.get("seq", 0)) for t in turns if t.get("from") == me]
         answered_upto = max(mine) if mine else 0
+        # POSITION IS NOT AN ANSWER. A turn the being's later turn did not name is still open: `unanswered`
+        # says so, the beat selects it, and the line under this block calls it "still yours to answer". Cut
+        # to the answered cap it loses its middle, where a short act list sits. cbp-being 2026-12-20: seat
+        # seq 20740 (494 chars: one edit, "Then run it") arrived 6 s before the being's seq 20741, which named
+        # only 20738. The next beat selected 20740 and was shown it without the `new:` value or the "run it".
+        still_open = {t.get("seq") for t in unanswered(instance, m["id"], me, drop_superseded=True)
+                      if t.get("via") != "voice"}
         # The refutation goes in the turn's HEADER, before its text. A turn is often several
         # paragraphs, and a marker appended to the end is read last, after the claim has
         # already been taken as current — measured 2026-09-16 on the live render: 5 of
@@ -1552,7 +1559,7 @@ def render_for_being(instance: Path, me: str, per_conv: int = 12,
                   f"- **{t['from']}{' (you)' if t.get('from') == me else ''}** (seq {t.get('seq')}, {t['ts']})"
                   + _provenance_tag(t))
                  + (_refuted_mark(t.get("text", ""), refuted) if t.get("from") == me else "")
-                 + f": {_shown_text(t, _cap_for(t, me, answered_upto, turn_chars, answered_cap), m['id'])}"
+                 + f": {_shown_text(t, turn_chars if t.get('seq') in still_open else _cap_for(t, me, answered_upto, turn_chars, answered_cap), m['id'])}"
                  for t in turns]
         # SG4: what fell off the window, one openable line each (directory_entries). Only when the instance
         # turns it on and something was cut, so a full rung, and every other instance, pays nothing.
