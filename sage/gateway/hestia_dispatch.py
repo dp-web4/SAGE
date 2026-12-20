@@ -34,6 +34,7 @@ Invariants (same as the reference this wraps):
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -4332,7 +4333,7 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
-        unsaved = _unsaved_file(errtxt) if headline else ""
+        unsaved = _unsaved_file(errtxt, dict(staged)) if headline else ""
         if unsaved:
             headline += " " + _no_folder_said(unsaved)
         # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
@@ -4351,7 +4352,7 @@ class HestiaF1aDispatcher:
         if outside:
             result["outside_the_sandbox"] = " ".join(outside)
         result.update({"stdout": out.strip(), "stderr": errtxt.strip(),
-                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt,
+                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt, sources=dict(staged),
                                          instance=self.memory_root)})
         if not seatbelt:
             mounts, skipped, mask = grant_mounts
@@ -6203,7 +6204,7 @@ def _run_reach_note(mounts: list, skipped: list, mask_home: bool = False) -> str
 
 
 def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: bool = False,
-              instance=None) -> str:
+              instance=None, sources: Optional[dict] = None) -> str:
     """The run's note, plus one fact when its output names a hardware device (_device_note), and one when
     it reports on this machine's processes, services or ports (_host_note). `seatbelt`: the run was a
     macOS sandbox-exec run, which has no process namespace of its own (legion's review of #700)."""
@@ -6220,7 +6221,7 @@ def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: boo
     if missing:
         note += " " + _module_note(missing[-1])
     absent = _missing_file(stderr)
-    if absent and _unsaved_file(stderr):
+    if absent and _unsaved_file(stderr, sources):
         note += " " + _no_folder_said(absent)
     elif absent:
         note += " " + _missing_file_note(absent, files)
@@ -6575,7 +6576,55 @@ def _missing_file_note(path: str, files: list = ()) -> str:
 _OPEN_TO_WRITE = re.compile(r"""\bopen\((?:.*?,\s*)?(?:mode\s*=\s*)?(['"])[rbtU+]*[wax][bt+]*\1""")
 
 
-def _unsaved_file(stderr: str) -> str:
+_WRITE_MODE = re.compile(r"[rbtU+]*[wax][bt+]*")
+#: the marks Python 3.11+ prints under a frame's source line, below the four spaces the line itself gets
+_TB_MARKS = re.compile(r" {4}( *)([~^]+)\s*")
+
+
+def _opens_to_write(call: ast.Call) -> bool:
+    """open(p, "w"), io.open(p, mode="a"), p.open("w"): the mode written in the call itself."""
+    named = isinstance(call.func, ast.Name)
+    if (call.func.id if named else getattr(call.func, "attr", "")) != "open":
+        return False
+    said = [k.value for k in call.keywords if k.arg == "mode"] or call.args[1 if named else 0:2]
+    return any(isinstance(m, ast.Constant) and isinstance(m.value, str) and _WRITE_MODE.fullmatch(m.value)
+               for m in said)
+
+
+def _raised_opening_to_write(path: str, lineno: int, shown: str, below: str, sources: dict) -> bool:
+    """Was the call that raised, in this frame, an open() in a mode that creates the file?
+
+    THE CALL, NOT THE LINE (review of #1028). open("out.txt", "w").write(open("data/x.npy").read()) raises on the
+    read, and the line holds a write too; `with open(` split over lines prints no mode at all. Python marks where
+    the call begins, and a staged file's own source gives the rest of it. With no marks, as before 3.11 or when the
+    call is the whole line, the open() calls on the line must all write. A library's frame has only its text."""
+    shown = shown.strip()
+    marks = _TB_MARKS.fullmatch(below)
+    start, end = marks.span(2) if marks else (4, 4 + len(shown))
+    start, end = start - 4, end - 4
+    data = sources.get(path.removeprefix(_RUN_WORK))
+    if data is not None and len(data) <= RUN_SOURCE_SCAN_BYTES:
+        text = data.decode("utf-8", "replace")
+        try:
+            calls = [n for n in ast.walk(ast.parse(text)) if isinstance(n, ast.Call) and n.lineno == lineno]
+            line = text.split("\n")[lineno - 1]
+        except (SyntaxError, ValueError, RecursionError, MemoryError, IndexError):
+            calls = []
+        if calls and not marks:
+            opens = [c for c in calls if getattr(c.func, "id", getattr(c.func, "attr", "")) == "open"]
+            return bool(opens) and all(map(_opens_to_write, opens))
+        if calls:
+            indent = len(line) - len(line.lstrip())
+            first, last = (len(line[:indent + n].encode()) for n in (start, end))
+            calls = [c for c in calls if c.col_offset == first]
+            calls = [c for c in calls if (c.end_lineno, c.end_col_offset) == (lineno, last)] or [
+                c for c in calls if c.end_lineno > lineno]
+        if calls:
+            return any(map(_opens_to_write, calls))
+    return bool(_OPEN_TO_WRITE.search(shown[start:end]))
+
+
+def _unsaved_file(stderr: str, sources: Optional[dict] = None) -> str:
     """The path in a folder the run did not have, when the run stopped on SAVING to it; else "".
 
     A SAVE THAT FINDS NO FILE IS MISSING ITS FOLDER. cbp-being, 2026-12-20 18:10Z..18:26Z: a script that had
@@ -6585,7 +6634,8 @@ def _unsaved_file(stderr: str) -> str:
     eight runs in three beats, the same error every time. The folder was never named.
     Measured on its heartbeats, 2026-10-19..12-20: 31 runs ended this way.
 
-    Read off the last frame's own source line, since a caller's line can hold an open() that did not raise.
+    Read off the last frame's own call, since a caller's line can hold an open() that did not raise.
+    `sources`: the staged files, base name to bytes (_raised_opening_to_write).
     pathlib's write_text opens through a frame of its own, so its frames are read as one."""
     path = _missing_file(stderr)
     if "/" not in path.removeprefix(_RUN_WORK):
@@ -6595,7 +6645,8 @@ def _unsaved_file(stderr: str) -> str:
         m = _TB_FRAME.match(lines[i])
         if not m:
             continue
-        if i + 1 < len(lines) and _OPEN_TO_WRITE.search(lines[i + 1]):
+        if i + 1 < len(lines) and _raised_opening_to_write(
+                m.group(1), int(m.group(2)), lines[i + 1], (lines + [""])[i + 2], sources or {}):
             return path
         if "pathlib" not in m.group(1):
             return ""

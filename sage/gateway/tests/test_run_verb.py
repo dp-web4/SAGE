@@ -1663,11 +1663,11 @@ def test_check_says_ci_and_the_census_box_does_not(monkeypatch):
 
 
 def _traceback_of(tmp_path, body):
-    """The stderr a real Python prints for `body`, run in an empty folder as t.py."""
+    """The stderr a real Python prints for `body`, run as t.py in an empty folder, which the box calls /work."""
     (tmp_path / "t.py").write_text(body)
     r = subprocess.run([sys.executable, "t.py"], cwd=tmp_path, capture_output=True, text=True, timeout=60)
     assert r.returncode == 1, r.stderr
-    return r.stderr
+    return r.stderr.replace(f"{tmp_path}/", "/work/")
 
 
 @pytest.mark.parametrize("body", [
@@ -1677,6 +1677,14 @@ def _traceback_of(tmp_path, body):
     'from pathlib import Path\nPath("scratch/out.md").write_text("x")\n',
     'from pathlib import Path\nPath("scratch/out.md").open("w")\n',
     'import numpy as np\nnp.save("scratch/out.npy", np.zeros(2))\n',
+    # the call split over lines: the traceback prints its first line only (review of #1028)
+    'with open(\n    "scratch/out.md", "w"\n) as f:\n    pass\n',
+    'if True:\n    f = open(\n        "scratch/out.md",\n        mode="a",\n    )\n',
+    'open(\n    "scratch/out.md", "w"\n).write("x")\n',
+    'from pathlib import Path\nPath("scratch/out.md").open(\n    "w")\n',
+    # a read and a write on one line, and the write raised
+    'open("t.py").read(); open("scratch/out.md", "w")\n',
+    's = "é"; open("scratch/out.md", "w").write(s)\n',
 ])
 def test_a_save_into_a_missing_folder_names_the_folder(tmp_path, body):
     """cbp-being, 2026-12-20: eight runs in three beats stopped on saving to scratch/, and it kept making the file."""
@@ -1684,7 +1692,7 @@ def test_a_save_into_a_missing_folder_names_the_folder(tmp_path, body):
     if "numpy" in body:
         pytest.importorskip("numpy")
     err = _traceback_of(tmp_path, body)
-    note = _run_note(1, err, ["t.py"])
+    note = _run_note(1, err, ["t.py"], sources={"t.py": body.encode()})
     assert "the folder 'scratch/', not the file" in note and "save to 'out." in note
     assert "request_run" not in note
 
@@ -1712,6 +1720,13 @@ def test_the_headline_of_a_failed_save_names_the_folder_and_survives_compaction(
     (home / "scratch" / "save.py").write_text("open('scratch/out.md').read()\n")
     r = d._do_run(BeingIntent("run", {"path": "scratch/save.py"})).result
     assert r["exit"] == 1 and "not the file" not in r["headline"] + r["note"], r
+    # both shapes of the review of #1028, with the source the verb passes
+    (home / "scratch" / "save.py").write_text("open('out.txt', 'w').write(open('data/x.npy').read())\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/save.py"})).result
+    assert r["exit"] == 1 and "not the file" not in r["headline"] + r["note"] and "request_run" in r["note"], r
+    (home / "scratch" / "save.py").write_text("with open(\n    'scratch/out.md', 'w'\n) as f:\n    pass\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/save.py"})).result
+    assert "not the file" in r["headline"] and "not the file" in r["note"] and "request_run" not in r["note"], r
 
 
 @pytest.mark.parametrize("body", [
@@ -1721,8 +1736,12 @@ def test_the_headline_of_a_failed_save_names_the_folder_and_survives_compaction(
     'from pathlib import Path\nPath("data/w").read_text()\n',
     # the line that raised is load's, though its caller's line opens a file to write
     'def load(p):\n    return open(p).read()\nopen("out.txt", "w").write(load("data/x.npy"))\n',
+    # one line, one frame: the read inside the write raised (review of #1028)
+    'open("out.txt", "w").write(open("data/x.npy").read())\n',
+    'open("out.txt", "w").write(open(\n    "data/x.npy").read())\n',
+    'with open(\n    "data/x.npy"\n) as f:\n    open("out.txt", "w")\n',
 ])
 def test_a_missing_file_that_was_being_read_keeps_its_own_note(tmp_path, body):
     from sage.gateway.hestia_dispatch import _run_note
-    note = _run_note(1, _traceback_of(tmp_path, body), ["t.py"])
+    note = _run_note(1, _traceback_of(tmp_path, body), ["t.py"], sources={"t.py": body.encode()})
     assert "not the file" not in note and "says nothing about your disk" in note
