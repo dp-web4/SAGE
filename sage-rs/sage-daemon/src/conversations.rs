@@ -72,6 +72,11 @@ pub struct Turn {
     /// (GPT on SAGE #337). dp, 2026-10-03: "include a note that it's a test message".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<String>,
+    /// EARLIER TURNS OF THIS SPEAKER THAT IT DECLARES DONE (SAGE #866): nothing in them is waiting on
+    /// anyone. `conversations.py::open_turns` stops offering them as unanswered. `append_closing`
+    /// accepts only seqs of turns the same speaker already has in this log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closes: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -302,6 +307,24 @@ fn next_seq(instance: &Path, id: &str, lines: &[String]) -> Result<u64, String> 
 
 pub fn append_via(instance: &Path, id: &str, speaker: &str, text: &str,
                   via: Option<&str>) -> Result<Turn, String> {
+    append_closing(instance, id, speaker, text, via, &[])
+}
+
+/// The seqs in `closes` that are not a turn `speaker` already has in this log.
+fn not_own_turns(lines: &[String], speaker: &str, closes: &[u64]) -> Vec<u64> {
+    let own: std::collections::HashSet<u64> = lines.iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("from").and_then(|f| f.as_str()) == Some(speaker))
+        .filter_map(|v| v.get("seq").and_then(|s| s.as_u64()))
+        .collect();
+    closes.iter().copied().filter(|s| !own.contains(s)).collect()
+}
+
+/// `append_via`, with the speaker's earlier turns it declares done (`Turn::closes`). A seq that is
+/// not an earlier turn of the same speaker refuses the whole turn and writes nothing: a speaker may
+/// close what it said itself, never what someone else is waiting on.
+pub fn append_closing(instance: &Path, id: &str, speaker: &str, text: &str,
+                      via: Option<&str>, closes: &[u64]) -> Result<Turn, String> {
     let meta = get_meta(instance, id).ok_or_else(|| format!("no such conversation: {id}"))?;
     let text = text.trim();
     if text.is_empty() {
@@ -331,6 +354,13 @@ pub fn append_via(instance: &Path, id: &str, speaker: &str, text: &str,
 
     f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let lines: Vec<String> = BufReader::new(&f).lines().map_while(Result::ok).collect();
+    let foreign = not_own_turns(&lines, speaker, closes);
+    if !foreign.is_empty() {
+        return Err(format!(
+            "closes names {foreign:?}, not an earlier turn of {speaker}'s in '{id}', so nothing was \
+             written. closes takes the seq numbers of your own earlier turns here"
+        ));
+    }
     let seq = next_seq(instance, id, &lines)?;
 
     let turn = Turn {
@@ -342,6 +372,7 @@ pub fn append_via(instance: &Path, id: &str, speaker: &str, text: &str,
         beat: None,
         via: via.map(str::to_string),
         trial: None,
+        closes: closes.to_vec(),
     };
     let line = serde_json::to_string(&turn).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
@@ -532,7 +563,7 @@ mod tests {
         let t = |from: &str| Turn {
             ts: String::new(), seq: 0, from: from.into(), text: String::new(),
             witness: None, beat: None,
-            via: None, trial: None,
+            via: None, trial: None, closes: vec![],
         };
         let nowhere = std::env::temp_dir().join("conv-rs-no-seen");
         let aw = |ts: &[Turn]| awaiting(&nowhere, "x", ts, "being");
@@ -635,7 +666,7 @@ mod cross_writer_tests {
         let mine = serde_json::to_string(&Turn {
             ts: iso_utc_now(), seq: 3, from: "dp".into(), text: "x".into(),
             witness: None, beat: None,
-            via: None, trial: None,
+            via: None, trial: None, closes: vec![],
         }).unwrap();
         let v: serde_json::Value = serde_json::from_str(&mine).unwrap();
         assert!(v.get("from").is_some(), "the field is `from`, not `from_`: {mine}");
