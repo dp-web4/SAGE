@@ -114,6 +114,58 @@ def test_a_long_traceback_takes_priority_over_lifting():
     assert "Lines with numbers" not in text
 
 
+_LIB = "/home/u/.local/lib/python3.12/site-packages/torch/nn/"
+
+
+def _torch_crash(line):
+    return (f'Traceback (most recent call last):\n  File "/home/u/scratch/xor.py", line 474, in <module>\n    main()\n'
+            f'  File "/home/u/scratch/xor.py", line {line}, in main\n    loss = criterion(outputs, y_batch)\n'
+            "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+            + "".join(f'  File "{_LIB}{f}.py", line {n}, in {fn}\n    return self._step(*args, **kwargs)\n'
+                      "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+                      for f, n, fn in (("modules/module", 1739, "_wrapped_call_impl"), ("modules/module", 1750, "_call_impl"),
+                                       ("modules/loss", 821, "forward"), ("functional", 3639, "bce")))
+            + "ValueError: Target size (torch.Size([16])) must be the same as input size (torch.Size([16, 1]))\n")
+
+
+def test_the_12_20_crash_shows_the_scripts_own_line():
+    out = "".join(f"  Epoch {i}/100: loss={i / 8:.4f}, accuracy=0.9{i:03d}\n" for i in range(300)) + "  3-Layer MLP: accuracy = 0.9200\n"
+    err = _torch_crash(443)
+    before = srr._compose(HEADER, srr._block("stdout", out), [], 0, srr._block("stderr", err), ANSWERS,
+                          "That is the whole output, unedited. Nothing is owed by you on this.")
+    assert "ValueError: Target size" in _shown(before) and "line 443" not in _shown(before), "the defect"
+    text, *_ = srr.run_answer(HEADER, out, err, ANSWERS, CAP)
+    shown = _shown(text)
+    assert 'xor.py", line 443, in main' in shown, shown
+    assert "[4 library frames not shown, the last in bce]" in shown
+    assert "ValueError: Target size (torch.Size([16])) must be the same as input size (torch.Size([16, 1]))" in shown
+    assert len(out) > srr.OUT_CAP and "whole output" not in text
+    assert text.endswith("Parts left out are marked where they were. Nothing is owed by you on this.")
+
+
+def test_fold_library_frames_keeps_every_frame_outside_the_libraries():
+    callback = ('Traceback (most recent call last):\n  File "/h/a.py", line 1, in <module>\n    run(f)\n'
+                '  File "/usr/lib/python3.12/runpy.py", line 2, in run\n    f()\n'
+                '  File "/h/a.py", line 9, in f\n    g(1)\n'
+                '  File "/usr/lib/python3/dist-packages/numpy/x.py", line 3, in g\n    raise E\nE: no\n    detail\n')
+    got, n = srr.fold_library_frames(callback)
+    assert n == 2
+    assert got == ('Traceback (most recent call last):\n  File "/h/a.py", line 1, in <module>\n    run(f)\n'
+                   '  [1 library frame not shown, the last in run]\n  File "/h/a.py", line 9, in f\n    g(1)\n'
+                   '  [1 library frame not shown, the last in g]\nE: no\n    detail\n')
+
+
+def test_fold_library_frames_leaves_the_rest_alone():
+    for err in ("", "warning: x\n", 'Traceback (most recent call last):\n  File "/h/a.py", line 1, in f\n    g()\nE: no\n',
+                'Traceback (most recent call last):\n  File "/x/site-packages/p.py", line 1, in f\n    g()\nE: no\n'):
+        assert srr.fold_library_frames(err) == (err, 0)
+
+
+def test_a_crash_that_fits_keeps_its_library_frames():
+    text, *_ = srr.run_answer(HEADER, "", _torch_crash(443), ANSWERS, 4000)
+    assert "functional.py" in text and "not shown" not in text and "whole output, unedited" in text
+
+
 def test_an_answer_that_fits_is_unchanged():
     text, lifted, dropped = srr.run_answer(HEADER, "loss 0.1\nloss 0.1\n", "", ANSWERS, CAP)
     assert (lifted, dropped) == (0, 0)
