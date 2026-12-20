@@ -11,6 +11,7 @@ The tests below are legion's, carried over; the toolset one is adjusted for main
 toolset, and the last two are new.
 """
 import os
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -1659,3 +1660,69 @@ def test_check_says_ci_and_the_census_box_does_not(monkeypatch):
     if pre:
         assert " --setenv CI 1 " in pre
     assert "CI" not in run_census.box_command("/tmp/stage")
+
+
+def _traceback_of(tmp_path, body):
+    """The stderr a real Python prints for `body`, run in an empty folder as t.py."""
+    (tmp_path / "t.py").write_text(body)
+    r = subprocess.run([sys.executable, "t.py"], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1, r.stderr
+    return r.stderr
+
+
+@pytest.mark.parametrize("body", [
+    'with open("scratch/out.md", "w") as f: pass\n',
+    'open("scratch/out.md", mode="a")\n',
+    'p = "scratch/out.md"\nopen(p, "w+b")\n',
+    'from pathlib import Path\nPath("scratch/out.md").write_text("x")\n',
+    'from pathlib import Path\nPath("scratch/out.md").open("w")\n',
+    'import numpy as np\nnp.save("scratch/out.npy", np.zeros(2))\n',
+])
+def test_a_save_into_a_missing_folder_names_the_folder(tmp_path, body):
+    """cbp-being, 2026-12-20: eight runs in three beats stopped on saving to scratch/, and it kept making the file."""
+    from sage.gateway.hestia_dispatch import _run_note
+    if "numpy" in body:
+        pytest.importorskip("numpy")
+    err = _traceback_of(tmp_path, body)
+    note = _run_note(1, err, ["t.py"])
+    assert "the folder 'scratch/', not the file" in note and "save to 'out." in note
+    assert "request_run" not in note
+
+
+@needs_bwrap
+def test_the_headline_of_a_failed_save_names_the_folder_and_survives_compaction(tmp_path):
+    """Through the verb: the being's window cuts the note, so the fact is in the headline, at its longest too."""
+    import json
+    from sage.gateway.being_tool_loop import HEADLINE_KEEP_MAX
+    from sage.gateway.hestia_dispatch import _no_folder_said, _run_headline
+    long = "s/" + "n" * 400 + ".md"
+    err = ('Traceback (most recent call last):\n  File "/work/t.py", line 9, in <module>\n    main()\n'
+           f'  File "/work/t.py", line 5, in main\n    with open("{long}", "w") as f:\n'
+           f"FileNotFoundError: [Errno 2] No such file or directory: '{long}'\n")
+    assert len(json.dumps(_run_headline(1, err, ["t.py"]) + " " + _no_folder_said(long))) < HEADLINE_KEEP_MAX
+    d, home = _run_dispatcher(tmp_path)
+    (home / "scratch" / "save.py").write_text("print('acc 0.5')\nopen('scratch/out.md', 'w').write('x')\n")
+    (home / "scratch" / "out.md").write_text("made in the home first\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/save.py"})).result
+    assert r["exit"] == 1 and "the folder 'scratch/', not the file" in r["headline"], r
+    assert "request_run" not in r["note"]
+    # the way out it names works, and a read still gets no such sentence
+    (home / "scratch" / "save.py").write_text("print('acc 0.5')\nopen('out.md', 'w').write('x')\n")
+    assert d._do_run(BeingIntent("run", {"path": "scratch/save.py"})).result["exit"] == 0
+    (home / "scratch" / "save.py").write_text("open('scratch/out.md').read()\n")
+    r = d._do_run(BeingIntent("run", {"path": "scratch/save.py"})).result
+    assert r["exit"] == 1 and "not the file" not in r["headline"] + r["note"], r
+
+
+@pytest.mark.parametrize("body", [
+    'open("data/x.npy")\n',
+    'open("data/x.npy", "r+")\n',
+    'open("x.npy")\n',
+    'from pathlib import Path\nPath("data/w").read_text()\n',
+    # the line that raised is load's, though its caller's line opens a file to write
+    'def load(p):\n    return open(p).read()\nopen("out.txt", "w").write(load("data/x.npy"))\n',
+])
+def test_a_missing_file_that_was_being_read_keeps_its_own_note(tmp_path, body):
+    from sage.gateway.hestia_dispatch import _run_note
+    note = _run_note(1, _traceback_of(tmp_path, body), ["t.py"])
+    assert "not the file" not in note and "says nothing about your disk" in note

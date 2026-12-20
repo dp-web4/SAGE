@@ -4332,6 +4332,9 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        unsaved = _unsaved_file(errtxt) if headline else ""
+        if unsaved:
+            headline += " " + _no_folder_said(unsaved)
         # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
         # outcome above stays the process result. The report is read only when the output holds a pytest
         # session block and the staged script invokes pytest; it is labelled as read from the output, not
@@ -6217,7 +6220,9 @@ def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: boo
     if missing:
         note += " " + _module_note(missing[-1])
     absent = _missing_file(stderr)
-    if absent:
+    if absent and _unsaved_file(stderr):
+        note += " " + _no_folder_said(absent)
+    elif absent:
         note += " " + _missing_file_note(absent, files)
     if rc != 0 and _ARGV_SAID.search(said):
         note += " " + _NO_ARGV_NOTE
@@ -6563,6 +6568,46 @@ def _missing_file_note(path: str, files: list = ()) -> str:
             f"as 'data' arrives under its base name only (data/x.npy is x.npy), so copying cannot make a path "
             f"with a directory in it resolve. To run this file against your home as it is, request_run asks "
             f"your seat to run it there, and the seat decides.")
+
+
+#: open() in a mode that creates the file, as a traceback prints the line: open(p, "w"), open(f, mode="w+b"),
+#: and pathlib's p.open("w"). A plain open("w") reads a file called w, which is not a path with a folder.
+_OPEN_TO_WRITE = re.compile(r"""\bopen\((?:.*?,\s*)?(?:mode\s*=\s*)?(['"])[rbtU+]*[wax][bt+]*\1""")
+
+
+def _unsaved_file(stderr: str) -> str:
+    """The path in a folder the run did not have, when the run stopped on SAVING to it; else "".
+
+    A SAVE THAT FINDS NO FILE IS MISSING ITS FOLDER. cbp-being, 2026-12-20 18:10Z..18:26Z: a script that had
+    trained to the end stopped at open("scratch/<name>.md", "w"). Both the headline and the note named the file,
+    and the note was the one for a READ: the home is not in there, request_run can run it against the home. The
+    being sent the request_run, made the file with memory_write, then with a second script, and kept rerunning:
+    eight runs in three beats, the same error every time. The folder was never named.
+    Measured on its heartbeats, 2026-10-19..12-20: 31 runs ended this way.
+
+    Read off the last frame's own source line, since a caller's line can hold an open() that did not raise.
+    pathlib's write_text opens through a frame of its own, so its frames are read as one."""
+    path = _missing_file(stderr)
+    if "/" not in path.removeprefix(_RUN_WORK):
+        return ""
+    lines = stderr[:stderr.rfind("FileNotFoundError: ")].splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = _TB_FRAME.match(lines[i])
+        if not m:
+            continue
+        if i + 1 < len(lines) and _OPEN_TO_WRITE.search(lines[i + 1]):
+            return path
+        if "pathlib" not in m.group(1):
+            return ""
+    return ""
+
+
+def _no_folder_said(path: str) -> str:
+    """What to do about _unsaved_file's path. In the headline too: the note is the part a being's window cuts."""
+    folder, _, name = _json_clip(path, RUN_HEADLINE_SRC_MAX).rpartition("/")
+    return (f"That was a save, and what is missing is the folder '{folder}/', not the file: a run starts in /work "
+            f"with only the files it named, and no folders. Making the file in your home first does not change that. "
+            f"Print the result, which is kept. A save to '{name}' with no folder works, but is gone when the run ends.")
 
 
 # A RERUN OF THE SAME BYTES SAID NOTHING ABOUT THE FIRST. sprout-being, 2026-11-11: at 04:15Z it settled why
