@@ -1812,7 +1812,13 @@ RUN_FSIZE_BYTES = 512 << 20           # any one file the run writes, its output 
 # it lacked a root entry, that a user it wanted existed at 65534, then that none did, and asked for
 # write access to the account list over and over. These three are world-readable on every seat and
 # hold no secret (passwords live in /etc/shadow, which stays out). -try: a seat without one mounts none.
+#
+# THE FONT CONFIG (#929). Without it, every matplotlib run wrote "Fontconfig error: Cannot load default
+# config file" as the first line of stderr, above any real traceback. It stops nothing, but cbp-being took
+# it for the cause of a failed run again and again: journal and todo entries from 2026-11-27 on, a search
+# of /etc asked for on 12-19, and on 12-20 a beat that left a half-made fix to pip-install fontconfig.
 RUN_ETC_BINDS = (" --ro-bind-try /etc/matplotlibrc /etc/matplotlibrc"
+                 " --ro-bind-try /etc/fonts /etc/fonts"
                  " --ro-bind-try /etc/passwd /etc/passwd --ro-bind-try /etc/group /etc/group"
                  " --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf")
 RUN_MIN_S = 30                        # a beat with less than this left starts no run (Nova)
