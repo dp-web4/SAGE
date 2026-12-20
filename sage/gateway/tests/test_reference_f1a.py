@@ -746,6 +746,14 @@ def test_range_receipt_names_the_lost_main_loop_and_not_the_rewritten_def():
     assert "def draw" not in said, got
 
 
+def test_range_receipt_names_one_of_two_loops_with_the_same_header():
+    before = "items = [1]\nfor item in items:\n    print(item)\nfor item in items:\n    print(-item)\n"
+    one, two = "for item in items:\n    print(item)\n", "for item in items:\n    print(-item)\n"
+    got = _range_edit_receipt(before, 2, 5, one)
+    assert got.count("'for item in items:'") == 1 and "does not put it back" in got, got
+    assert "This removed" not in _range_edit_receipt(before, 2, 5, two + one)
+
+
 def test_range_receipt_is_quiet_when_the_new_text_keeps_the_def_and_the_loop():
     got = _range_edit_receipt(_PLOT, 1, 6, "def draw(x):\n    print(x + 1)\n\nfor item in [3, 4]:\n"
                                            "    draw(item)\n")

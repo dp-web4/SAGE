@@ -844,7 +844,13 @@ def _defs_removed(removed: str, new: str = "", py: bool = False) -> str:
         for kw in dict.fromkeys(k for k, _ in had):
             left = [ln for k, ln in has if k == kw]
             short = sum(k == kw for k, _ in had) - len(left)
-            gone += [ln for k, ln in had if k == kw and ln not in left][:max(short, 0)]
+            lost = []
+            for ln in (ln for k, ln in had if k == kw):
+                if ln in left:
+                    left.remove(ln)    # one for one: two equal headers and one put back is one lost
+                else:
+                    lost.append(ln)
+            gone += lost[:max(short, 0)]
     if not gone:
         return ""
     return ("\nThis removed " + ", ".join(f"'{n}'" for n in gone)
