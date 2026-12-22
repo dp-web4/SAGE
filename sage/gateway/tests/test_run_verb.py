@@ -1612,6 +1612,13 @@ def test_code_or_a_value_sent_as_data_is_told_what_was_counted_and_the_route():
     with pytest.raises(ValueError) as e:
         run_command({"path": "e.py", "data": "['my file.py']"}, ctx)
     assert "'my file.py'" in str(e.value) and "whitespace" in str(e.value)
+    # code inside a list entry is named as code on every list route (legion review of #1030, note 1)
+    for shape in ("['x = 1', 'a.py']", '["x = 1", "a.py"]', ["x = 1", "a.py"], ["print(x)\n"]):
+        with pytest.raises(ValueError, match="reads as code or a value") as e:
+            run_command({"path": "e.py", "data": shape}, ctx)
+        assert "memory_edit" in str(e.value), shape
+    # a code mark without whitespace is a legal path character, not code
+    assert run_command({"path": "e.py", "data": ["f(1).py"]}, ctx) != none
 
 
 def test_a_mapping_of_names_to_pasted_scripts_is_told_to_write_the_files_first():
