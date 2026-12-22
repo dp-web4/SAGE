@@ -894,6 +894,51 @@ def _headline_prefix_len(body: str) -> int:
     return m.end() if m and m.end() <= HEADLINE_KEEP_MAX else 0
 
 
+def _output_ends(body: str) -> tuple:
+    """(where a `run` result's stdout ends, where its stderr ends), or (len(body), len(body)) for anything else.
+
+    A run result is `{script, files, exit, stdout, stderr, note, ...}`, and `note` is ~2 KB about the
+    sandbox, the same on every run. Cut by the body's two ends, the kept tail was always that note and
+    never the last thing the script printed (#976). Inside a JSON string every quote is escaped, so
+    these needles match only real field names, whatever the script printed."""
+    n = len(body or "")
+    if not (body or "").startswith("{"):
+        return n, n
+    out = body.find(', "stdout": "')
+    err = body.find(', "stderr": "', out) if out != -1 else -1
+    end = body.find(', "note": "', err) if err != -1 else -1
+    return (err, end) if end != -1 else (n, n)
+
+
+def _kept_ends(body: str, head: int, tail: int):
+    """(head text, tail text, characters cut, a sentence for the marker) for one elided result.
+
+    The tail is the end of the OUTPUT. When the whole output fits in head + tail it is all kept, and
+    only what follows it is cut: cbp-being 2026-12-20 17:21Z was shown a 1,203-character table with
+    two of its five rows missing, beside 800 characters of note, and filled one row in from the others
+    (it wrote 1.0000; the run had printed 0.7415).
+
+    A long stderr would crowd stdout out of the tail in the same way. Where the verdict is already in
+    the head (an exit 0, or a `headline`, which names the error), the tail is the end of stdout."""
+    out_end, end = _output_ends(body)
+    if end == len(body):
+        return body[:head], body[-tail:], len(body) - head - tail, ""
+    if end <= head + tail:
+        cut = min(head, end)
+        return (body[:cut], body[cut:end], len(body) - end,
+                " Nothing the script printed is missing: its whole stdout and stderr are here, around this "
+                "line, and what was cut is the note about the sandbox.")
+    verdict_in_head = _headline_prefix_len(body) or ', "exit": 0, ' in body[:head]
+    if end - out_end > tail // 2 and verdict_in_head and out_end > head:
+        tail = min(tail, out_end - head)
+        return (body[:head], body[out_end - tail:out_end], len(body) - head - tail,
+                " Part of what the script printed is in the cut, stderr with it; the text after this line is "
+                "the END of its stdout.")
+    tail = min(tail, end - head)
+    return (body[:head], body[end - tail:end], len(body) - head - tail,
+            " Part of what the script printed is in the cut; the text after this line is the END of its output.")
+
+
 def _convo_chars(msgs) -> int:
     """The size of a conversation in estimator characters, for the estimate AND its anchor.
 
@@ -1016,8 +1061,9 @@ def compact_convo(msgs: List[Dict[str, Any]], llm, reserve: int = _ANSWER_RESERV
         # verdict and, on FAIL, which tests failed and why) has put its answer there; cutting it
         # at 200 characters kept "FAIL -- 1 failed" and elided the names (legion-being, #272).
         h = max(h, _headline_prefix_len(body))
-        kept_head, kept_tail = body[:h], body[-(COMPACT_KEEP_CHARS - COMPACT_KEEP_CHARS // 2):]
-        elided_n = len(body) - len(kept_head) - len(kept_tail)
+        # ... and the tail is the end of the OUTPUT, not of the sandbox note after it (#976).
+        kept_head, kept_tail, elided_n, which = _kept_ends(
+            body, h, COMPACT_KEEP_CHARS - COMPACT_KEEP_CHARS // 2)
         # THE MARKER USED TO SAY "read the source again", AND THAT INSTRUCTION IS THE
         # THRASH. Measured across all beats 2026-09-13: 86.7% of memory_read calls are
         # re-reads and 48.5% are duplicates within a SINGLE beat; heartbeat.py has been
@@ -1035,7 +1081,7 @@ def compact_convo(msgs: List[Dict[str, Any]], llm, reserve: int = _ANSWER_RESERV
                  "If you need part of it, read a NARROW range of the source rather than the "
                  "whole file again — a full re-read costs more room than this elision freed.")
         out[i]["content"] = (kept_head +
-                             f"\n[… {elided_n} {_ELIDED_SIGIL} to leave room for your answer. "
+                             f"\n[… {elided_n} {_ELIDED_SIGIL} to leave room for your answer.{which} "
                              f"{where} …]\n"
                              + kept_tail)
         rec = {"index": i, "chars": elided_n, "kept": len(kept_head) + len(kept_tail)}
@@ -1076,7 +1122,7 @@ def compact_convo(msgs: List[Dict[str, Any]], llm, reserve: int = _ANSWER_RESERV
             _hl = _headline_prefix_len(body)
             if _hl:
                 first = body[:_hl]
-            last = lines[-1][:120] if len(lines) > 1 else ""
+            last = lines[-1][-120:] if len(lines) > 1 else ""   # its END: a JSON result is one long line
             ptr = (f"[result {_COLLAPSED_SIGIL} to leave room for your answer. It began: "
                    f"{first!r}" + (f" and ended: {last!r}" if last else "")
                    + f". The WHOLE result is saved as {m.group(1)} -- memory_read a narrow "
@@ -1129,14 +1175,14 @@ def compact_convo(msgs: List[Dict[str, Any]], llm, reserve: int = _ANSWER_RESERV
         keep = COMPACT_KEEP_CHARS * 4
         if len(body) > keep + COMPACT_MIN_BODY:
             h = keep // 2
-            elided_n = len(body) - keep
+            kept_head, kept_tail, elided_n, which = _kept_ends(body, h, keep - h)
             saved = _spill(spill_root, body, i, pinned)
             where = (f"the whole thing is saved as {saved}" + _decoded_where(body)
                      if saved else "read it again in a smaller range if you need the middle")
-            out[i]["content"] = (body[:h] +
+            out[i]["content"] = (kept_head +
                                  f"\n[… {elided_n} {_ELIDED_SIGIL} of your NEWEST result to leave "
-                                 f"room for your answer; {where} …]\n" + body[-(keep - h):])
-            rec = {"index": i, "chars": elided_n, "kept": keep, "newest": True}
+                                 f"room for your answer;{which} {where} …]\n" + kept_tail)
+            rec = {"index": i, "chars": elided_n, "kept": len(kept_head) + len(kept_tail), "newest": True}
             if saved:
                 rec["spill"] = saved
             elided.append(rec)
