@@ -766,6 +766,47 @@ def is_run_result(turn: dict) -> bool:
     return isinstance(turn, dict) and turn.get("via") == VIA_RUN_RESULT
 
 
+def latest_answered(turns: list, me: str) -> dict:
+    """{speaker: the highest seq of theirs that a turn of `me` names in its `answers`}."""
+    by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
+    latest: dict = {}
+    for t in turns:
+        if not isinstance(t, dict) or t.get("from") != me or not isinstance(t.get("answers"), list):
+            continue
+        for s in t["answers"]:
+            o = by_seq.get(s) if is_seq(s) else None
+            if o is not None and o.get("from") != me:
+                spk = o.get("from")
+                latest[spk] = max(latest.get(spk, -1), int(s))
+    return latest
+
+
+def older_turn_note(turns: list, me: str, turn: dict) -> str:
+    """"" when `turn` is its speaker's newest turn in `turns`; otherwise when it was said, how many
+    turns that speaker has written since, and the latest of those `me` has answered.
+
+    `superseded_seqs` hides only run results, so an older free-text turn `me` never named is still
+    offered (NOVA on #988: it may hold a request nobody resolved). It was offered with no date and
+    nothing saying the talk had moved on. cbp-being 2026-12-20 08:30Z: the seat's newest turn was
+    answered, so a 07:12Z and a 07:17Z turn came back as "not yet answered", and the reflect turn
+    took the older one's report on a since-retired file for that beat's news (the 20391/20394 shape
+    below, from a free-text turn). This states recorded facts only and decides nothing about the turn."""
+    try:
+        seq, who = int(turn.get("seq") or 0), turn.get("from")
+        since = [t for t in turns if isinstance(t, dict) and t.get("from") == who
+                 and int(t.get("seq") or 0) > seq]
+        if seq <= 0 or who == me or not since:
+            return ""
+        at = re.match(r"(\d{4}-\d\d-\d\d)T(\d\d:\d\d)", str(turn.get("ts") or ""))
+        n = len(since)
+        note = (f"an older turn{f', from {at.group(1)} {at.group(2)} UTC' if at else ''}; "
+                f"{who} has written {n} more here since")
+        ans = latest_answered(turns, me).get(who, -1)
+        return note + (f", and you have answered seq {ans}" if ans > seq else "")
+    except Exception:
+        return ""
+
+
 def superseded_seqs(turns: list, me: str, open_: list) -> set:
     """Seqs in `open_` (other speakers' turns not yet answered or not yet shown) that are SUPERSEDED:
     the turn is a RUN RESULT (`is_run_result`), and the same speaker has a later turn here that a turn
@@ -796,16 +837,7 @@ def superseded_seqs(turns: list, me: str, open_: list) -> set:
     Only an EXPLICIT answer to a later turn of the same speaker supersedes a run result (NOVA's hold on
     #675 still stands: `me` speaking about something else closes nothing, and `answers: []` names
     nothing)."""
-    by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
-    latest: dict = {}
-    for t in turns:
-        if not isinstance(t, dict) or t.get("from") != me or not isinstance(t.get("answers"), list):
-            continue
-        for s in t["answers"]:
-            o = by_seq.get(s) if is_seq(s) else None
-            if o is not None and o.get("from") != me:
-                spk = o.get("from")
-                latest[spk] = max(latest.get(spk, -1), int(s))
+    latest = latest_answered(turns, me)
     out = set()
     for o in open_:
         if not is_run_result(o) or o.get("from") == me:
