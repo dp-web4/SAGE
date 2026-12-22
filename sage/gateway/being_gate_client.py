@@ -2083,6 +2083,21 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             parsed = _json.loads(data, strict=False)
         except ValueError:
             parsed = None
+        # A QUOTED PATH WITH A SPACE WAS SPLIT INSIDE ITS QUOTES. legion-claude, reviewing SAGE
+        # #1029 (2026-12-22): "['my file.py']" is not JSON, so it fell to the prose split below
+        # and became "'my" + "file.py'"; the per-path refusal then talked about a quoted
+        # fragment, not the space. A bracketed Python literal whose items are all strings is a
+        # list of paths: read it whole (ast.literal_eval evaluates literals only, never code),
+        # so the per-path check sees "my file.py" and names the real problem. Empty entries
+        # drop, as the prose split drops them, so "['']" stays "no data".
+        if parsed is None and data.strip()[:1] == "[" and data.strip()[-1:] == "]":
+            import ast as _ast
+            try:
+                lit = _ast.literal_eval(data.strip())
+            except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                lit = None
+            if isinstance(lit, list) and all(isinstance(x, str) for x in lit):
+                parsed = [x for x in lit if x.strip()]
         if isinstance(parsed, str):
             data = parsed            # '"scratch/m.md"': one quoted path
         if isinstance(parsed, (list, dict)):

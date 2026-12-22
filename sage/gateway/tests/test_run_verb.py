@@ -1604,6 +1604,14 @@ def test_code_or_a_value_sent_as_data_is_told_what_was_counted_and_the_route():
     assert run_command({"path": "e.py", "data": "['a.py', 'b.py']"}, ctx) == two
     assert run_command({"path": "e.py", "data": "['a.py']"}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
     assert run_command({"path": "e.py", "data": "'a.py'"}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
+    # an empty quoted entry is no data, not a file named '' (legion review of #1029, note 1)
+    none = run_command({"path": "e.py", "data": []}, ctx)
+    assert run_command({"path": "e.py", "data": "['']"}, ctx) == none
+    assert run_command({"path": "e.py", "data": "''"}, ctx) == none
+    # a quoted path with a space is read whole, so the refusal names the space (note 2)
+    with pytest.raises(ValueError) as e:
+        run_command({"path": "e.py", "data": "['my file.py']"}, ctx)
+    assert "'my file.py'" in str(e.value) and "whitespace" in str(e.value)
 
 
 def test_a_mapping_of_names_to_pasted_scripts_is_told_to_write_the_files_first():
