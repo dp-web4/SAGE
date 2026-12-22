@@ -2191,9 +2191,10 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
     # code check above and was refused only as "may not contain whitespace", the same as the
     # JSON form '["x = 1", "a.py"]' already was. An entry with BOTH whitespace and a code mark
     # is refused either way (no path may hold whitespace), so naming it as code costs no real
-    # path: "scratch/f(1).py" has no whitespace and still stages.
+    # path: "scratch/f(1).py" has no whitespace and still stages. Strip first, as names does
+    # below: padding is not part of a path, so "a.py\n" stages (legion review of #1031).
     for d in data:
-        e = str(d)
+        e = str(d).strip()
         hit = re.search(r"[\n=(){};]", e)
         if hit and any(ch.isspace() for ch in e):
             raise ValueError(_run_code_as_data_refusal(
