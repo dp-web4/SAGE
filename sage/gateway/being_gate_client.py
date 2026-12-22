@@ -741,8 +741,10 @@ def _world_game_command(game: str, stepper, args: dict, ctx: Optional[dict]) -> 
     import json
     import re
     import sys
-    if not re.fullmatch(_WORLD_ID, game):
-        raise ValueError(f"game: the seat's world id {game!r} is not a valid world name")
+    if not re.fullmatch(_WORLD_ID, game) or game in GAME_PLAYABLE or game in GAME_HOLDOUTS:
+        # an ARC id may not name a world (sprout on #1032): it would shadow that game silently
+        raise ValueError(f"game: the seat's world id {game!r} is not a valid world name "
+                         "(lowercase, 3-24 characters, and not an ARC game id)")
     if not isinstance(stepper, str) or any(ch.isspace() for ch in stepper) or not os.path.isabs(stepper):
         raise ValueError(f"game: the seat's stepper for world {game!r} must be an absolute path without whitespace")
     memory_root = (ctx or {}).get("memory_root")
@@ -764,7 +766,16 @@ def _world_game_command(game: str, stepper, args: dict, ctx: Optional[dict]) -> 
     tokens = []
     for i, pr in enumerate(probes):
         if isinstance(pr, dict):
-            pr = ["ACT", pr.get("act"), pr.get("args") or {}] if pr.get("act") else ["LOOK"]
+            # sprout on #1032: a dict with no `act` used to become a LOOK silently, so a mistyped key
+            # ("action") turned the being's act into a look with no word of why. Only an explicit
+            # look (or an empty dict) is a look; anything else without `act` is refused.
+            if "act" in pr:
+                pr = ["ACT", pr.get("act"), pr.get("args", {})]
+            elif not pr or set(pr) == {"look"}:
+                pr = ["LOOK"]
+            else:
+                raise ValueError(f"game probe {i}: a world probe dict needs \"act\" (got keys "
+                                 f"{sorted(pr)}); e.g. {{\"act\": \"gather\", \"args\": {{...}}}}")
         if not isinstance(pr, (list, tuple)) or not pr:
             raise ValueError(f"game probe {i}: a world probe is [\"ACT\", act, {{args}}] or [\"LOOK\"], got {pr!r}")
         head = str(pr[0]).strip().upper()

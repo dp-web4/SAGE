@@ -76,3 +76,20 @@ def test_the_verb_is_offered_to_a_seat_with_only_world_games():
     assert "game" in toolset.unavailable(cfg={})                                # neither: unavailable
     assert "game" not in toolset.unavailable(cfg={"game_worlds": CTX["game_worlds"]})
     assert "game" not in toolset.unavailable(cfg={"game_stepper": CTX["game_stepper"]})
+
+
+def test_a_dict_probe_without_act_is_refused_not_turned_into_a_look():
+    with pytest.raises(ValueError, match='needs "act"'):
+        game_command({"game": "commons-world", "probes": [{"action": "gather", "args": {"q": 1}}]}, CTX)
+    assert game_command({"game": "commons-world", "probes": [{}]}, CTX).split()[-3] == "LOOK"
+
+
+def test_dict_form_args_are_type_checked_like_the_list_form():
+    with pytest.raises(ValueError, match="must be an object, got list"):
+        game_command({"game": "commons-world", "probes": [{"act": "say", "args": []}]}, CTX)
+
+
+def test_a_world_id_may_not_shadow_an_arc_game():
+    ctx = dict(CTX, game_worlds={"ft09": "/opt/world/stepper.py"})
+    with pytest.raises(ValueError, match="not an ARC game id"):
+        game_command({"game": "ft09"}, ctx)
