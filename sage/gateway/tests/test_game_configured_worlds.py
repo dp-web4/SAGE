@@ -93,3 +93,18 @@ def test_a_world_id_may_not_shadow_an_arc_game():
     ctx = dict(CTX, game_worlds={"ft09": "/opt/world/stepper.py"})
     with pytest.raises(ValueError, match="not an ARC game id"):
         game_command({"game": "ft09"}, ctx)
+
+
+def test_a_dict_probe_with_an_unknown_key_is_refused():
+    with pytest.raises(ValueError, match=r"unknown key\(s\) \['arg'\]"):
+        game_command({"game": "commons-world", "probes": [{"act": "gather", "arg": {"q": 1}}]}, CTX)
+
+
+def test_the_game_parameter_names_this_seats_worlds():
+    from sage.gateway import toolset
+    both = toolset.here({"game_worlds": CTX["game_worlds"], "game_stepper": CTX["game_stepper"]})
+    assert "commons-world" in both["game"][1]["game"] and "ft09" in both["game"][1]["game"]
+    only = toolset.here({"game_worlds": CTX["game_worlds"]})
+    assert "commons-world" in only["game"][1]["game"] and "default ft09" not in only["game"][1]["game"]
+    assert "game" not in toolset.here({"game_stepper": CTX["game_stepper"]}, backend="")
+    assert "commons-world" in toolset.full_text("game", {"game_worlds": CTX["game_worlds"]})

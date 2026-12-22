@@ -1804,11 +1804,16 @@ class HestiaF1aDispatcher:
             pass
         if not ok:
             tail = "\n".join((errtxt or out).strip().splitlines()[-4:])[:600]
+            worlds = getattr(self, "game_worlds", None) or {}
+            # an ARC stepper logs each applied probe to scratch/game/<id>_actions.jsonl; a world keeps its
+            # own record, and a LOOK is how the being reads it (sprout on #1032)
+            where = ("the world keeps its own record: a LOOK on the next call shows what it holds"
+                     if isinstance(worlds, dict) and game in worlds else
+                     f"it is in scratch/game/{game}_actions.jsonl; read that, not this message, for what happened")
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
                 f"game: the stepper {'exited ' + str(rc) if ran else 'could not run'} and no probe "
                 f"result was recorded — {tail or '(it said nothing)'}. If a probe was applied "
-                f"before the failure it is in scratch/game/{game}_actions.jsonl; read that, not "
-                f"this message, for what happened."))
+                f"before the failure, {where}."))
         images, captions = self._game_windows(payload)
         # EXPECT (2026-10-10): a prediction the being attached to this batch, checked by the harness
         # against the stepper's own result -- never by the being's reading of it (sage.gateway.expectations).

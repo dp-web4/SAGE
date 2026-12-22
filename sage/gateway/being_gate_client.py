@@ -770,6 +770,12 @@ def _world_game_command(game: str, stepper, args: dict, ctx: Optional[dict]) -> 
             # ("action") turned the being's act into a look with no word of why. Only an explicit
             # look (or an empty dict) is a look; anything else without `act` is refused.
             if "act" in pr:
+                extra = sorted(set(pr) - {"act", "args"})
+                if extra:
+                    # sprout on #1032: {"act": "gather", "arg": {...}} composed an act with NO args,
+                    # silently. A key beyond act/args is a typo the being should hear about.
+                    raise ValueError(f"game probe {i}: a world probe dict takes only \"act\" and \"args\"; "
+                                     f"unknown key(s) {extra}")
                 pr = ["ACT", pr.get("act"), pr.get("args", {})]
             elif not pr or set(pr) == {"look"}:
                 pr = ["LOOK"]
@@ -3999,7 +4005,8 @@ _TOOL_SCHEMAS = {
                          '{"probe": 1, "changes": true} (that move changes the board), '
                          '{"levels_completed": 2}, {"state": "WIN"}, '
                          '{"cell": [x, y], "value": 5} (checked against a LOOK in this same batch). '
-                         "A contradiction is the most informative thing a probe can return.")},
+                         "A contradiction is the most informative thing a probe can return. These "
+                         "predicates are ARC-shaped: on a WORLD game they come back unverifiable.")},
              ["probes"]),
     "camera": ("Capture ONE frame from this machine's camera into your own scratch — no "
               "stream, nothing persists across beats. The seat runs ffmpeg against /dev/"
