@@ -1489,6 +1489,23 @@ def test_a_user_site_matplotlib_plots_in_the_box_without_the_etc_bind(tmp_path, 
 
 
 @needs_bwrap
+@pytest.mark.skipif(not os.path.isfile("/etc/fonts/fonts.conf"), reason="no system font config on this seat")
+@pytest.mark.skipif(not (_user_site_matplotlib() or _box_sees_debian_matplotlib()),
+                    reason="no matplotlib the run box can import")
+def test_a_plot_in_the_box_prints_no_fontconfig_error(tmp_path, monkeypatch):
+    """#929: the line headed the stderr of every matplotlib run, and cbp-being kept reading it as the
+    reason a run failed. The second run drops only this bind, so the first one's silence is the bind's."""
+    import sage.gateway.being_gate_client as bgc
+    res = _plot_in_box(tmp_path / "with")
+    assert res["exit"] == 0 and "Fontconfig" not in res["stderr"], res
+    bind = " --ro-bind-try /etc/fonts /etc/fonts"
+    assert bind in bgc.RUN_ETC_BINDS
+    monkeypatch.setattr(bgc, "RUN_ETC_BINDS", bgc.RUN_ETC_BINDS.replace(bind, ""))
+    res = _plot_in_box(tmp_path / "without")
+    assert res["exit"] == 0 and "Fontconfig error" in res["stderr"], res
+
+
+@needs_bwrap
 @pytest.mark.skipif(not (_user_site_matplotlib() and _box_sees_debian_matplotlib()),
                     reason="needs matplotlib in both the user site and Debian's tree")
 def test_with_both_copies_the_box_imports_the_user_site_one_as_the_host_does(tmp_path, monkeypatch):
