@@ -474,12 +474,25 @@ def open_turns(turns: list, me: str) -> list[dict]:
 
     A turn of `me` with an `answers` list closes exactly the seqs it names ([] closes none); a turn
     without the field closes everything said before it, which is how every turn before the field
-    existed was read."""
+    existed was read.
+
+    A SPEAKER CAN CLOSE ITS OWN EARLIER TURNS (#866). A turn of another speaker with a `closes` list
+    takes out the turns it names that the SAME speaker said before it, and nothing else: not another
+    speaker's turn, not a later one, not itself. This is the speaker's own statement that nothing in
+    those turns is waiting, so it does not read resolution out of chronology (NOVA's holds on #675 and
+    #988 stand: a turn nobody names stays open). cbp-being 2026-12-20: six finished seat turns stayed
+    open, and whenever the being had answered the newest, the reflect ask offered one of the others as
+    waiting (09:13Z: seq 20684, two hours old, after 20692 was answered). A closed turn stays in the
+    channel, is still shown if unseen (`awaiting`), and is a valid `answers` seq."""
     tail: list[dict] = []
     for t in turns:
         if not isinstance(t, dict):
             continue
         if t.get("from") != me:
+            named = t.get("closes")
+            if isinstance(named, list):
+                done = {s for s in named if is_seq(s)}
+                tail = [o for o in tail if o.get("from") != t.get("from") or o.get("seq") not in done]
             tail.append(t)
             continue
         named = t.get("answers")

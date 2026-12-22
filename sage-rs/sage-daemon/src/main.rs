@@ -857,6 +857,9 @@ struct SayRequest {
     message: String,
     #[serde(default)]
     from: Option<String>,
+    /// Seqs of the speaker's OWN earlier turns here that it declares done (SAGE #866).
+    #[serde(default)]
+    closes: Vec<u64>,
 }
 
 /// Every conversation this being is in, most recently spoken first.
@@ -978,7 +981,12 @@ fn append_spoken(instance: &std::path::Path, id: &str, req: &SayRequest, how: Sp
         (None, Spoken::Say) => "dp".to_string(),
         (None, Spoken::RunResult) => return Err("a run result names its speaker in `from`".to_string()),
     };
-    let turn = conversations::append_via(instance, id, &speaker, &req.message, Some(how.via()))?;
+    // A run result reports one run; declaring other turns done is something a speaker says.
+    if how == Spoken::RunResult && !req.closes.is_empty() {
+        return Err("a run result takes no `closes`: send it with a say".to_string());
+    }
+    let turn = conversations::append_closing(instance, id, &speaker, &req.message, Some(how.via()),
+                                             &req.closes)?;
     Ok((speaker, turn))
 }
 
@@ -1533,6 +1541,36 @@ mod speaker_route_tests {
     fn a_run_result_names_its_speaker() {
         let dir = seat_conv();
         let req: SayRequest = serde_json::from_str(r#"{"message":"[request_run] I ran t.py."}"#).unwrap();
+        assert!(append_spoken(dir.path(), "seat", &req, Spoken::RunResult).is_err());
+        assert!(!dir.path().join("conversations/seat.jsonl").exists());
+    }
+
+    /// SAGE #866: a speaker closes its own earlier turns. Anyone else's seq, one not in the log, or
+    /// the turn's own seq refuses the whole turn, and nothing is written.
+    #[test]
+    fn a_say_closes_only_the_speakers_own_earlier_turns() {
+        let dir = seat_conv();
+        let log = || std::fs::read_to_string(dir.path().join("conversations/seat.jsonl")).unwrap();
+        let say = |body: &str| append_spoken(dir.path(), "seat",
+            &serde_json::from_str::<SayRequest>(body).unwrap(), Spoken::Say);
+        let (_, mine) = say(r#"{"from":"seat","message":"line 60 is right now"}"#).unwrap();
+        let (_, theirs) = say(r#"{"from":"b","message":"please rotate the logs"}"#).unwrap();
+        assert!(!log().contains("closes"), "a turn that closes nothing carries no field");
+        let before = log();
+        for bad in [theirs.seq, theirs.seq + 1, 999] {
+            let e = say(&format!(r#"{{"from":"seat","message":"done","closes":[{},{bad}]}}"#, mine.seq)).unwrap_err();
+            assert!(e.contains(&bad.to_string()) && e.contains("nothing was written"), "{e}");
+        }
+        assert_eq!(log(), before);
+        let (_, t) = say(&format!(r#"{{"from":"seat","message":"done","closes":[{}]}}"#, mine.seq)).unwrap();
+        assert_eq!((t.closes.clone(), t.seq), (vec![mine.seq], theirs.seq + 1), "a refusal uses up no seq");
+        assert!(log().lines().last().unwrap().contains(&format!(r#""closes":[{}]"#, mine.seq)));
+    }
+
+    #[test]
+    fn a_run_result_closes_nothing() {
+        let dir = seat_conv();
+        let req: SayRequest = serde_json::from_str(r#"{"from":"seat","message":"ran","closes":[1]}"#).unwrap();
         assert!(append_spoken(dir.path(), "seat", &req, Spoken::RunResult).is_err());
         assert!(!dir.path().join("conversations/seat.jsonl").exists());
     }
