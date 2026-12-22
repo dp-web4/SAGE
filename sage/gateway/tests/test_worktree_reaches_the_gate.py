@@ -93,9 +93,11 @@ def test_the_gate_composes_with_the_worktree():
         # composed git verb needs to name only the being's own branches (being_branch_prefix).
         # The camera-from-cortex PR (2026-10-12) added `camera_source`: `camera` composes either ffmpeg or the
         # cortex look client from it, so it is part of what the law judges.
+        # Configured world games added `game_worlds` ({"<id>": "/abs/stepper"}): `game` composes a
+        # world game's judged line from it, exactly as it does an ARC game's from `game_stepper`.
         # A key not listed here is a composer reaching past the law's view of the act.
         check("the ctx carries nothing unlisted -- a composer must not reach past the act",
-              sorted(ctx), ["camera_source", "game_stepper", "member", "memory_root", "worktree"])
+              sorted(ctx), ["camera_source", "game_stepper", "game_worlds", "member", "memory_root", "worktree"])
         for eff, args in (("search", {"pattern": "def compose("}), ("git_read", {"op": "log"})):
             ev = c._normalize(B.BeingIntent(effector=eff, args=args))
             check(f"{eff}: the gate composed a command at all", bool(ev.command))

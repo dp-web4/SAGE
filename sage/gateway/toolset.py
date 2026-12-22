@@ -137,7 +137,7 @@ def unavailable(body_reading: Optional[dict] = None, worktree: Optional[str] = N
     if "run" in _TOOL_SCHEMAS and not _sandbox_here():
         out["run"] = ("this machine has no usable sandbox (neither bubblewrap nor macOS Seatbelt), "
                       "and your code is never run outside one; request_run asks the seat instead")
-    if "game" in _TOOL_SCHEMAS and not (cfg or {}).get("game_stepper"):
+    if "game" in _TOOL_SCHEMAS and not (cfg or {}).get("game_stepper") and not (cfg or {}).get("game_worlds"):
         out["game"] = "no game is set up on this seat (instance.json has no game_stepper)"
     return out
 

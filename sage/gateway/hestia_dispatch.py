@@ -595,6 +595,7 @@ class HestiaF1aDispatcher:
                  # the seat-side ARC stepper `game` composes with (instance.json
                  # game_stepper); both composition sites carry it, so judged == run.
                  game_stepper: Optional[str] = None,
+                 game_worlds: Optional[dict] = None,
                  # instance.json camera_source; "cortex" = frames from the running cortex (look.py)
                  camera_source: Optional[str] = None,
                  # () -> None when the being's model reads images, else why not (heartbeat.image_refusal_for).
@@ -602,6 +603,7 @@ class HestiaF1aDispatcher:
                  image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.plugin_id = plugin_id
         self.game_stepper = game_stepper
+        self.game_worlds = game_worlds
         self.camera_source = camera_source
         # The being's OWN git worktree: the tree it reads its own history from. Never the
         # shared checkout — a being reasons about the code that constitutes it, and the
@@ -1759,7 +1761,8 @@ class HestiaF1aDispatcher:
         from sage.gateway.being_gate_client import game_command
         try:
             cmd = game_command(intent.args, {"memory_root": self.memory_root,
-                                             "game_stepper": getattr(self, "game_stepper", None)})
+                                             "game_stepper": getattr(self, "game_stepper", None),
+                                             "game_worlds": getattr(self, "game_worlds", None)})
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         judged = getattr(getattr(self, "_verdict", None), "command", None)

@@ -628,10 +628,16 @@ def game_command(args: dict, ctx: Optional[dict] = None) -> str:
     import json
     import re
     import sys
+    worlds = (ctx or {}).get("game_worlds") or {}
+    game_arg = str(args.get("game") or "").strip()
+    if isinstance(worlds, dict) and game_arg in worlds:
+        return _world_game_command(game_arg, worlds[game_arg], args, ctx)
     stepper = (ctx or {}).get("game_stepper")
     if not stepper:
         raise ValueError("game: no game is set up on this seat (instance.json has no "
-                         "'game_stepper'); ask the seat, not the law")
+                         "'game_stepper'"
+                         + (f"; the worlds you may play: {', '.join(sorted(worlds))}" if worlds else "")
+                         + "); ask the seat, not the law")
     if any(ch.isspace() for ch in stepper) or not os.path.isabs(stepper):
         raise ValueError(f"game: the seat's game_stepper must be an absolute path without whitespace, got {stepper!r}")
     memory_root = (ctx or {}).get("memory_root")
@@ -645,7 +651,8 @@ def game_command(args: dict, ctx: Optional[dict] = None) -> str:
                          f"plays, reads or tunes on it. The games you may pick: {', '.join(GAME_PLAYABLE)}")
     if game not in GAME_PLAYABLE:
         raise ValueError(f"game: no game {game!r} on this seat. The games you may pick: "
-                         f"{', '.join(GAME_PLAYABLE)}")
+                         f"{', '.join(GAME_PLAYABLE)}"
+                         + (f"; the worlds you may play: {', '.join(sorted(worlds))}" if worlds else ""))
     probes = args.get("probes")
     if probes is None:
         # single-probe form: action (+ x,y)
@@ -714,6 +721,79 @@ def game_command(args: dict, ctx: Optional[dict] = None) -> str:
             norm.append([act])
     spec = "+".join(":".join(str(v) for v in pr) for pr in norm)
     return f"{sys.executable} {stepper} --batch {game} {spec} --instance {memory_root}"
+
+
+_WORLD_ID = r"[a-z][a-z0-9-]{2,23}"
+_WORLD_ACT = r"[a-z_]{1,24}"
+WORLD_ARGS_MAX = 2048
+
+
+def _world_game_command(game: str, stepper, args: dict, ctx: Optional[dict]) -> str:
+    """The line for a CONFIGURED WORLD game: a world the seat names in instance.json
+    `game_worlds` ({"<id>": "/abs/stepper"}), whose acts are not ARC moves.
+
+    A world game's probes are ["ACT", "<act>", {args}] or ["LOOK"]. The act's names and
+    argument shapes come from the world itself (its observation lists them, with examples),
+    so this verb knows no world's vocabulary and validates only the shape. Each probe is one
+    shell-safe token: ACT:<act>:<base64url(compact JSON args)>, joined by '+'. As with ARC
+    probes, the judged string is the run string (no whitespace, nothing shell-significant)."""
+    import base64
+    import json
+    import re
+    import sys
+    if not re.fullmatch(_WORLD_ID, game):
+        raise ValueError(f"game: the seat's world id {game!r} is not a valid world name")
+    if not isinstance(stepper, str) or any(ch.isspace() for ch in stepper) or not os.path.isabs(stepper):
+        raise ValueError(f"game: the seat's stepper for world {game!r} must be an absolute path without whitespace")
+    memory_root = (ctx or {}).get("memory_root")
+    if not memory_root or any(ch.isspace() for ch in memory_root):
+        raise ValueError("game requires a memory_root context without whitespace")
+    probes = args.get("probes")
+    if isinstance(probes, str):
+        try:
+            probes = json.loads(probes)
+        except ValueError:
+            raise ValueError("game 'probes' for a world must be a JSON list like "
+                             "[[\"ACT\", \"gather\", {\"resource\": \"water\", \"qty\": 2}], [\"LOOK\"]]")
+    if probes is None:
+        probes = [["LOOK"]]
+    if not isinstance(probes, list) or not probes:
+        raise ValueError("game 'probes' for a world must be a non-empty list of [\"ACT\", act, {args}] or [\"LOOK\"]")
+    if len(probes) > GAME_BATCH_CAP:
+        raise ValueError(f"game: at most {GAME_BATCH_CAP} probes per call (you gave {len(probes)})")
+    tokens = []
+    for i, pr in enumerate(probes):
+        if isinstance(pr, dict):
+            pr = ["ACT", pr.get("act"), pr.get("args") or {}] if pr.get("act") else ["LOOK"]
+        if not isinstance(pr, (list, tuple)) or not pr:
+            raise ValueError(f"game probe {i}: a world probe is [\"ACT\", act, {{args}}] or [\"LOOK\"], got {pr!r}")
+        head = str(pr[0]).strip().upper()
+        if head == "LOOK" and len(pr) == 1:
+            tokens.append("LOOK")
+            continue
+        if head != "ACT" or len(pr) not in (2, 3):
+            raise ValueError(f"game probe {i}: a world probe is [\"ACT\", act, {{args}}] or [\"LOOK\"]; "
+                             f"this world takes its own acts, not ARC moves (got {pr[0]!r})")
+        act = str(pr[1] or "").strip()
+        if not re.fullmatch(_WORLD_ACT, act):
+            raise ValueError(f"game probe {i}: the act name must be lowercase letters and _, got {pr[1]!r}; "
+                             "the world's own act list names them")
+        a = pr[2] if len(pr) == 3 else {}
+        if isinstance(a, str):
+            try:
+                a = json.loads(a)
+            except ValueError:
+                raise ValueError(f"game probe {i}: the args for {act!r} must be a JSON object")
+        if not isinstance(a, dict):
+            raise ValueError(f"game probe {i}: the args for {act!r} must be an object, got {type(a).__name__}")
+        try:
+            raw = json.dumps(a, separators=(",", ":"), allow_nan=False).encode()
+        except (TypeError, ValueError):
+            raise ValueError(f"game probe {i}: the args for {act!r} must be plain JSON (no NaN or Infinity)")
+        if len(raw) > WORLD_ARGS_MAX:
+            raise ValueError(f"game probe {i}: the args for {act!r} are {len(raw)} bytes; at most {WORLD_ARGS_MAX}")
+        tokens.append(f"ACT:{act}:" + base64.urlsafe_b64encode(raw).decode().rstrip("="))
+    return f"{sys.executable} {stepper} --batch {game} {'+'.join(tokens)} --instance {memory_root}"
 
 
 PR_REPO = "dp-web4/SAGE"
@@ -3897,7 +3977,9 @@ _TOOL_SCHEMAS = {
              "you looked at and the region your last move changed come back as images with every "
              "cell's value drawn in it. This is the GAME's synthetic feed, not your camera. "
              "Full boards ride your next beat; current.md and board.txt are rewritten. "
-             "Predict before you read.",
+             "Predict before you read. A seat may also set up a WORLD game (a world with its own "
+             "acts, named in game): its probes are [\"ACT\", act, {args}] or [\"LOOK\"], and the "
+             "world's own observation lists the acts it offers, each with an example.",
              {"probes": "list of probes, at most 8, e.g. [[\"ACTION6\",36,36],[\"LOOK\",30,30,45,45],[\"RESET\"]]",
               "game": ("optional: which game (default ft09). Yours to choose: " + ", ".join(GAME_PLAYABLE)
                        + ". Each keeps its own move log; switching loses nothing."),
@@ -4472,8 +4554,11 @@ class BeingGateClient:
                  host_session_id: Optional[str] = None,
                  worktree: Optional[str] = None,
                  game_stepper: Optional[str] = None,
-                 camera_source: Optional[str] = None):
+                 camera_source: Optional[str] = None,
+                 game_worlds: Optional[dict] = None):
         self.member_id = member_id
+        # configured world games (instance.json game_worlds: {"<id>": "/abs/stepper"})
+        self.game_worlds = game_worlds
         # the seat-side ARC stepper `game` composes with; a per-being fact (instance.json)
         self.game_stepper = game_stepper
         # where `camera` gets a frame: "cortex" (sage/embodiment/look.py) or absent (ffmpeg on a device)
@@ -4614,6 +4699,7 @@ class BeingGateClient:
                 "memory_root": getattr(self, "memory_root", None),
                 # the seat's ARC stepper: `game` composes the line the law judges from it
                 "game_stepper": getattr(self, "game_stepper", None),
+                "game_worlds": getattr(self, "game_worlds", None),
                 # whose branches a composed git verb may name (being_branch_prefix)
                 "member": getattr(self, "member_id", None),
                 # where `camera` gets a frame (instance.json camera_source; "cortex" or absent)
