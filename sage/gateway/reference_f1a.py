@@ -813,13 +813,49 @@ def _splice_note(text: str, idx: int, old: str) -> str:
             f"line: {kept}. That spliced line is what Python could not read; " + fix)
 
 
-def _defs_removed(removed: str) -> str:
-    """Name every def/class line a removal took, since a quote can be cut but a name list is short."""
-    names = [ln.strip().split("(")[0].rstrip(":") for ln in removed.splitlines()
-             if ln.lstrip().startswith(("def ", "class ", "async def "))]
-    if not names:
+_TOP_BLOCK = re.compile(r"(?:async\s+)?(for|while|if|with|try)\b.*:\s*(?:#.*)?$")
+
+
+def _defs_removed(removed: str, new: str = "", py: bool = False) -> str:
+    """Name what a removal took and the new text does not put back: def/class lines and, in a .py file,
+    blocks that start at the left margin. A quote can be cut but a name list is short.
+
+    A REWRITTEN DEF WAS CALLED REMOVED AND THE LOST LOOP WAS NOT NAMED. cbp-being, 2026-12-20 08:12Z:
+    it replaced lines 70-95 with a new version of one function. The range also held the module's main
+    loop, which the new text left out. The receipt's last line named the function, which was still in
+    the file, and not the loop. After one indentation fix the script exited 0 and did no work.
+
+    A left-margin block counts as gone only when the new text has fewer blocks of that keyword, so
+    changing what a loop runs over is not reported as losing the loop."""
+    def names(text: str) -> list:
+        return [ln.strip().split("(")[0].rstrip(":") for ln in text.splitlines()
+                if ln.lstrip().startswith(("def ", "class ", "async def "))]
+
+    def blocks(text: str) -> list:
+        return [(m.group(1), ln.rstrip()) for ln in text.splitlines() if (m := _TOP_BLOCK.match(ln))]
+    gone, kept = [], names(new)
+    for n in names(removed):
+        if n in kept:
+            kept.remove(n)
+        else:
+            gone.append(n)
+    if py:
+        had, has = blocks(removed), blocks(new)
+        for kw in dict.fromkeys(k for k, _ in had):
+            left = [ln for k, ln in has if k == kw]
+            short = sum(k == kw for k, _ in had) - len(left)
+            lost = []
+            for ln in (ln for k, ln in had if k == kw):
+                if ln in left:
+                    left.remove(ln)    # one for one: two equal headers and one put back is one lost
+                else:
+                    lost.append(ln)
+            gone += lost[:max(short, 0)]
+    if not gone:
         return ""
-    return "\nThis removed " + ", ".join(f"'{n}'" for n in names) + "."
+    return ("\nThis removed " + ", ".join(f"'{n}'" for n in gone)
+            + (", and your new text does not put " + ("it" if len(gone) == 1 else "them") + " back"
+               if new.strip() else "") + ".")
 
 
 def _not_python(content: str, before: str) -> str:
@@ -2720,7 +2756,8 @@ class ReferenceF1aDispatcher:
             if str(p).endswith(".py"):
                 what += _which_copy(text, s0)
             what += _indent_changed(removed, new, s0)
-            gone = f" The lines removed were:\n{_head_and_tail(removed)}" + _defs_removed(removed)
+            gone = f" The lines removed were:\n{_head_and_tail(removed)}" + _defs_removed(
+                removed, new, py=str(p).endswith(".py"))
             if str(p).endswith(".py") and not _parses(new_text):
                 gone = _spaces_verdict(lines, s0, s1, removed, new) + gone
             return self._commit_edit(p, path, text, new_text, what, gone, replacement=new)

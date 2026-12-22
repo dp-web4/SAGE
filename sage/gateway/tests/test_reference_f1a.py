@@ -722,6 +722,49 @@ def test_memory_edit_by_line_number_deletes_the_lines_it_names():
         "the receipt must quote what was removed, so the being can see it is the right thing"
 
 
+def _range_edit_receipt(before, start, end, new, name="plot.py"):
+    disp, root = _disp()
+    p = os.path.join(root, name)
+    with open(p, "w") as fh:
+        fh.write(before)
+    r = disp(BeingIntent("memory_edit", {"path": p, "start_line": str(start), "end_line": str(end),
+                                         "new": new}), _ALLOW)
+    assert r.ok, r.error
+    return r.result
+
+
+_PLOT = ("def draw(x):\n    print(x)\n\nitems = [1, 2]\nfor item in items:\n    draw(item)\n"
+         "print('all done')\n")
+
+
+def test_range_receipt_names_the_lost_main_loop_and_not_the_rewritten_def():
+    """cbp-being 2026-12-20 08:12Z: the range held one function and the main loop, the new text only the
+    function. The receipt said the function was removed, which was false, and did not name the loop."""
+    got = _range_edit_receipt(_PLOT, 1, 6, "def draw(x, y=0):\n    print(x, y)\n")
+    said = got[got.index("This removed"):]
+    assert "'for item in items:'" in said and "does not put it back" in said, got
+    assert "def draw" not in said, got
+
+
+def test_range_receipt_names_one_of_two_loops_with_the_same_header():
+    before = "items = [1]\nfor item in items:\n    print(item)\nfor item in items:\n    print(-item)\n"
+    one, two = "for item in items:\n    print(item)\n", "for item in items:\n    print(-item)\n"
+    got = _range_edit_receipt(before, 2, 5, one)
+    assert got.count("'for item in items:'") == 1 and "does not put it back" in got, got
+    assert "This removed" not in _range_edit_receipt(before, 2, 5, two + one)
+
+
+def test_range_receipt_is_quiet_when_the_new_text_keeps_the_def_and_the_loop():
+    got = _range_edit_receipt(_PLOT, 1, 6, "def draw(x):\n    print(x + 1)\n\nfor item in [3, 4]:\n"
+                                           "    draw(item)\n")
+    assert "This removed" not in got, got
+
+
+def test_range_receipt_does_not_read_prose_as_a_lost_block():
+    got = _range_edit_receipt("notes\nif you run this:\nread the output\n", 2, 2, "read it first\n", "n.md")
+    assert "This removed" not in got, got
+
+
 def test_memory_edit_long_range_receipt_shows_the_end_and_names_removed_defs():
     """cbp-being 2026-10-07 19:03Z: a delete meant for a 13-line block took 33 lines,
     including a forward and the start of train_model. The receipt quoted the first 400
