@@ -1600,6 +1600,10 @@ def test_code_or_a_value_sent_as_data_is_told_what_was_counted_and_the_route():
     two = run_command({"path": "e.py", "data": ["a.py", "b.py"]}, ctx)
     assert run_command({"path": "e.py", "data": "[a.py, b.py]"}, ctx) == two
     assert run_command({"path": "e.py", "data": '"a.py"'}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
+    # a Python-literal list: single quotes are quoting, not part of the path (nomad-being, 12-22)
+    assert run_command({"path": "e.py", "data": "['a.py', 'b.py']"}, ctx) == two
+    assert run_command({"path": "e.py", "data": "['a.py']"}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
+    assert run_command({"path": "e.py", "data": "'a.py'"}, ctx) == run_command({"path": "e.py", "data": ["a.py"]}, ctx)
 
 
 def test_a_mapping_of_names_to_pasted_scripts_is_told_to_write_the_files_first():

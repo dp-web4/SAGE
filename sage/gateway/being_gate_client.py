@@ -2109,6 +2109,14 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             if s[:1] == "[" and s[-1:] == "]":
                 s = s[1:-1].strip()     # unquoted "[a.py, b.py]" was staged as "[a.py" + "b.py]"
             entries =[x for x in _re.split(r"[,\s]+", s) if x]
+            # A PYTHON-LITERAL LIST ARRIVES AND ITS QUOTES BECOME PART OF THE PATH. nomad-being,
+            # 2026-12-22 13:50Z: data="['asks_sent.jsonl']" is not JSON (single quotes), so it
+            # fell to this prose split, and the quotes stayed on the one entry; the refusal then
+            # said "no such file ... 'asks_sent.jsonl'. You gave a base name with no directory",
+            # which named the wrong problem (the file sits at the home's root and is a valid
+            # source). One matched pair of quotes around an entry is quoting, not a filename.
+            entries = [x[1:-1] if len(x) >= 2 and x[0] == x[-1] and x[0] in "'\"" else x for x in entries]
+            entries = [x for x in entries if x]
             hit = _re.search(r"[\n=(){};]", s)
             if hit and len(entries) > 1:
                 raise ValueError(
