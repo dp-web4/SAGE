@@ -4789,9 +4789,17 @@ class HestiaF1aDispatcher:
         import os as _os
         rp = _os.path.realpath(_os.path.expanduser(path))
         exact_above = None
-        for r, recursive, *_ in _granted_reach_of(getattr(self, "_verdict", None)):
+        # The most specific covering grant decides which modes are named: a home grant (rwe)
+        # sits under a read-only grant on its repo (re), and the first match would be either.
+        _reach = _granted_reach_of(getattr(self, "_verdict", None))
+        _covering = sorted(((_os.path.realpath(str(it[0])), it) for it in _reach
+                            if _os.path.realpath(str(it[0])) == rp
+                            or (it[1] and rp.startswith(_os.path.realpath(str(it[0])) + "/"))),
+                           key=lambda x: len(x[0]), reverse=True)
+        for r, recursive, *rest in ([c[1] for c in _covering[:1]] or _reach):
             r = _os.path.realpath(str(r))
             if rp == r or (recursive and rp.startswith(r + "/")):
+                modes = str(rest[0]) if rest else ""
                 if _HARDWARE_DEV.match(rp):
                     # "read or write it directly" sent sprout-being back to run's sandbox, which has no
                     # devices, five times for /dev/video0 (2026-10-20..23). For a device, reach is used
@@ -4800,7 +4808,18 @@ class HestiaF1aDispatcher:
                         "status": "already_granted", "path": path, "within": r,
                         "next": "you already hold reach on this device; there is nothing to request. "
                                 + _device_note()})
+                if modes and "w" not in modes:
+                    # cbp-being, 2026-12-23 05:02Z: its grant on SAGE/sage/** is 're', and this
+                    # answer said "read or write it directly". The same beat it wrote "inbox.retired
+                    # created at SAGE/sage/" to its inbox and memory, after a refused mkdir there.
+                    # A grant without w must not be described as writable.
+                    return ResultEnvelope(ok=True, result={
+                        "status": "already_granted", "path": path, "within": r, "modes": modes,
+                        "next": (f"you already hold reach here, in modes '{modes}': you can read it, but your "
+                                 f"grant on {r} has no w, so nothing there can be written or created by you. "
+                                 "No request was filed. Files you write go in your home")})
                 return ResultEnvelope(ok=True, result={"status": "already_granted", "path": path, "within": r,
+                                                       **({"modes": modes} if modes else {}),
                                                        "next": "you already hold reach here; read or write it directly. Reach is read and write, not run: to run a file, call request_run with its path"})
             if rp.startswith(r + "/") and (exact_above is None or len(r) > len(exact_above)):
                 exact_above = r
