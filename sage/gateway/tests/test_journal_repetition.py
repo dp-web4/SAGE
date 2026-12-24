@@ -24,7 +24,7 @@ DOMINANT = [f"noted window pressure {_U[200 + 2 * i]} {_U[201 + 2 * i]}" for i i
 
 def test_a_dominant_phrase_is_measured():
     m = jr.measure(_journal(DOMINANT))
-    assert m["phrase"] == "window pressure" and m["count"] == 45 and m["window"] == 60
+    assert m["phrase"] == "noted window pressure" and m["count"] == 45 and m["window"] == 60
     assert m["since"] == "2026-12-10"
 
 
@@ -58,7 +58,7 @@ def _home(tmp_path, lines, params=None):
 
 def test_the_note_counts_and_does_not_instruct(tmp_path):
     n = jr.note(_home(tmp_path, DOMINANT))
-    assert '"window pressure" is in 45 of them (75%)' in n and "since 2026-12-10" in n
+    assert '"noted window pressure" is in 45 of them (75%)' in n and "since 2026-12-10" in n
     assert "does not judge" in n and "should" not in n.lower()
 
 
@@ -85,4 +85,20 @@ def test_own_state_carries_the_line_only_when_on(tmp_path):
     (tmp_path / "instance.json").write_text(json.dumps({"params": {"journal_repetition_note": "on"}}))
     on = own_state(home, "some-being", mark_conversations=False, body_reading={})
     tail = on[on.index("## journal.md (tail)"):]
-    assert '"window pressure" is in 45 of them' in tail.split("\n## ")[0]
+    assert '"noted window pressure" is in 45 of them' in tail.split("\n## ")[0]
+
+
+def test_the_phrase_does_not_depend_on_the_hash_seed():
+    import os
+    import subprocess
+    import sys
+    code = ("from sage.gateway.tests.test_journal_repetition import DOMINANT, _journal; "
+            "from sage.gateway import journal_repetition as jr; print(jr.measure(_journal(DOMINANT))['phrase'])")
+    seen = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                           env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout.strip() for seed in range(6)}
+    assert seen == {"noted window pressure"}
+
+
+def test_tied_but_unrelated_bigrams_are_not_joined():
+    lines = [f"alpha beta {_U[i]} gamma delta" for i in range(30)] + VARIED[:30]
+    assert jr.measure(_journal(lines))["phrase"] == "alpha beta"

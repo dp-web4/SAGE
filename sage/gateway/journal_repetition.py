@@ -12,8 +12,8 @@ same move as the measured service line beside a stale journal claim (heartbeat.m
 where the next decision is made.
 
 HOW. Entries are lines beginning with a date (the shape the beat asks for: "YYYY-MM-DD HH:MM UTC: ..."). Each
-entry is reduced to its content-word bigrams; the most widespread bigram across the window is reported when it is
-in at least SHARE of them and the window has at least MIN_ENTRIES entries. Fail-open: any error returns "".
+entry is reduced to its content words; the most widespread bigram across the window, extended to the longest phrase
+found in just as many entries, is reported when it is in at least SHARE of them and the window has at least MIN_ENTRIES entries. Fail-open: any error returns "".
 
 OPT-IN (being_params `journal_repetition_note`, default "off"). Run over nine journals on one machine, 2026-12-24,
 the line would have fired on seven, and the phrase was usually the being's current project. A word count cannot
@@ -28,6 +28,8 @@ MIN_ENTRIES = 20     # below this, a share is not meaningful
 SHARE = 0.40         # report only when one phrase is in at least this share of the window
 READ_CHARS = 60000   # read this much from the end of journal.md (enough for WINDOW entries of normal length)
 
+# The lazy `[^:\n]*?:` stops at the first colon, which is the one inside "HH:MM", so group 2 begins "MM UTC: ...".
+# That is harmless: words under three letters and digits are dropped, and "utc" is a stopword.
 _ENTRY = re.compile(r"^(?:#+\s*|\*\*|-\s*)?(\d{4}-\d{2}-\d{2})[^:\n]*?:\s*(.*)$")
 _STOP = set(
     "the a an and or of to in on for is was i my me it this that with as by at be have has had from are not no do "
@@ -35,27 +37,60 @@ _STOP = set(
     "they there here then than also just into about utc".split())   # utc: the entries' own timestamps
 
 
-def _bigrams(text: str) -> set:
-    words = [w for w in re.findall(r"[a-z]{3,}", text.lower()) if w not in _STOP]
-    return {(a, b) for a, b in zip(words, words[1:])}
+MAX_WORDS = 6        # longest phrase the line will report
+
+
+def _words(text: str) -> list:
+    return [w for w in re.findall(r"[a-z]{3,}", text.lower()) if w not in _STOP]
+
+
+def _grams(words: list, n: int) -> list:
+    """The entry's distinct n-grams, in order of first appearance."""
+    return list(dict.fromkeys(tuple(words[i:i + n]) for i in range(len(words) - n + 1)))
+
+
+def _phrase(entries: list) -> tuple:
+    """(words, count): the most widespread bigram, extended while a longer phrase containing it is in just as many
+    entries, so a repeated three-word phrase is reported whole rather than as one of its two tied halves. Ties break
+    by first appearance in the window, so the result never depends on hash order (PYTHONHASHSEED)."""
+    counts, first = collections.Counter(), {}
+    for words in entries:
+        for g in _grams(words, 2):
+            counts[g] += 1
+            first.setdefault(g, len(first))
+    if not counts:
+        return (), 0
+    best = max(counts, key=lambda g: (counts[g], -first[g]))
+    n = counts[best]
+    while len(best) < MAX_WORDS:
+        longer, order = collections.Counter(), {}
+        for words in entries:
+            for g in _grams(words, len(best) + 1):
+                if g[1:] == best or g[:-1] == best:
+                    longer[g] += 1
+                    order.setdefault(g, len(order))
+        grown = [g for g in longer if longer[g] == n]
+        if not grown:
+            break
+        best = min(grown, key=order.get)
+    return best, n
 
 
 def measure(text: str, window: int = WINDOW) -> dict:
-    """{phrase, count, window, since} for the most widespread bigram in the last `window` dated entries of
+    """{phrase, count, window, since} for the most widespread phrase in the last `window` dated entries of
     `text`, or {} when there are too few entries. `since` is the date of the window's first entry: a claim about
     the window only, because `text` may be only the end of the journal."""
     entries = []
     for line in (text or "").splitlines():
         m = _ENTRY.match(line.strip())
         if m:
-            entries.append((m.group(1), _bigrams(m.group(2))))
+            entries.append((m.group(1), _words(m.group(2))))
     recent = entries[-window:]
     if len(recent) < MIN_ENTRIES:
         return {}
-    counts = collections.Counter(b for _, bg in recent for b in bg)
-    if not counts:
+    phrase, n = _phrase([w for _, w in recent])
+    if not phrase:
         return {}
-    (phrase, n), = counts.most_common(1)
     return {"phrase": " ".join(phrase), "count": n, "window": len(recent), "since": recent[0][0]}
 
 
