@@ -99,6 +99,9 @@ PARAMS: Dict[str, Param] = {p.name: p for p in (
     Param("listing_limit", "int", 30, lo=5, hi=60,
           doc="how many of the newest names in notes/ and scratch/ your state lists (recall and "
               "memory_read reach all of them)"),
+    Param("journal_repetition_note", "choice", "off", choices=("off", "on"),
+          doc="whether your state adds one measured line under the journal tail when a single phrase is in "
+              "at least 40% of your last 60 journal entries (a count of words, not a judgment)"),
     Param("run_census", "bool", False, self_tunable=False,
           doc="seat-run trial: whether your state shows your run box as measured (what imports, what is "
               "on PATH, network) and quotes open todo items beside it (run_census.py)"),
