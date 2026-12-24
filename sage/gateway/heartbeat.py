@@ -4092,7 +4092,18 @@ def own_state(instance: Path, member: str = "", entrusted: str = "",
     if census_todo:
         parts.append(census_todo)
     journal = _read(instance / "journal.md", 1200)
-    parts.append("## journal.md (tail)\n" + (journal.strip() or "(empty: this is your first beat)"))
+    # one measured line when a single phrase dominates the recent entries (journal_repetition: the tail
+    # re-enters every beat, so a theme can feed itself; the count is evidence, not an instruction)
+    # Opt-in per being (being_params `journal_repetition_note`, default off): on nine journals the
+    # most-repeated phrase was usually the being's current project, which a count cannot tell from a loop.
+    try:
+        from sage.gateway import being_params as _bp_jr
+        from sage.gateway.journal_repetition import note as _journal_rep_note
+        _jr = _journal_rep_note(instance) if _bp_jr.value(instance, "journal_repetition_note", "off") == "on" else ""
+    except Exception:
+        _jr = ""
+    parts.append("## journal.md (tail)\n" + (journal.strip() or "(empty: this is your first beat)")
+                 + (("\n" + _jr) if _jr else ""))
     # SKILLS (being_skills), after the records they are matched against: a skill whose `when` words appear
     # in this beat's state so far is listed first and marked. Fail-open.
     try:
