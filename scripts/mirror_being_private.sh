@@ -248,7 +248,8 @@ def _elide(v, counter):
     if isinstance(v, dict): return {k: _elide(x, counter) for k, x in v.items()}
     return v
 # A BEING'S THINKING STAYS ON ITS MACHINE (dp, 12-25; sprout on #1037): each turn's `thinking` (the
-# model's reasoning, up to 4000 chars a piece, heartbeat.py _turn) is replaced by its length and sha256.
+# model's reasoning, up to 4000 chars a piece, heartbeat.py _turn) and each retake's `original_thinking`
+# (being_tool_loop.py, copied into a beat's interventions[]; HUB on #1037) are replaced by length and sha256.
 # The being's own heartbeats.jsonl keeps it whole. Only a str or a list of str is replaced, so a key of
 # the same name holding a flag or a count is left alone. A row without thinking stays byte-identical.
 def _mark(t):
@@ -258,7 +259,7 @@ def _redact_thinking(v, counter):
     if not isinstance(v, dict): return v
     out = {}
     for k, x in v.items():
-        if k == "thinking" and (isinstance(x, str) or (isinstance(x, list) and all(isinstance(t, str) for t in x))):
+        if k in ("thinking", "original_thinking") and (isinstance(x, str) or (isinstance(x, list) and all(isinstance(t, str) for t in x))):
             out[k] = {"thinking_kept_home": True, "pieces": [_mark(t) for t in ([x] if isinstance(x, str) else x)]}
             counter[0] += 1
         else:
@@ -275,7 +276,7 @@ for line in open(src, encoding="utf-8", errors="replace"):
         d = json.loads(line); m = str(d.get("ts") or "")[:10] or "undated"
     except ValueError:
         d = None; m = "unparsed"
-    if d is not None and '"thinking"' in line:
+    if d is not None and 'thinking"' in line:
         c = [0]; d2 = _redact_thinking(d, c)
         if c[0]:
             d = d2; line = json.dumps(d, ensure_ascii=False) + "\n"

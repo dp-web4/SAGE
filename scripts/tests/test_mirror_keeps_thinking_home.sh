@@ -31,7 +31,7 @@ git -C "$PC" push -q -u origin HEAD 2>/dev/null
 
 PLAIN='{"ts": "2026-12-15T00:00:00Z", "n": 1, "note": "é"}'
 FLAG='{"ts": "2026-12-15T01:00:00Z", "n": 2, "config": {"thinking": true}}'
-THINK='{"ts": "2026-12-16T00:00:00Z", "n": 3, "turns": {"answer": {"reply": "hi", "thinking": ["SECRET-ONE", "SECRET-TWO"]}}, "message": {"thinking": "SECRET-THREE"}}'
+THINK='{"ts": "2026-12-16T00:00:00Z", "n": 3, "turns": {"answer": {"reply": "hi", "thinking": ["SECRET-ONE", "SECRET-TWO"]}}, "message": {"thinking": "SECRET-THREE"}, "interventions": [{"kind": "retake", "original_thinking": "SECRET-FOUR"}]}'
 printf '%s\n%s\n%s\n' "$PLAIN" "$FLAG" "$THINK" > "$INST/heartbeats.jsonl"
 echo '{"k": "think", "s": "SECRET-STREAM"}' > "$INST/output_stream.jsonl"
 echo '{"k": "think", "s": "SECRET-STREAM"}' > "$INST/output_stream.jsonl.1"
@@ -57,7 +57,8 @@ H1="$(printf %s SECRET-ONE | sha256sum | cut -d' ' -f1)"
 if printf %s "$D16" | python3 -c '
 import sys, json; r = json.loads(sys.stdin.read()); a = r["turns"]["answer"]["thinking"]; m = r["message"]["thinking"]
 ok = a["thinking_kept_home"] and [p["chars"] for p in a["pieces"]] == [10, 10] and a["pieces"][0]["sha256"] == sys.argv[1] \
-     and m["pieces"][0]["chars"] == 12 and r["turns"]["answer"]["reply"] == "hi"
+     and m["pieces"][0]["chars"] == 12 and r["turns"]["answer"]["reply"] == "hi" \
+     and r["interventions"][0]["original_thinking"]["pieces"][0]["chars"] == 11 and r["interventions"][0]["kind"] == "retake"
 sys.exit(0 if ok else 1)' "$H1"; then pass "each thinking piece is kept as its length and sha256, the rest of the row intact"
 else fail "marker" "$D16"; fi
 if [ "$(gzip -dc "$M/heartbeats/2026-12-15.jsonl.gz")" = "$(printf '%s\n%s' "$PLAIN" "$FLAG")" ]; then
