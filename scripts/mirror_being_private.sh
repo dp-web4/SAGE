@@ -54,7 +54,7 @@ trap 'rm -rf "$CHECK"' EXIT
 # Every file the mirror should hold, under the name it has there (two kinds are published gzipped). The
 # three logs that are split (heartbeats, conversations, the partial) are counted by row instead.
 home_files(){
-  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*' ! -path './scratch/empty-thinking/*') \
+  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*') \
     | sed -e 's#^\./membot\.log$#&.gz#' -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' -e 's#/experience_buffer\.json$#&.gz#' | LC_ALL=C sort
 }
 # BSD `wc -l` (macOS) pads its count with spaces (McNugget, 2026-09-20), hence the $(( )) at each use.
@@ -74,13 +74,6 @@ home_files > "$CHECK/before"; b0=$(home_beats); b0=$((b0)); c0=$(home_rows); c0=
 # scratch/elided is not copied (dp, 2026-12-15): it is the tool loop's own 24-hour cache of long tool
 # results (COMPACT_SPILL_DIR in being_tool_loop.py). The loop prunes it, so its files can vanish mid-copy and
 # fail the count below. The rest of scratch/ is the being's work and is still copied.
-#
-# scratch/empty-thinking is not copied either (dp, 2026-12-25). It holds the whole thinking of turns that
-# returned no answer (EMPTY_THINKING_DIR in being_tool_loop.py), kept 7 days on the being's machine for
-# diagnosis. Thinking is a different class from the being's notes: it is where consequences are simulated
-# before anything is done, and that only works while it has no consequence of its own. A mirror every
-# seat pulls makes it readable fleet-wide, so it stays home. --delete-excluded also removes the copies
-# an earlier version of this script put in the mirror.
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect /heartbeat.partial/" --filter="protect /heartbeat.partial.jsonl.gz" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \
@@ -90,7 +83,7 @@ rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude '/heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
-  --exclude '/scratch/elided/' --exclude '/scratch/empty-thinking/' \
+  --exclude '/scratch/elided/' \
   "$INSTANCE/" "$DEST/"
 rc=$?
 # 24 = a file in rsync's list was gone before it was copied, and nothing else went wrong. On a live home
