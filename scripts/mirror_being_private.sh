@@ -54,7 +54,7 @@ trap 'rm -rf "$CHECK"' EXIT
 # Every file the mirror should hold, under the name it has there (two kinds are published gzipped). The
 # three logs that are split (heartbeats, conversations, the partial) are counted by row instead.
 home_files(){
-  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*' ! -path './scratch/empty-thinking/*') \
+  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*' ! -path './scratch/empty-thinking/*' ! -path './output_stream.jsonl*') \
     | sed -e 's#^\./membot\.log$#&.gz#' -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' -e 's#/experience_buffer\.json$#&.gz#' | LC_ALL=C sort
 }
 # BSD `wc -l` (macOS) pads its count with spaces (McNugget, 2026-09-20), hence the $(( )) at each use.
@@ -90,7 +90,7 @@ rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude '/heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
-  --exclude '/scratch/elided/' --exclude '/scratch/empty-thinking/' \
+  --exclude '/scratch/elided/' --exclude '/scratch/empty-thinking/' --exclude '/output_stream.jsonl*' \
   "$INSTANCE/" "$DEST/"
 rc=$?
 # 24 = a file in rsync's list was gone before it was copied, and nothing else went wrong. On a live home
@@ -247,6 +247,23 @@ def _elide(v, counter):
     if isinstance(v, list): return [_elide(x, counter) for x in v]
     if isinstance(v, dict): return {k: _elide(x, counter) for k, x in v.items()}
     return v
+# A BEING'S THINKING STAYS ON ITS MACHINE (dp, 12-25; sprout on #1037): each turn's `thinking` (the
+# model's reasoning, up to 4000 chars a piece, heartbeat.py _turn) is replaced by its length and sha256.
+# The being's own heartbeats.jsonl keeps it whole. Only a str or a list of str is replaced, so a key of
+# the same name holding a flag or a count is left alone. A row without thinking stays byte-identical.
+def _mark(t):
+    return {"chars": len(t), "sha256": hashlib.sha256(t.encode("utf-8", "replace")).hexdigest()}
+def _redact_thinking(v, counter):
+    if isinstance(v, list): return [_redact_thinking(x, counter) for x in v]
+    if not isinstance(v, dict): return v
+    out = {}
+    for k, x in v.items():
+        if k == "thinking" and (isinstance(x, str) or (isinstance(x, list) and all(isinstance(t, str) for t in x))):
+            out[k] = {"thinking_kept_home": True, "pieces": [_mark(t) for t in ([x] if isinstance(x, str) else x)]}
+            counter[0] += 1
+        else:
+            out[k] = _redact_thinking(x, counter)
+    return out
 months = collections.OrderedDict(); n = 0; elided_rows = 0
 for line in open(src, encoding="utf-8", errors="replace"):
     if not line.strip(): continue
@@ -258,6 +275,10 @@ for line in open(src, encoding="utf-8", errors="replace"):
         d = json.loads(line); m = str(d.get("ts") or "")[:10] or "undated"
     except ValueError:
         d = None; m = "unparsed"
+    if d is not None and '"thinking"' in line:
+        c = [0]; d2 = _redact_thinking(d, c)
+        if c[0]:
+            d = d2; line = json.dumps(d, ensure_ascii=False) + "\n"
     if d is not None and len(line) > ROW_CAP:
         c = [0]; d = _elide(d, c)
         if c[0]:
