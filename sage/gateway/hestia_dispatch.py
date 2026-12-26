@@ -34,6 +34,7 @@ Invariants (same as the reference this wraps):
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ import subprocess
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from sage.gateway.being_gate_client import (BeingIntent, GatewayVerdict, ResultEnvelope, camera_command,
                                             copy_alternative, same_path_in_reach)
@@ -730,18 +732,23 @@ class HestiaF1aDispatcher:
                  # the seat-side ARC stepper `game` composes with (instance.json
                  # game_stepper); carried here for the same reason as workspace.
                  game_stepper: Optional[str] = None,
+                 game_worlds: Optional[dict] = None,
                  # instance.json camera_source; "cortex" = frames from the running cortex (look.py)
                  camera_source: Optional[str] = None,
                  # () -> None when the being's model reads images, else why not (heartbeat.image_refusal_for).
                  # memory_read of a picture promises it only when this says yes (cbp-being, 2026-11-30).
                  image_refusal: Optional[Callable[[], Optional[str]]] = None):
         self.plugin_id = plugin_id
+        # The being's OWN git worktree: the tree it reads its own history from. Never the
+        # shared checkout — a being reasons about the code that constitutes it, and the
+        # shared tree is a different one that drifts (PRD M1).
         # normalised once, here: every refusal and every composed command names the same
         # string, and a symlinked or ~-spelled worktree cannot read as two trees.
         self.worktree = (os.path.realpath(os.path.expanduser(str(worktree)))
                          if worktree else None)
         self.workspace = workspace
         self.game_stepper = game_stepper
+        self.game_worlds = game_worlds
         self.camera_source = camera_source
         # the being's own home, and the name it speaks under in a conversation. plugin_id
         # IS the member name here (build_client passes the member), but bind it explicitly
@@ -1917,7 +1924,8 @@ class HestiaF1aDispatcher:
         from sage.gateway.being_gate_client import game_command
         try:
             cmd = game_command(intent.args, {"memory_root": self.memory_root,
-                                             "game_stepper": getattr(self, "game_stepper", None)})
+                                             "game_stepper": getattr(self, "game_stepper", None),
+                                             "game_worlds": getattr(self, "game_worlds", None)})
         except ValueError as e:
             return ResultEnvelope(ok=False, error=str(e))
         judged = getattr(getattr(self, "_verdict", None), "command", None)
@@ -1959,11 +1967,16 @@ class HestiaF1aDispatcher:
             pass
         if not ok:
             tail = "\n".join((errtxt or out).strip().splitlines()[-4:])[:600]
+            worlds = getattr(self, "game_worlds", None) or {}
+            # an ARC stepper logs each applied probe to scratch/game/<id>_actions.jsonl; a world keeps its
+            # own record, and a LOOK is how the being reads it (sprout on #1032)
+            where = ("the world keeps its own record: a LOOK on the next call shows what it holds"
+                     if isinstance(worlds, dict) and game in worlds else
+                     f"it is in scratch/game/{game}_actions.jsonl; read that, not this message, for what happened")
             return ResultEnvelope(ok=False, witness_id=action_id, error=(
                 f"game: the stepper {'exited ' + str(rc) if ran else 'could not run'} and no probe "
                 f"result was recorded — {tail or '(it said nothing)'}. If a probe was applied "
-                f"before the failure it is in scratch/game/{game}_actions.jsonl; read that, not "
-                f"this message, for what happened."))
+                f"before the failure, {where}."))
         images, captions = self._game_windows(payload)
         # EXPECT (2026-10-10): a prediction the being attached to this batch, checked by the harness
         # against the stepper's own result -- never by the being's reading of it (sage.gateway.expectations).
@@ -2050,6 +2063,19 @@ class HestiaF1aDispatcher:
             out = git_manager_shadow.ask(self.worktree, branch, base_ref, verb,
                                          memory_root=getattr(self, "memory_root", None),
                                          env=_worktree_env())
+        except Exception as e:  # a shadow must never be the reason a verb failed
+            return f"not asked: {type(e).__name__}: {e}"[:200]
+        return out["summary"] if out else None
+
+    def _git_manager_fetch_shadow(self, ref: str, verb: str) -> Optional[str]:
+        """The same, for a FETCH: what the manager's `checkout` would answer for `ref`, asked before
+        the fetch runs (afterwards the worktree holds the head and the answer is always up to date).
+        Advisory: nothing is taken from the manager and the fetch still goes to origin."""
+        try:
+            from sage.gateway import git_manager_shadow
+            out = git_manager_shadow.ask_checkout(self.worktree, ref, verb,
+                                                  memory_root=getattr(self, "memory_root", None),
+                                                  env=_worktree_env())
         except Exception as e:  # a shadow must never be the reason a verb failed
             return f"not asked: {type(e).__name__}: {e}"[:200]
         return out["summary"] if out else None
@@ -2366,7 +2392,7 @@ class HestiaF1aDispatcher:
         shadow: dict = {}   # the manager's advisory answer, when one was asked (M2)
 
         def with_shadow(result: dict) -> dict:
-            return {**result, "git_manager": shadow["git_manager"]} if shadow.get("git_manager") else result
+            return {**result, **{k: v for k, v in shadow.items() if v}}
 
         if op == "abort":
             r = subprocess.run(shlex.split(cmd), cwd=self.worktree, env=_worktree_env(),
@@ -2399,6 +2425,7 @@ class HestiaF1aDispatcher:
 
         # op == start
         base = proposal_base(self.worktree, self._git_ctx())
+        shadow["git_manager_fetch"] = self._git_manager_fetch_shadow(base, "pr_sync")   # before the fetch
         f = git("fetch", "-q", "origin", base, timeout=300)
         if f.returncode != 0:
             outcome(False, "fetch")
@@ -2406,22 +2433,22 @@ class HestiaF1aDispatcher:
                                   error=f"pr_sync: could not fetch origin/{base}: {f.stderr[:300]}")
         if git("merge-base", "--is-ancestor", f"origin/{base}", "HEAD").returncode == 0:
             outcome(True)
-            return ResultEnvelope(ok=True, witness_id=action_id, result={
+            return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
                 "state": "up_to_date", "branch": branch, "base": base,
-                "note": f"your branch already contains origin/{base}; nothing to merge"})
+                "note": f"your branch already contains origin/{base}; nothing to merge"}))
         r = subprocess.run(shlex.split(cmd), cwd=self.worktree, env=_worktree_env(),
                            text=True, capture_output=True, timeout=300)
         conflicted = unmerged()
         if r.returncode != 0 and conflicted:
             found = markers(conflicted)
             outcome(True)
-            return ResultEnvelope(ok=True, witness_id=action_id, result={
+            return ResultEnvelope(ok=True, witness_id=action_id, result=with_shadow({
                 "headline": (f"CONFLICTED: merging origin/{base} into {branch} stopped in "
                              f"{len(conflicted)} file(s): {', '.join(conflicted)}. Nothing is "
                              f"committed or pushed. Resolve each <<<<<<< block, then pr_sync "
                              f"op='continue'; or pr_sync op='abort'."),
                 "state": "conflicted", "branch": branch, "base": base,
-                "files": [{"path": p, "marker_lines": found.get(p, [])} for p in conflicted]})
+                "files": [{"path": p, "marker_lines": found.get(p, [])} for p in conflicted]}))
         if r.returncode != 0:
             git("merge", "--abort")
             outcome(False, (r.stderr or r.stdout)[:200])
@@ -2506,6 +2533,7 @@ class HestiaF1aDispatcher:
         # here and the base, git refuses and nothing moves: the being is told which files.
         from sage.gateway.being_gate_client import pr_base_branch, PROPOSAL_BASE_KEY
         base = pr_base_branch(self.worktree, self._git_ctx())
+        fetch_shadow = self._git_manager_fetch_shadow(base, "pr_open")      # before the fetch (M2)
         f = git("fetch", "-q", "origin", base)
         if f.returncode != 0:
             return fail("fetch", f)
@@ -2625,6 +2653,7 @@ class HestiaF1aDispatcher:
                                       "steps": steps, "action_id": action_id,
                                       "review_queued": queued, "carries": carry,
                                       **({"git_manager": manager} if manager else {}),
+                                      **({"git_manager_fetch": fetch_shadow} if fetch_shadow else {}),
                                       "note": "your worktree is now on this branch; a reviewer "
                                               "who is not you decides. You cannot merge it."
                                               + ("" if carry.get("mine_only") or not carry.get("known") else
@@ -4569,6 +4598,9 @@ class HestiaF1aDispatcher:
                 outside.append(said)
         # The traceback's verdict leads, so window compaction keeps it (_run_headline).
         headline = _run_headline(rc, errtxt, [b for b, _ in staged], stage=stage)
+        unsaved = _unsaved_file(errtxt, dict(staged)) if headline else ""
+        if unsaved:
+            headline += " " + _no_folder_said(unsaved)
         # A PYTEST REPORT IS A SECOND FACT, BESIDE THE EXIT CODE (dp 2026-12-14; Nova on #989). The witnessed
         # outcome above stays the process result. The report is read only when the output holds a pytest
         # session block and the staged script invokes pytest; it is labelled as read from the output, not
@@ -4578,6 +4610,9 @@ class HestiaF1aDispatcher:
         tests_said = report_sentence(report)
         if tests_said and not headline:
             headline = f"Exit 0: the process succeeded. {tests_said}"
+        on_port = _daemon_port_note(getattr(self, "endpoint", ""), f"{out}\n{errtxt}\n{source}") if action_id else ""
+        if on_port:
+            headline = f"{headline} {on_port}".strip()
         result = {"headline": headline} if headline else {}
         result.update({"script": staged[0][0], "files": [b for b, _ in staged], "exit": rc})
         if report:
@@ -4585,7 +4620,7 @@ class HestiaF1aDispatcher:
         if outside:
             result["outside_the_sandbox"] = " ".join(outside)
         result.update({"stdout": out.strip(), "stderr": errtxt.strip(),
-                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt,
+                       "note": _run_note(rc, errtxt, [b for b, _ in staged], out, seatbelt=seatbelt, sources=dict(staged),
                                          instance=self.memory_root)})
         if not seatbelt:
             mounts, skipped, mask = grant_mounts
@@ -6487,7 +6522,7 @@ def _run_reach_note(mounts: list, skipped: list, mask_home: bool = False) -> str
 
 
 def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: bool = False,
-              instance=None) -> str:
+              instance=None, sources: Optional[dict] = None) -> str:
     """The run's note, plus one fact when its output names a hardware device (_device_note), and one when
     it reports on this machine's processes, services or ports (_host_note). `seatbelt`: the run was a
     macOS sandbox-exec run, which has no process namespace of its own (legion's review of #700)."""
@@ -6504,7 +6539,9 @@ def _run_note(rc: int, stderr: str, files: list, stdout: str = "", seatbelt: boo
     if missing:
         note += " " + _module_note(missing[-1])
     absent = _missing_file(stderr)
-    if absent:
+    if absent and _unsaved_file(stderr, sources):
+        note += " " + _no_folder_said(absent)
+    elif absent:
         note += " " + _missing_file_note(absent, files)
     if rc != 0 and _ARGV_SAID.search(said):
         note += " " + _NO_ARGV_NOTE
@@ -6576,6 +6613,39 @@ def _daemon_answered_note(action_id: str) -> str:
             f"machine was asked to open its record and answered (action {str(action_id)[:8]}). A run "
             f"the daemon does not answer for is not executed, so the daemon was answering when this "
             f"one began.")
+
+
+#: Words that make a number on the same line a port: "accuracy 0.7711" and "7711 samples" are not one.
+_PORT_WORDS = re.compile(r"(?<![a-z])ports?(?![a-z])|(?<![a-z])(?:localhost|sockets?|connect\w*|listen\w*|hestia)"
+                         r"(?![a-z])|\b\d{1,3}(?:\.\d{1,3}){3}\b", re.I)
+
+
+def _names_port(said: str, port: int) -> bool:
+    """Whether a line of `said` has `port` as a whole number, not part of a decimal, next to a port word."""
+    whole = re.compile(rf"(?<![\d.]){port}(?!\d|\.\d)")
+    return any(whole.search(ln) and _PORT_WORDS.search(ln) for ln in (said or "").splitlines())
+
+
+def _daemon_port_note(endpoint: str, said: str) -> str:
+    """THE FACT NAMES THE PORT THE PROBE NAMES, AND SITS BESIDE THE PROBE'S VERDICT (#815). cbp-being,
+    2026-12-14..20: 33 runs printed that port 7711 refused or was not listening, on receipts that all said the
+    daemon had answered. None said the daemon is what answers ON 7711, so nothing on the receipt contradicted
+    the probe. On 12-20 one beat ran the same probe four times: each headline quoted "Connection refused",
+    with the daemon's answer in a later key.
+
+    Evidence only, as _daemon_answered_note is: the port is read from the endpoint the dispatcher used to open
+    this run's record, so an executed run proves the daemon answered there as it started, and nothing later.
+    `said` is the output and the script: a probe that catches the error prints "down" and no port.
+    "" when the endpoint has no port, or the run names another one."""
+    try:
+        port = urlsplit(endpoint or "").port
+    except ValueError:
+        port = None
+    if not port or not _names_port(said, port):
+        return ""
+    return (f"Port {port}, which this run names, is the Hestia daemon's, and the daemon answered on it just before "
+            f"this run started. The sandbox has no network, so a check of port {port} from inside it fails "
+            f"the same way whether the daemon is up or down.")
 
 
 #: How far back the seat's last turn is looked for, in the being's conversation with it.
@@ -6850,6 +6920,96 @@ def _missing_file_note(path: str, files: list = ()) -> str:
             f"as 'data' arrives under its base name only (data/x.npy is x.npy), so copying cannot make a path "
             f"with a directory in it resolve. To run this file against your home as it is, request_run asks "
             f"your seat to run it there, and the seat decides.")
+
+
+#: open() in a mode that creates the file, as a traceback prints the line: open(p, "w"), open(f, mode="w+b"),
+#: and pathlib's p.open("w"). A plain open("w") reads a file called w, which is not a path with a folder.
+_OPEN_TO_WRITE = re.compile(r"""\bopen\((?:.*?,\s*)?(?:mode\s*=\s*)?(['"])[rbtU+]*[wax][bt+]*\1""")
+
+
+_WRITE_MODE = re.compile(r"[rbtU+]*[wax][bt+]*")
+#: the marks Python 3.11+ prints under a frame's source line, below the four spaces the line itself gets
+_TB_MARKS = re.compile(r" {4}( *)([~^]+)\s*")
+
+
+def _opens_to_write(call: ast.Call) -> bool:
+    """open(p, "w"), io.open(p, mode="a"), p.open("w"): the mode written in the call itself."""
+    named = isinstance(call.func, ast.Name)
+    if (call.func.id if named else getattr(call.func, "attr", "")) != "open":
+        return False
+    said = [k.value for k in call.keywords if k.arg == "mode"] or call.args[1 if named else 0:2]
+    return any(isinstance(m, ast.Constant) and isinstance(m.value, str) and _WRITE_MODE.fullmatch(m.value)
+               for m in said)
+
+
+def _raised_opening_to_write(path: str, lineno: int, shown: str, below: str, sources: dict) -> bool:
+    """Was the call that raised, in this frame, an open() in a mode that creates the file?
+
+    THE CALL, NOT THE LINE (review of #1028). open("out.txt", "w").write(open("data/x.npy").read()) raises on the
+    read, and the line holds a write too; `with open(` split over lines prints no mode at all. Python marks where
+    the call begins, and a staged file's own source gives the rest of it. With no marks, as before 3.11 or when the
+    call is the whole line, the open() calls on the line must all write. A library's frame has only its text."""
+    shown = shown.strip()
+    marks = _TB_MARKS.fullmatch(below)
+    start, end = marks.span(2) if marks else (4, 4 + len(shown))
+    start, end = start - 4, end - 4
+    data = sources.get(path.removeprefix(_RUN_WORK))
+    if data is not None and len(data) <= RUN_SOURCE_SCAN_BYTES:
+        text = data.decode("utf-8", "replace")
+        try:
+            calls = [n for n in ast.walk(ast.parse(text)) if isinstance(n, ast.Call) and n.lineno == lineno]
+            line = text.split("\n")[lineno - 1]
+        except (SyntaxError, ValueError, RecursionError, MemoryError, IndexError):
+            calls = []
+        if calls and not marks:
+            opens = [c for c in calls if getattr(c.func, "id", getattr(c.func, "attr", "")) == "open"]
+            return bool(opens) and all(map(_opens_to_write, opens))
+        if calls:
+            indent = len(line) - len(line.lstrip())
+            first, last = (len(line[:indent + n].encode()) for n in (start, end))
+            calls = [c for c in calls if c.col_offset == first]
+            calls = [c for c in calls if (c.end_lineno, c.end_col_offset) == (lineno, last)] or [
+                c for c in calls if c.end_lineno > lineno]
+        if calls:
+            return any(map(_opens_to_write, calls))
+    return bool(_OPEN_TO_WRITE.search(shown[start:end]))
+
+
+def _unsaved_file(stderr: str, sources: Optional[dict] = None) -> str:
+    """The path in a folder the run did not have, when the run stopped on SAVING to it; else "".
+
+    A SAVE THAT FINDS NO FILE IS MISSING ITS FOLDER. cbp-being, 2026-12-20 18:10Z..18:26Z: a script that had
+    trained to the end stopped at open("scratch/<name>.md", "w"). Both the headline and the note named the file,
+    and the note was the one for a READ: the home is not in there, request_run can run it against the home. The
+    being sent the request_run, made the file with memory_write, then with a second script, and kept rerunning:
+    eight runs in three beats, the same error every time. The folder was never named.
+    Measured on its heartbeats, 2026-10-19..12-20: 31 runs ended this way.
+
+    Read off the last frame's own call, since a caller's line can hold an open() that did not raise.
+    `sources`: the staged files, base name to bytes (_raised_opening_to_write).
+    pathlib's write_text opens through a frame of its own, so its frames are read as one."""
+    path = _missing_file(stderr)
+    if "/" not in path.removeprefix(_RUN_WORK):
+        return ""
+    lines = stderr[:stderr.rfind("FileNotFoundError: ")].splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = _TB_FRAME.match(lines[i])
+        if not m:
+            continue
+        if i + 1 < len(lines) and _raised_opening_to_write(
+                m.group(1), int(m.group(2)), lines[i + 1], (lines + [""])[i + 2], sources or {}):
+            return path
+        if "pathlib" not in m.group(1):
+            return ""
+    return ""
+
+
+def _no_folder_said(path: str) -> str:
+    """What to do about _unsaved_file's path. In the headline too: the note is the part a being's window cuts."""
+    folder, _, name = _json_clip(path, RUN_HEADLINE_SRC_MAX).rpartition("/")
+    return (f"That was a save, and what is missing is the folder '{folder}/', not the file: a run starts in /work "
+            f"with only the files it named, and no folders. Making the file in your home first does not change that. "
+            f"Print the result, which is kept. A save to '{name}' with no folder works, but is gone when the run ends.")
 
 
 # A RERUN OF THE SAME BYTES SAID NOTHING ABOUT THE FIRST. sprout-being, 2026-11-11: at 04:15Z it settled why

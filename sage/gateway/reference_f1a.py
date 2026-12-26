@@ -879,13 +879,49 @@ def _splice_note(text: str, idx: int, old: str) -> str:
             f"line: {kept}. That spliced line is what Python could not read; " + fix)
 
 
-def _defs_removed(removed: str) -> str:
-    """Name every def/class line a removal took, since a quote can be cut but a name list is short."""
-    names = [ln.strip().split("(")[0].rstrip(":") for ln in removed.splitlines()
-             if ln.lstrip().startswith(("def ", "class ", "async def "))]
-    if not names:
+_TOP_BLOCK = re.compile(r"(?:async\s+)?(for|while|if|with|try)\b.*:\s*(?:#.*)?$")
+
+
+def _defs_removed(removed: str, new: str = "", py: bool = False) -> str:
+    """Name what a removal took and the new text does not put back: def/class lines and, in a .py file,
+    blocks that start at the left margin. A quote can be cut but a name list is short.
+
+    A REWRITTEN DEF WAS CALLED REMOVED AND THE LOST LOOP WAS NOT NAMED. cbp-being, 2026-12-20 08:12Z:
+    it replaced lines 70-95 with a new version of one function. The range also held the module's main
+    loop, which the new text left out. The receipt's last line named the function, which was still in
+    the file, and not the loop. After one indentation fix the script exited 0 and did no work.
+
+    A left-margin block counts as gone only when the new text has fewer blocks of that keyword, so
+    changing what a loop runs over is not reported as losing the loop."""
+    def names(text: str) -> list:
+        return [ln.strip().split("(")[0].rstrip(":") for ln in text.splitlines()
+                if ln.lstrip().startswith(("def ", "class ", "async def "))]
+
+    def blocks(text: str) -> list:
+        return [(m.group(1), ln.rstrip()) for ln in text.splitlines() if (m := _TOP_BLOCK.match(ln))]
+    gone, kept = [], names(new)
+    for n in names(removed):
+        if n in kept:
+            kept.remove(n)
+        else:
+            gone.append(n)
+    if py:
+        had, has = blocks(removed), blocks(new)
+        for kw in dict.fromkeys(k for k, _ in had):
+            left = [ln for k, ln in has if k == kw]
+            short = sum(k == kw for k, _ in had) - len(left)
+            lost = []
+            for ln in (ln for k, ln in had if k == kw):
+                if ln in left:
+                    left.remove(ln)    # one for one: two equal headers and one put back is one lost
+                else:
+                    lost.append(ln)
+            gone += lost[:max(short, 0)]
+    if not gone:
         return ""
-    return "\nThis removed " + ", ".join(f"'{n}'" for n in names) + "."
+    return ("\nThis removed " + ", ".join(f"'{n}'" for n in gone)
+            + (", and your new text does not put " + ("it" if len(gone) == 1 else "them") + " back"
+               if new.strip() else "") + ".")
 
 
 def _not_python(content: str, before: str) -> str:
@@ -929,6 +965,123 @@ def _not_python(content: str, before: str) -> str:
     return (f"Python cannot read line {first.lineno} of your text as code: "
             f"{line.strip()[:100]!r}. Appending it would not make the file parse either.")
 
+
+
+def _is_code_line(line: str) -> bool:
+    """Can Python read this one line as code, wherever it would have to stand (in a loop, after an `if`,
+    as a block header)? Prose such as "[remove these lines]" cannot be read in any of them."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return False
+    # The body goes on its own line: after "else:  # why", a " pass" on the same line is in the comment.
+    loop = "def _f():\n while 1:\n  "
+    return any(_parses(src) for src in (
+        s, loop + s, loop + s + "\n   pass", "async " + loop + s, "async " + loop + s + "\n   pass",
+        "if 1: pass\n" + s + "\n pass", "try: pass\n" + s + "\n pass", s + "\n pass\nfinally: pass",
+        "match 1:\n " + s + "\n  pass", s + "\ndef _f(): pass"))
+
+
+# Where a line can stand inside brackets ("@" is the line): an argument, a dict entry, a parameter, and
+# the start, middle or end of an expression or a comprehension.
+_IN_BRACKETS = ("f(@\n)", "{@\n}", "{@\n a}", "def f(@\n): 0", "(a @\n)", "(@\n a)", "(a @\n a)",
+                "(a if b @\n)", "(a if b @\n a)", "[0 for _ in a @\n]", "{0: a if b @\n}")
+
+
+def _prose_line(src: str) -> int:
+    """The first line of `src` that is prose, or 0. One readable line does not make the rest code:
+    "else:" above "[remove these lines]" is still a description of an edit (kimi's review of #1014).
+
+    Says "prose" only when no reading as code is left: the line cannot stand alone, nor as an argument,
+    a dict entry, or the middle of an expression in brackets. A line with unbalanced brackets, or text
+    with a triple quote in it, is not judged, because what it means depends on other lines."""
+    if '"""' in src or "'" * 3 in src:
+        return 0
+    for i, line in enumerate(src.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#") or s.endswith("\\") or _is_code_line(s):
+            continue
+        if any(s.count(o) != s.count(c) for o, c in ("()", "[]", "{}")):
+            continue
+        if not any(_parses("async def _f():\n " + form.replace("@", s, 1)) for form in _IN_BRACKETS):
+            return i
+    return 0
+
+
+def _stop_at_the_edit(text: str, new_text: str) -> tuple:
+    """(where Python stops above the changed lines, where it stops by the line after them): a SyntaxError
+    or None each, read from the file only that far.
+
+    Not from the whole file: CPython reports a later stray bracket or bad dedent BEFORE an earlier
+    grammar error, so an error further down can hide the one this edit makes. The line after counts as
+    the edit's, because a bracket closed twice stops Python there."""
+    def stop(upto):
+        state, e = _file_state("\n".join(lines[:upto]) + "\n")
+        return e if state == "invalid" else None
+    lines, at = new_text.splitlines(), _first_changed_line(text, new_text)
+    after = at + len(_changed_lines(text, new_text).splitlines())
+    while after <= len(lines) and not lines[after - 1].strip():
+        after += 1
+    return stop(at - 1), stop(after)
+
+
+def _fits_a_broken_file(text: str, new_text: str) -> bool:
+    """The file was broken before, and Python reads it through the changed lines without a stop. Then the
+    text is code that fits where it stands, whatever it looks like alone: "else:" put right in a file
+    with a second error further down was refused as text Python cannot read (found while answering
+    kimi's review of #1014).
+
+    Lines that end inside an open string are not vouched for: there Python reads anything, including
+    prose put in place of a docstring's closing quotes."""
+    if _parses(text) or _stop_at_the_edit(text, new_text) != (None, None):
+        return False
+    end = _first_changed_line(text, new_text) - 1 + len(_changed_lines(text, new_text).splitlines())
+    e = _first_syntax_error("\n".join(new_text.splitlines()[:end]) + "\n")
+    return e is None or "unterminated" not in str(e.msg)
+
+
+def _does_not_fit(text: str, new_text: str, replacement: str) -> str:
+    """Why an edit whose text IS code still cannot land, or "" when the line Python stops at is not code.
+
+    THE REFUSAL CALLED VALID CODE UNREADABLE. Over 955 beats (2026-12-13 to 12-17) 55 memory_edit
+    refusals said "Python cannot read line N of your text as code", and 34 of them quoted a line Python
+    reads without trouble. The compiler's complaint was nearly always the indentation of a block judged
+    on its own, or a bracket the file's next line already closes, and the refusal said neither. It went
+    on to say how to DELETE the lines, and 3 times the next act was that deletion. So say where the
+    FILE would stop, and show the lines as they would have stood."""
+    changed = _changed_lines(text, new_text) or replacement
+    alone = _first_syntax_error(changed)
+    mine = changed.splitlines()
+    n = (alone.lineno or 1) if alone else 0
+    if not 1 <= n <= len(mine) or not _is_code_line(mine[n - 1]):
+        return ""
+    lines, at = new_text.splitlines(), _first_changed_line(text, new_text)
+    end = at + len(mine) - 1
+    was, (above, now) = _first_syntax_error(text), _stop_at_the_edit(text, new_text)
+    now = now or _first_syntax_error(new_text)
+    # An old error hides a new one only from above: if Python gets as far as these lines, where it stops
+    # in the edited file is the thing to report (kimi's review of #1014).
+    if now is not None and (was is None or (above is None and (now.lineno or 1) >= at)):
+        stop = min(max(now.lineno or at, 1), len(lines))
+        said = (f"With this edit Python would stop at line {stop} of the file, {lines[stop - 1].strip()[:100]!r}: "
+                f"{now.msg}.")
+        if was:
+            said += f" (Without it, Python stops at line {was.lineno}: {was.msg}.)"
+    else:
+        was = above or was
+        stop = at + n - 1
+        above = lines[stop - 2] if stop >= 2 else ""
+        said = (f"The file already does not parse without this edit (line {was.lineno}: {was.msg}), so Python "
+                f"cannot check your text in place. " if was else "")
+        said += f"Read alone, your text stops at its line {n}, {mine[n - 1].strip()[:100]!r}: {alone.msg}."
+        if above.strip():
+            said += (f" That line starts with {_leading_spaces(mine[n - 1])} spaces; the line above it would be "
+                     f"{above.strip()[:100]!r}, which starts with {_leading_spaces(above)}.")
+    lo, hi = max(at - 2, 1), min(end + 2, len(lines))
+    if hi - lo >= 12:
+        lo, hi = max(stop - 5, 1), min(stop + 2, len(lines))
+    shown = "\n".join(ln[:200] for ln in lines[lo - 1:hi])
+    return (f"Your text is code, but it does not fit the lines around it. {said} Lines {lo}-{hi} of the file "
+            f"would have read:\n{shown}")
 
 
 def _inside_a_string_literal(before: str, edit_line: int) -> bool:
@@ -2892,7 +3045,8 @@ class ReferenceF1aDispatcher:
             if str(p).endswith(".py"):
                 what += _which_copy(text, s0)
             what += _indent_changed(removed, new, s0)
-            gone = f" The lines removed were:\n{_head_and_tail(removed)}" + _defs_removed(removed)
+            gone = f" The lines removed were:\n{_head_and_tail(removed)}" + _defs_removed(
+                removed, new, py=str(p).endswith(".py"))
             if str(p).endswith(".py") and not _parses(new_text):
                 gone = _spaces_verdict(lines, s0, s1, removed, new) + gone
             return self._commit_edit(p, path, text, new_text, what, gone, replacement=new)
@@ -3131,6 +3285,17 @@ class ReferenceF1aDispatcher:
                 return ResultEnvelope(ok=False, error=(
                     f"memory_edit refused, nothing was changed in {p.name}. {splice}With the "
                     f"splice, the file would have read:\n{after}"))
+            if why and _fits_a_broken_file(text, new_text):
+                why = ""
+            changed = _changed_lines(text, new_text) or replacement
+            prose = _prose_line(changed) if why else 0
+            if prose:
+                why = (f"Python cannot read line {prose} of your text as code: "
+                       f"{changed.splitlines()[prose - 1].strip()[:100]!r}.")
+            fit = _does_not_fit(text, new_text, replacement) if why and not prose else ""
+            if fit:
+                return ResultEnvelope(ok=False, error=(
+                    f"memory_edit refused, nothing was changed in {p.name}. {fit}"))
             if why:
                 return ResultEnvelope(ok=False, error=(
                     f"memory_edit refused, nothing was changed in {p.name}. {why} A note about "

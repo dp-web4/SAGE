@@ -698,6 +698,8 @@ def _run(args) -> None:
 #   * stdout lines that hold a number beside a word, and fall in the cut (or before the last OUT_CAP
 #     chars, which is all of stdout the answer posts), are COPIED into a short
 #     section placed after stdout and before stderr, newest kept when they do not all fit in the tail.
+#   * a traceback's library frames are folded into a count when it also has a frame outside the
+#     libraries (#828): see fold_library_frames.
 # stdout and stderr stay in place, in order; a crash's traceback stays last.
 REPEAT_BLOCK_MAX = 3
 LIFT_LINE_MAX = 200
@@ -744,6 +746,44 @@ def collapse_repeats(s: str, max_block: int = REPEAT_BLOCK_MAX) -> tuple[str, in
     return "\n".join(out), removed
 
 
+_FRAME = re.compile(r'^  File "([^"]+)", line \d+, in (.+)$')
+_LIBRARY_PATH = re.compile(r"/(?:site|dist)-packages/|/lib(?:64)?/python\d|^<frozen ")
+
+
+def fold_library_frames(err: str) -> tuple[str, int]:
+    """(`err` with each run of library frames replaced by one counting line, frames folded).
+
+    cbp-being 2026-12-02 and 2026-12-20 (seq 20649): the script's own frame is the one line that says
+    where to look, and torch's frames below it pushed it into the cut. The being saw the error message
+    and no line number. On 12-20 its edit had fixed the line it aimed at and the same message came from
+    another line, so what it was shown read as "the fix did not work".
+    Folds nothing when every frame is a library's: then no frame of the script's is there to uncover."""
+    lines = err.split("\n")
+    frames = [m for m in map(_FRAME.match, lines) if m]
+    if all(_LIBRARY_PATH.search(m.group(1)) for m in frames):
+        return err, 0
+    out: list[str] = []
+    i = folded = 0
+    while i < len(lines):
+        n, last = 0, ""
+        while i < len(lines) and (m := _FRAME.match(lines[i])) and _LIBRARY_PATH.search(m.group(1)):
+            n, last, i = n + 1, m.group(2), i + 1
+            while i < len(lines) and lines[i].startswith("    "):  # the frame's source and caret lines
+                i += 1
+        if n:
+            out.append(f"  [{n} library frame{'s' if n > 1 else ''} not shown, the last in {last}]")
+            folded += n
+        else:
+            out.append(lines[i])
+            i += 1
+    return "\n".join(out), folded
+
+
+def _clipped(*streams: str | None) -> bool:
+    """Whether _block posts only the end of any of these."""
+    return any(len((s or "").rstrip()) > OUT_CAP for s in streams)
+
+
 def _block(name: str, s: str) -> str:
     s = (s or "").rstrip()
     if not s:
@@ -765,16 +805,25 @@ def _compose(header: str, out_block: str, lifted: list[str], dropped: int, err_b
 
 def run_answer(header: str, out: str, err: str, answers: str, cap: int | None = None) -> tuple[str, int, int]:
     """(the run answer, stdout lines copied into the shown tail, such lines that did not fit)."""
+    # "whole" is false once _block has kept only the last OUT_CAP chars (20649 said it of 3000 chars of
+    # 19161) or frames are folded. Both cuts are marked in place, so the closing only has to point there.
     whole = "That is the whole output, unedited. Nothing is owed by you on this."
-    text = _compose(header, _block("stdout", out), [], 0, _block("stderr", err), answers, whole)
+    cut = "Parts left out are marked where they were. Nothing is owed by you on this."
+    text = _compose(header, _block("stdout", out), [], 0, _block("stderr", err), answers,
+                    cut if _clipped(out, err) else whole)
     cap = cap or _window_cap()
     if len(text) <= cap:
         return text, 0, 0
     out_c, r1 = collapse_repeats(out or "")
     err_c, r2 = collapse_repeats(err or "")
-    closing = (whole if not (r1 or r2) else
-               "That is the whole output; a run of repeated lines is shown once and counted. "
-               "Nothing is owed by you on this.")
+    err_c, folded = fold_library_frames(err_c)
+    if folded or _clipped(out_c, err_c):
+        closing = cut
+    elif r1 or r2:
+        closing = ("That is the whole output; a run of repeated lines is shown once and counted. "
+                   "Nothing is owed by you on this.")
+    else:
+        closing = whole
     out_block, err_block = _block("stdout", out_c), _block("stderr", err_c)
     text = _compose(header, out_block, [], 0, err_block, answers, closing)
     if len(text) <= cap:

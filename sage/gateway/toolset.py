@@ -137,7 +137,7 @@ def unavailable(body_reading: Optional[dict] = None, worktree: Optional[str] = N
     if "run" in _TOOL_SCHEMAS and not _sandbox_here():
         out["run"] = ("this machine has no usable sandbox (neither bubblewrap nor macOS Seatbelt), "
                       "and your code is never run outside one; request_run asks the seat instead")
-    if "game" in _TOOL_SCHEMAS and not (cfg or {}).get("game_stepper"):
+    if "game" in _TOOL_SCHEMAS and not (cfg or {}).get("game_stepper") and not (cfg or {}).get("game_worlds"):
         out["game"] = "no game is set up on this seat (instance.json has no game_stepper)"
     return out
 
@@ -193,6 +193,19 @@ def here(cfg: Optional[dict], backend: Optional[str] = None) -> Dict[str, tuple]
         out["camera"] = CORTEX_CAMERA
     elif (backend if backend is not None else _av_backend()) == "avfoundation":
         out["camera"] = MAC_CAMERA
+    worlds = (cfg or {}).get("game_worlds")
+    if isinstance(worlds, dict) and worlds and "game" in _TOOL_SCHEMAS:
+        # name this seat's worlds where the being chooses a game (sprout on #1032): otherwise a seat with
+        # only worlds reads "default ft09" and learns its worlds from the first refusal, a beat late.
+        desc, props, _ = _TOOL_SCHEMAS["game"]
+        names = ", ".join(sorted(worlds))
+        props = dict(props)
+        if (cfg or {}).get("game_stepper"):
+            props["game"] = props["game"] + f" WORLDS on this seat (their own acts, see above): {names}."
+        else:
+            props["game"] = (f"which world to play. On this seat: {names}. A world takes its own acts: "
+                             "probes are [\"ACT\", act, {args}] or [\"LOOK\"]; LOOK lists the acts it offers.")
+        out["game"] = (desc, props)
     return out
 
 

@@ -74,6 +74,14 @@ home_files > "$CHECK/before"; b0=$(home_beats); b0=$((b0)); c0=$(home_rows); c0=
 # scratch/elided is not copied (dp, 2026-12-15): it is the tool loop's own 24-hour cache of long tool
 # results (COMPACT_SPILL_DIR in being_tool_loop.py). The loop prunes it, so its files can vanish mid-copy and
 # fail the count below. The rest of scratch/ is the being's work and is still copied.
+#
+# scratch/empty-thinking IS copied, on purpose (dp, 2026-12-25; SAGE #1037 excluded it and was reverted). It holds
+# the whole thinking of turns that returned no answer. Thinking is private: it is where consequences are simulated,
+# and that only works while it has none. But the beings are still being raised, and sometimes the only way to see
+# whether the environment is harming or failing a being is to read what it was thinking. So it is archived, and
+# read deliberately to improve the environment, never quoted. Each machine keeps other beings' mirrors out of its
+# own working copy, so no seat meets them by accident. The goal is that a being chooses what is visible, and to
+# whom; once it can, that choice is honoured.
 rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --filter="protect /heartbeat.partial/" --filter="protect /heartbeat.partial.jsonl.gz" \
   --filter="protect /conversations/*/" --exclude '/conversations/*.jsonl' \

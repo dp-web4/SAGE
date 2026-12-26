@@ -371,6 +371,34 @@ def test_an_answered_turn_is_shown_briefly_and_a_live_one_in_full():
     assert ("L" * 1100) in out
 
 
+def _open_turn_conv(tmp_path, answers):
+    """Two 600-char seat turns, then a being turn carrying `answers`."""
+    conv.create(tmp_path, "seat", title="seat", participants=["being", "seat"], writable_by=["being", "seat"])
+    for ch in "PQ":
+        conv.append(tmp_path, "seat", speaker="seat", text=ch * 600, enforce_write=False)
+    conv.append(tmp_path, "seat", speaker="being", text="Z" * 600, enforce_write=False,
+                extra=None if answers is None else {"answers": answers})
+    import re
+    return lambda ch, **kw: sum(len(r) for r in re.findall(
+        ch + "{20,}", conv.render_for_being(tmp_path, "being", **{"per_conv": 6, "turn_chars": 700, "mark": False, **kw})))
+
+
+def test_an_open_turn_is_not_cut_as_answered_when_a_later_own_turn_names_another(tmp_path):
+    """cbp-being 2026-12-20: seat seq 20740 was open and selected, but shown without its middle (the edit's
+    new value and "run it"), because the being's seq 20741, naming 20738, came after it."""
+    shown = _open_turn_conv(tmp_path, [1])
+    assert shown("P") == conv.ANSWERED_TURN_CHARS      # named: history
+    assert shown("Q") == 600                        # not named: whole at this rung
+    assert shown("Z") == conv.ANSWERED_TURN_CHARS      # the being's own turn: history
+    assert shown("Q", turn_chars=500) == 500        # the rung still binds an open turn
+    assert shown("Q", turn_chars=None, answered_cap=200) == 600     # the answered setting does not
+
+
+def test_a_later_own_turn_without_an_answers_field_still_closes_everything(tmp_path):
+    shown = _open_turn_conv(tmp_path, None)
+    assert (shown("P"), shown("Q")) == (conv.ANSWERED_TURN_CHARS, conv.ANSWERED_TURN_CHARS)
+
+
 def test_the_short_cap_never_widens_a_narrow_rung():
     """At a rung narrower than the answered cap, the rung wins — the ladder exists because
     the window would not otherwise fit, and this must never fight it."""

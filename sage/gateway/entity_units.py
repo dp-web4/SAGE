@@ -21,6 +21,7 @@ edited here: `--no-body` (no cortex and no voice), `--python`, `--beat-arg=` and
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
 import socket
@@ -679,14 +680,14 @@ PENDING_ROW = "the pending set (written by the beat and by the machine's waker)"
 NO_BODY = "(none on this machine: --no-body says it has no cortex and no voice)"
 
 
-def make_door(lay: dict, chown=os.lchown) -> str:
+def make_door(lay: dict, chown=None) -> str:
     """Make the wake door and open the way to it: each directory from the home down gets group traverse, and the
     door itself is setgid and group-writable. Made here, not by the path unit, because the unit cannot open a
     parent that already exists closed (nomad on #879)."""
     return _open_to_group(lay, lay["wake_door"], chown)
 
 
-def make_pending(lay: dict, chown=os.lchown) -> str:
+def make_pending(lay: dict, chown=None) -> str:
     """Make the pending set's directory on a machine with no body, as the door is made, and its lock file.
 
     The lock is opened for append by every writer (arousal._locked) and never replaced, so whoever made it
@@ -696,77 +697,136 @@ def make_pending(lay: dict, chown=os.lchown) -> str:
     unless the writer's umask hides its files from its group (077)."""
     d = _open_to_group(lay, lay["pending_dir"], chown)
     lock = lay["pending_events"] + ".lock"
-    _refuse_links(lay["home"], lock)
-    fd = _open_regular(lock, os.O_WRONLY | os.O_CREAT, 0o660)
+    dfd = _dirs_from_home(lay, os.path.dirname(lock), chown)
+    try:
+        fd = _open_regular(lock, os.O_WRONLY | os.O_CREAT, 0o660, dir_fd=dfd)
+    finally:
+        os.close(dfd)
     try:
         os.fchmod(fd, 0o660)
+        _own(chown, fd, lock, lay["uid"])
     finally:
         os.close(fd)
-    chown(lock, lay["uid"], lay["uid"])
     return d
 
 
 # install runs as root and writes in the being's home, where the being (and, below the door, every seat in its
-# group) can plant a symlink. Nothing here follows one: a link anywhere between the home and the file is refused,
-# a file is opened O_NOFOLLOW and must be regular, modes are set on the open descriptor, and the default chown is
-# lchown, so a link swapped in after the check is the only thing that changes hands (sprout on #904).
-def _refuse_links(home: str, path: str) -> None:
-    h, p = Path(home), Path(path)
-    for d in [d for d in reversed(p.parents) if _below_home(h, d)] + [p]:
-        if os.path.islink(d):
-            raise SystemExit(f"{d} is a symlink; install does not follow one in the being's home. Remove it and run again")
+# group) can plant a symlink, a FIFO or a hard link. Nothing here resolves a name in the home twice: each
+# directory from the home down is opened O_NOFOLLOW by descriptor from the one above it (openat), and is made,
+# owned and moded through that descriptor; a file is opened O_NOFOLLOW|O_NONBLOCK in its directory's descriptor,
+# must be regular with one link, and is truncated, moded and owned on that descriptor. So a link swapped in after
+# any check is refused, not followed (sprout on #904, #905), a FIFO is refused instead of hanging a sudo
+# command, and a hard link to a file of root's is refused without relying on fs.protected_hardlinks.
+LINK_REFUSED = "{} is a symlink or not a directory; install does not follow one in the being's home. Remove it and run again"
 
 
-def _below_home(home: Path, d: Path) -> bool:
-    return d != home and home in d.parents
+def _own(chown, fd: int, path, uid: int) -> None:
+    """Give what fd holds to the being. The default is fchown on the held descriptor; a test passes chown(path,
+    uid, gid) to record what would change hands without being root."""
+    if chown is None:
+        os.fchown(fd, uid, uid)
+    else:
+        chown(path, uid, uid)
 
 
-def _open_regular(path: str, flags: int, mode: int) -> int:
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+def _open_dir_at(dfd: int, name: str, shown) -> int:
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise SystemExit(LINK_REFUSED.format(shown))
+        raise
+
+
+def _dirs_from_home(lay: dict, target: str, chown, fix=None) -> int:
+    """An open descriptor on the directory target, reached from the home one component at a time.
+
+    Each component is made if missing (and then given to the being), opened O_NOFOLLOW from its parent's
+    descriptor, and passed to fix(fd, path) to be moded. The home itself is the account's and is not changed,
+    except that a home made here (only in a test: the account's setup makes it) is given to the being."""
+    home = Path(lay["home"])
+    parts = Path(target).relative_to(home).parts
+    fresh = not home.exists()
+    home.mkdir(parents=True, exist_ok=True)
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if fresh:
+            _own(chown, fd, home, lay["uid"])
+        d = home
+        for part in parts:
+            d = d / part
+            try:
+                os.mkdir(part, dir_fd=fd)
+                made = True
+            except FileExistsError:
+                made = False
+            nfd = _open_dir_at(fd, part, d)
+            os.close(fd)
+            fd = nfd
+            if made:
+                _own(chown, fd, d, lay["uid"])
+            if fix:
+                fix(fd, d)
+    except BaseException:
         os.close(fd)
-        raise SystemExit(f"{path} is not a regular file; install does not write through it")
+        raise
     return fd
 
 
-def _chmod_dir(d: Path, mode_of) -> None:
-    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def _open_regular(path: str, flags: int, mode: int, dir_fd=None) -> int:
+    """Open a file to write without following a link and without blocking on a FIFO; refuse anything but a
+    regular file with one link. O_TRUNC is applied after the checks, so a refused file is left as it was."""
+    trunc = flags & os.O_TRUNC
+    name = os.path.basename(path) if dir_fd is not None else path
     try:
-        os.fchmod(fd, mode_of(os.fstat(fd).st_mode & 0o7777))
-    finally:
+        fd = os.open(name, (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise SystemExit(f"{path} is a symlink; install does not write through it. Remove it and run again")
+        if e.errno == errno.ENXIO:
+            raise SystemExit(f"{path} is not a regular file (a FIFO); install does not write through it")
+        raise
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         os.close(fd)
+        what = "not a regular file" if not stat.S_ISREG(st.st_mode) else f"a regular file with {st.st_nlink} links"
+        raise SystemExit(f"{path} is {what}; install does not write through it")
+    if trunc:
+        os.ftruncate(fd, 0)
+    return fd
 
 
 def _open_to_group(lay: dict, target: str, chown) -> str:
-    home, door = Path(lay["home"]), Path(target)
-    _refuse_links(lay["home"], target)
-    chain = [d for d in reversed(door.parents) if _below_home(home, d)] + [door]
-    for d in chain:
-        fresh = not d.exists()
-        d.mkdir(exist_ok=True)
-        if fresh:
-            chown(d, lay["uid"], lay["uid"])
-        _chmod_dir(d, (lambda m: 0o2770) if d == door else (lambda m: m | 0o050))
+    door = Path(target)
+
+    def fix(fd, d):
+        os.fchmod(fd, 0o2770 if d == door else (os.fstat(fd).st_mode & 0o7777) | 0o050)
+
+    os.close(_dirs_from_home(lay, target, chown, fix))
     return str(door)
 
 
-def install(files: Dict[str, str], lay: dict, chown=os.lchown) -> List[str]:
+def install(files: Dict[str, str], lay: dict, chown=None) -> List[str]:
     """Write the rendered files: the being's under its home and owned by it, the slice drop-in root's."""
     did = []
     for path, text in files.items():
-        mine = path.startswith(lay["home"] + os.sep)
         p = Path(path)
-        if mine:
-            _refuse_links(lay["home"], path)
-        made = [d for d in reversed(p.parents) if not d.exists()]
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd = _open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        if path.startswith(lay["home"] + os.sep):
+            dfd = _dirs_from_home(lay, str(p.parent), chown)
+            try:
+                fd = _open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+            mine = True
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd = _open_regular(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            mine = False
         with os.fdopen(fd, "w") as f:
             os.fchmod(fd, 0o644)
+            if mine:
+                _own(chown, fd, p, lay["uid"])
             f.write(text)
-        if mine:
-            for d in made + [p]:
-                chown(d, lay["uid"], lay["uid"])
         did.append(path)
     did.append(make_door(lay, chown))
     if lay["pending_dir"]:

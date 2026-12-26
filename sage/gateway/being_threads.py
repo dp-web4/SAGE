@@ -199,14 +199,77 @@ def settled_arg(settled: Optional[List[str]]) -> str:
     return "all" if settled is None else ", ".join(sorted(set(settled), key=lambda i: (len(i), i)))
 
 
-def stray_refusal(settled: Optional[List[str]], matched) -> str:
-    """The refusal when `settled` names an id the words do not name; empty when it names none."""
-    stray = [i for i in (settled or []) if i not in {e["id"] for e in matched}]
+def _left_list(instance: Path, ids: List[str]) -> Dict[str, Tuple[str, str]]:
+    """For ids no longer on the settled list: how each last left it, from settled_log.jsonl, as the text
+    (before, after) the ids go between. Read only when a call is being refused. An id the log does not
+    explain is absent from the result.
+
+    A RECORD IS DATA, NEVER A TEMPLATE (NOVA on #1015, 2026-12-17). The log is the being's own file, and a
+    JSON-valid record can still be the wrong shape: `ids: 7` made the iteration raise TypeError, and
+    `to: '{bad}'` inside a str.format template raised KeyError, where the base refused both. So each field is
+    type-checked before use (a record that fails explains nothing), and the log's text is joined around the
+    ids, never formatted."""
+    from sage.gateway import being_settled as st
+    out: Dict[str, Tuple[str, str]] = {}
+    try:
+        with open(Path(instance) / st.SETTLED_LOG, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                at = d.get("at")
+                at = at[:16].replace("T", " ") if isinstance(at, str) else ""
+                if d.get("op") == "retire_thread":
+                    left, to = d.get("ids"), d.get("to")
+                    if not isinstance(left, list) or not isinstance(to, str):
+                        continue
+                    how = (f"your retire_thread at {at} UTC moved ", f" to {to}")
+                elif d.get("op") == "reopen":
+                    left = [d.get("id")]
+                    how = ("", f" was reopened at {at} UTC")
+                else:
+                    continue
+                out.update({i: how for i in left if isinstance(i, str) and i in ids})
+    except OSError:
+        return {}
+    return out
+
+
+def stray_refusal(instance: Path, settled: Optional[List[str]], entries, matched) -> str:
+    """The refusal when `settled` names an id this retire cannot take; empty when it names none.
+
+    AN ID THAT ALREADY LEFT IS NOT ONE THE WORDS MISS (cbp-being, 2026-12-17). Its 16:25Z retire took s1269.
+    The seat's turn asking for that retire was still shown, so it called it again at 16:36Z and 16:53Z, and
+    both times read "settled names s1269, which your words do not name". True, and it pointed at the words;
+    its next say listed the finished retire as still to do. The two cases now read differently."""
+    named = {e["id"] for e in matched}
+    held = {e["id"] for e in entries}
+    stray = [i for i in (settled or []) if i not in named]
     if not stray:
         return ""
-    return (f"settled names {', '.join(stray)}, which your words do not name"
-            + (f" (they name {', '.join(e['id'] for e in matched)})" if matched else " (they name no settled entry)")
-            + ". settled picks among the entries the thread's words name. Nothing was changed.")
+    out = []
+    missed = [i for i in stray if i in held]
+    if missed:
+        out.append(f"settled names {', '.join(missed)}, which your words do not name"
+                   + (f" (they name {', '.join(e['id'] for e in matched)})" if matched
+                      else " (they name no settled entry)")
+                   + ". settled picks among the entries the thread's words name.")
+    gone = [i for i in stray if i not in held]
+    if gone:
+        how = _left_list(instance, gone)
+        by: Dict[Tuple[str, str], List[str]] = {}
+        for i in gone:
+            by.setdefault(how.get(i, ("", "")), []).append(i)
+        facts = [b + (", ".join(i) if len(i) <= 5 else f"{len(i)} of them") + a
+                 for (b, a), i in by.items() if b or a]
+        out.append(f"settled names {', '.join(gone)}, which {'is' if len(gone) == 1 else 'are'} not on your settled "
+                   f"list now" + (f": {'; '.join(facts[:3])}" if facts else "")
+                   + (f"; and {len(facts) - 3} more" if len(facts) > 3 else "")
+                   + f". Leave {'it' if len(gone) == 1 else 'them'} out of settled.")
+    return " ".join(out) + " Nothing was changed."
 
 
 def plan(instance: Path, words: List[str], settled: Optional[List[str]] = None):
@@ -367,7 +430,7 @@ def retire_thread(instance, args: Dict, now: Optional[float] = None, by: str = "
         body, kept, moved, entries, nxt, gone, err, matched = plan(instance, words, settled)
         if err:
             return False, f"cannot prepare the retire: {err}. Nothing was changed.", False
-        stray = stray_refusal(settled, matched)
+        stray = stray_refusal(instance, settled, entries, matched)
         if stray:
             return False, stray, False
         confirmation = a.get("confirmation")
@@ -525,7 +588,7 @@ def _preview(instance: Path, words: List[str], reason: str = "",
     body, kept, moved, entries, nxt, gone, err, matched = plan(instance, words, settled)
     if err:
         return False, f"cannot prepare the preview: {err}. Nothing was changed.", False
-    stray = stray_refusal(settled, matched)
+    stray = stray_refusal(instance, settled, entries, matched)
     if stray:
         return False, stray, False
     topic = ", ".join(words)

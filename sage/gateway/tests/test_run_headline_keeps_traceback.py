@@ -79,12 +79,13 @@ def test_the_headline_quotes_the_exception_line_and_the_own_frame():
 
 def test_an_elided_failed_run_keeps_the_verdict():
     """The real path: envelope -> tool message -> compaction. Control first: without the headline
-    the verdict is cut, which is the defect; with it, the verdict survives."""
+    the exception line survives only as the end of stderr (since #976; before that it was cut), and
+    nothing names the line of the being's own file; the headline does."""
     rc, out, err, d = _real_failed_run()
     files = ["xor-visualization-final.py"]
     before = _compact(_run_message(rc, out, err, files, with_headline=False))
     assert _ELIDED_SIGIL in before, "the result WAS elided (else this proves nothing)"
-    assert "Fontconfig error" in before and "TypeError" not in before, "the defect, as measured on the being"
+    assert "Fontconfig error" in before and "line 11 of xor-visualization-final.py" not in before
     after = _compact(_run_message(rc, out, err, files, stage=d))
     assert _ELIDED_SIGIL in after
     assert "TypeError: mean() received an invalid combination" in after

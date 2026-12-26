@@ -474,12 +474,25 @@ def open_turns(turns: list, me: str) -> list[dict]:
 
     A turn of `me` with an `answers` list closes exactly the seqs it names ([] closes none); a turn
     without the field closes everything said before it, which is how every turn before the field
-    existed was read."""
+    existed was read.
+
+    A SPEAKER CAN CLOSE ITS OWN EARLIER TURNS (#866). A turn of another speaker with a `closes` list
+    takes out the turns it names that the SAME speaker said before it, and nothing else: not another
+    speaker's turn, not a later one, not itself. This is the speaker's own statement that nothing in
+    those turns is waiting, so it does not read resolution out of chronology (NOVA's holds on #675 and
+    #988 stand: a turn nobody names stays open). cbp-being 2026-12-20: six finished seat turns stayed
+    open, and whenever the being had answered the newest, the reflect ask offered one of the others as
+    waiting (09:13Z: seq 20684, two hours old, after 20692 was answered). A closed turn stays in the
+    channel, is still shown if unseen (`awaiting`), and is a valid `answers` seq."""
     tail: list[dict] = []
     for t in turns:
         if not isinstance(t, dict):
             continue
         if t.get("from") != me:
+            named = t.get("closes")
+            if isinstance(named, list):
+                done = {s for s in named if is_seq(s)}
+                tail = [o for o in tail if o.get("from") != t.get("from") or o.get("seq") not in done]
             tail.append(t)
             continue
         named = t.get("answers")
@@ -766,6 +779,47 @@ def is_run_result(turn: dict) -> bool:
     return isinstance(turn, dict) and turn.get("via") == VIA_RUN_RESULT
 
 
+def latest_answered(turns: list, me: str) -> dict:
+    """{speaker: the highest seq of theirs that a turn of `me` names in its `answers`}."""
+    by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
+    latest: dict = {}
+    for t in turns:
+        if not isinstance(t, dict) or t.get("from") != me or not isinstance(t.get("answers"), list):
+            continue
+        for s in t["answers"]:
+            o = by_seq.get(s) if is_seq(s) else None
+            if o is not None and o.get("from") != me:
+                spk = o.get("from")
+                latest[spk] = max(latest.get(spk, -1), int(s))
+    return latest
+
+
+def older_turn_note(turns: list, me: str, turn: dict) -> str:
+    """"" when `turn` is its speaker's newest turn in `turns`; otherwise when it was said, how many
+    turns that speaker has written since, and the latest of those `me` has answered.
+
+    `superseded_seqs` hides only run results, so an older free-text turn `me` never named is still
+    offered (NOVA on #988: it may hold a request nobody resolved). It was offered with no date and
+    nothing saying the talk had moved on. cbp-being 2026-12-20 08:30Z: the seat's newest turn was
+    answered, so a 07:12Z and a 07:17Z turn came back as "not yet answered", and the reflect turn
+    took the older one's report on a since-retired file for that beat's news (the 20391/20394 shape
+    below, from a free-text turn). This states recorded facts only and decides nothing about the turn."""
+    try:
+        seq, who = int(turn.get("seq") or 0), turn.get("from")
+        since = [t for t in turns if isinstance(t, dict) and t.get("from") == who
+                 and int(t.get("seq") or 0) > seq]
+        if seq <= 0 or who == me or not since:
+            return ""
+        at = re.match(r"(\d{4}-\d\d-\d\d)T(\d\d:\d\d)", str(turn.get("ts") or ""))
+        n = len(since)
+        note = (f"an older turn{f', from {at.group(1)} {at.group(2)} UTC' if at else ''}; "
+                f"{who} has written {n} more here since")
+        ans = latest_answered(turns, me).get(who, -1)
+        return note + (f", and you have answered seq {ans}" if ans > seq else "")
+    except Exception:
+        return ""
+
+
 def superseded_seqs(turns: list, me: str, open_: list) -> set:
     """Seqs in `open_` (other speakers' turns not yet answered or not yet shown) that are SUPERSEDED:
     the turn is a RUN RESULT (`is_run_result`), and the same speaker has a later turn here that a turn
@@ -796,16 +850,7 @@ def superseded_seqs(turns: list, me: str, open_: list) -> set:
     Only an EXPLICIT answer to a later turn of the same speaker supersedes a run result (NOVA's hold on
     #675 still stands: `me` speaking about something else closes nothing, and `answers: []` names
     nothing)."""
-    by_seq = {t.get("seq"): t for t in turns if isinstance(t, dict)}
-    latest: dict = {}
-    for t in turns:
-        if not isinstance(t, dict) or t.get("from") != me or not isinstance(t.get("answers"), list):
-            continue
-        for s in t["answers"]:
-            o = by_seq.get(s) if is_seq(s) else None
-            if o is not None and o.get("from") != me:
-                spk = o.get("from")
-                latest[spk] = max(latest.get(spk, -1), int(s))
+    latest = latest_answered(turns, me)
     out = set()
     for o in open_:
         if not is_run_result(o) or o.get("from") == me:
@@ -1524,6 +1569,13 @@ def render_for_being(instance: Path, me: str, per_conv: int = 12,
         # being was paying rent on its own finished conversations.
         mine = [int(t.get("seq", 0)) for t in turns if t.get("from") == me]
         answered_upto = max(mine) if mine else 0
+        # POSITION IS NOT AN ANSWER. A turn the being's later turn did not name is still open: `unanswered`
+        # says so, the beat selects it, and the line under this block calls it "still yours to answer". Cut
+        # to the answered cap it loses its middle, where a short act list sits. cbp-being 2026-12-20: seat
+        # seq 20740 (494 chars: one edit, "Then run it") arrived 6 s before the being's seq 20741, which named
+        # only 20738. The next beat selected 20740 and was shown it without the `new:` value or the "run it".
+        still_open = {t.get("seq") for t in unanswered(instance, m["id"], me, drop_superseded=True)
+                      if t.get("via") != "voice"}
         # The refutation goes in the turn's HEADER, before its text. A turn is often several
         # paragraphs, and a marker appended to the end is read last, after the claim has
         # already been taken as current — measured 2026-09-16 on the live render: 5 of
@@ -1550,7 +1602,7 @@ def render_for_being(instance: Path, me: str, per_conv: int = 12,
                   f"- **{t['from']}{' (you)' if t.get('from') == me else ''}** (seq {t.get('seq')}, {t['ts']})"
                   + _provenance_tag(t))
                  + (_refuted_mark(t.get("text", ""), refuted) if t.get("from") == me else "")
-                 + f": {_shown_text(t, _cap_for(t, me, answered_upto, turn_chars, answered_cap), m['id'])}"
+                 + f": {_shown_text(t, turn_chars if t.get('seq') in still_open else _cap_for(t, me, answered_upto, turn_chars, answered_cap), m['id'])}"
                  for t in turns]
         # SG4: what fell off the window, one openable line each (directory_entries). Only when the instance
         # turns it on and something was cut, so a full rung, and every other instance, pays nothing.

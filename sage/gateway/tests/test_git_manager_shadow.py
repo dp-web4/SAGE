@@ -9,6 +9,7 @@ nothing, and the being's verbs push as they always have. What is pinned here:
   * the shadow is never in the way: unconfigured it does nothing, and an absent or silent manager
     still lets the verb succeed, saying it was not asked.
 """
+import hashlib
 import json
 import os
 import socket
@@ -27,12 +28,16 @@ class FakeManager:
     """Reads one request per connection (header line + bundle) and answers `answer`. Records the header,
     the bundle's bytes, and whether the branch was already on origin when the question arrived."""
 
-    def __init__(self, path, origin, answer=None, hang=False):
+    def __init__(self, path, origin, answer=None, hang=False, checkout=None, worktree=None):
         self.path, self.origin, self.hang = str(path), str(origin), hang
         self.answer = answer or {"ok": False, "code": "unattributed", "predicate": "attributed",
                                  "reason": "commit abc has no Seat: or Being: trailer naming legion-being",
                                  "to_satisfy": "a trailer naming the caller"}
-        self.asked = []
+        # a checkout's answer, and the bundle bytes that follow it when it serves one (hestia #1862)
+        self.checkout = checkout or ({"ok": False, "code": "law_denied", "predicate": "law",
+                                      "reason": "the law does not let legion-being check out main"}, b"")
+        self.worktree = worktree
+        self.asked, self.checkouts = [], []
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(self.path)
         self.srv.listen(4)
@@ -46,6 +51,16 @@ class FakeManager:
                 return
             with conn, conn.makefile("rb") as f:   # the file holds the fd open too: close both
                 header = json.loads(f.readline())
+                if header["verb"] == "checkout":
+                    fetched = bool(self.worktree) and os.path.exists(os.path.join(self.worktree, ".git",
+                                                                                  "FETCH_HEAD"))
+                    self.checkouts.append({"header": header, "fetched_when_asked": fetched})
+                    if self.hang:
+                        time.sleep(30)
+                        continue
+                    answer, data = self.checkout
+                    conn.sendall((json.dumps(answer) + "\n").encode() + data)
+                    continue
                 bundle = f.read(header["bundle_bytes"])
                 branches = subprocess.run(["git", "-C", self.origin, "branch", "--list", header["branch"]],
                                           capture_output=True, text=True).stdout.strip()
@@ -225,6 +240,175 @@ def test_packaging_and_the_manager_wait_share_one_deadline(tmp_path, monkeypatch
     assert len(mgr.asked) == 1, "packaging fit in the budget, so the manager was asked"
     assert spent < 6.5, f"packaging and the wait each got a budget of their own: {spent:.1f} s"
     assert out["summary"].startswith("not asked: timeout") and "waiting" in out["summary"], out["summary"]
+
+
+# ── fetches: the manager's `checkout`, asked in shadow (hestia #1862) ───────────────────────────────────────
+def test_pr_open_asks_about_its_fetch_before_it_fetches_and_the_refusal_reaches_the_being(tmp_path, monkeypatch):
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", answer={"ok": True}, worktree=str(tmp_path / "wt"))
+    try:
+        origin, wt, g, d, env = _open(tmp_path, monkeypatch, sock)
+    finally:
+        mgr.close()
+    assert env.ok, env.error
+    assert len(mgr.checkouts) == 1 and len(mgr.asked) == 1, (mgr.checkouts, mgr.asked)
+    q = mgr.checkouts[0]
+    assert q["header"]["ref"] == "main" and q["header"]["repo"] == "SAGE" and q["header"]["bundle_bytes"] == 0
+    assert q["fetched_when_asked"] is False, "asked after the fetch: the answer would always be up to date"
+    haves = q["header"]["haves"]
+    assert haves and all(len(h) == 40 and int(h, 16) >= 0 for h in haves), haves
+    line = env.result["git_manager_fetch"]
+    assert line.startswith("would refuse: law_denied [law]") and len(line) < 400, line
+    assert env.result["git_manager"] == "would publish (advisory: the manager published nothing)"
+    rec = [json.loads(x) for x in (tmp_path / "home" / gms.JOURNAL).read_text().splitlines()]
+    fetch = [r for r in rec if r.get("kind") == "checkout"]
+    assert len(fetch) == 1 and fetch[0]["verb"] == "pr_open" and fetch[0]["ref"] == "main", rec
+    assert fetch[0]["answer"]["code"] == "law_denied" and fetch[0]["haves"] == len(haves), fetch
+
+
+def test_a_served_checkout_is_counted_and_dropped_never_taken(tmp_path, monkeypatch):
+    blob = os.urandom(300_000)       # many reads past the answer line: every one of them must be drained
+    served = ({"ok": True, "up_to_date": False, "commits": 3, "bundle_bytes": len(blob),
+               "bundle_sha256": hashlib.sha256(blob).hexdigest(), "head": "a" * 40}, blob)
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, tmp_path / "origin.git", answer={"ok": True}, checkout=served,
+                      worktree=str(tmp_path / "wt"))
+    try:
+        origin, wt, g, d, env = _open(tmp_path, monkeypatch, sock)
+    finally:
+        mgr.close()
+    assert env.ok, env.error
+    assert env.result["git_manager_fetch"] == \
+        f"would serve 3 commit(s), {len(blob)} bytes (advisory: the fetch still went to origin)", env.result
+    rec = [json.loads(x) for x in (tmp_path / "home" / gms.JOURNAL).read_text().splitlines()]
+    fetch = [r for r in rec if r.get("kind") == "checkout"][0]
+    assert fetch["answer"]["received_bytes"] == len(blob), fetch      # drained, all of it, and counted
+    assert fetch["answer"]["delivery"] == "complete", fetch
+    assert g("for-each-ref", "refs/remotes/git-manager").stdout == "", "a shadow takes nothing"
+    up = gms.summarize({"asked": True, "kind": "checkout", "answer": {"ok": True, "up_to_date": True}})
+    assert up == "would answer: already up to date (advisory: the fetch still went to origin)"
+
+
+def test_pr_sync_asks_about_its_fetch_too(tmp_path, monkeypatch):
+    from sage.gateway.tests.test_pr_sync import BASE, _disp as _sync_disp, _setup, _sync
+    origin, seat, wt = _setup(tmp_path)
+    sock = tmp_path / "gm.sock"
+    mgr = FakeManager(sock, origin, answer={"ok": True}, worktree=str(wt))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(sock))
+    try:
+        env = _sync(_sync_disp(tmp_path, wt), op="start")
+    finally:
+        mgr.close()
+    assert env.ok and env.result["state"] == "up_to_date", (env.error, env.result)
+    assert [c["header"]["ref"] for c in mgr.checkouts] == [BASE], mgr.checkouts
+    assert env.result["git_manager_fetch"].startswith("would refuse: law_denied"), env.result
+
+
+def test_unconfigured_a_fetch_is_not_asked_about(tmp_path, monkeypatch):
+    monkeypatch.delenv(gms.SOCKET_ENV, raising=False)
+    assert gms.ask_checkout(str(tmp_path), "main", "pr_open") is None
+    _, _, _, _, env = _open(tmp_path, monkeypatch)
+    assert env.ok and "git_manager_fetch" not in env.result, env.result
+
+
+class _ScriptedSocket:
+    """Stands in for the unix socket: what the manager 'sends' is a script of byte chunks, an exception
+    (a reset mid-stream), and then EOF. Exercises the exact reader, as NOVA's control did (SAGE #1007)."""
+    script: list = []
+
+    def __init__(self, *a):
+        self.feed = list(type(self).script)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def settimeout(self, t):
+        pass
+
+    def connect(self, path):
+        pass
+
+    def sendall(self, b):
+        pass
+
+    def shutdown(self, how):
+        pass
+
+    def recv(self, n):
+        if not self.feed:
+            return b""
+        x = self.feed.pop(0)
+        if isinstance(x, BaseException):
+            raise x
+        return x
+
+
+BLOB = b"PACK" * 25          # 100 bytes
+
+
+def _served(**over):
+    a = {"ok": True, "up_to_date": False, "commits": 1, "bundle_bytes": len(BLOB),
+         "bundle_sha256": hashlib.sha256(BLOB).hexdigest()}
+    return (json.dumps({**a, **over}) + "\n").encode()
+
+
+@pytest.mark.parametrize("name,script,delivery", [
+    ("whole", [_served(), BLOB[:40], BLOB[40:]], "complete"),
+    ("truncated", [_served(), BLOB[:3]], "short"),                          # NOVA's control: 3 of 100, then EOF
+    ("extra", [_served(), BLOB + b"junk"], "extra"),
+    ("reset after header", [_served(), ConnectionResetError()], "reset"),
+    ("reset mid-bundle", [_served(), BLOB[:50], ConnectionResetError()], "reset"),
+    ("reset after all bytes", [_served(), BLOB, ConnectionResetError()], "reset"),
+    ("wrong bytes", [_served(), b"x" * len(BLOB)], "sha256_mismatch"),
+    ("bundle_bytes not a count", [_served(bundle_bytes="100"), BLOB], "bad_framing"),
+    ("bundle_bytes negative", [_served(bundle_bytes=-1)], "bad_framing"),
+    ("bundle_bytes a bool", [_served(bundle_bytes=True), b"x"], "bad_framing"),
+])
+def test_only_a_bundle_delivered_as_announced_is_a_measured_serve(monkeypatch, tmp_path, name, script, delivery):
+    monkeypatch.setattr(gms.socket, "socket", type("S", (_ScriptedSocket,), {"script": script}))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+    out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+    assert out["asked"] is True and out["answer"]["delivery"] == delivery, out
+    if delivery == "complete":
+        assert out["summary"] == "would serve 1 commit(s), 100 bytes (advisory: the fetch still went to origin)"
+    else:
+        assert out["summary"].startswith(f"incomplete transport: {delivery} — "), out["summary"]
+        assert "would serve" not in out["summary"], out["summary"]
+
+
+@pytest.mark.parametrize("script,expect", [
+    ([b"[1, 2]\n"], "ValueError"),                     # an answer line that is not an object
+    ([b'{"ok": tr'], "JSONDecodeError"),               # cut inside the answer line
+    ([ConnectionResetError()], "RuntimeError"),        # reset before any answer
+])
+def test_a_stream_that_is_not_the_protocol_is_not_asked(monkeypatch, tmp_path, script, expect):
+    monkeypatch.setattr(gms.socket, "socket", type("S", (_ScriptedSocket,), {"script": script}))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+    out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+    assert out["asked"] is False and out["why"].startswith(expect), out
+
+
+def test_bytes_after_a_refusal_or_up_to_date_are_flagged_not_counted_as_a_serve(monkeypatch, tmp_path):
+    for answer in ({"ok": False, "code": "law_denied"}, {"ok": True, "up_to_date": True}):
+        script = [(json.dumps(answer) + "\n").encode(), b"stray"]
+        monkeypatch.setattr(gms.socket, "socket", type("S", (_ScriptedSocket,), {"script": script}))
+        monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+        out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+        assert out["answer"]["delivery"] == "extra", out
+        assert "already up to date" not in out["summary"], out["summary"]
+
+
+def test_an_older_manager_without_the_verb_is_no_decision_never_a_refusal(monkeypatch, tmp_path):
+    old = {"ok": False, "code": "unknown_verb", "reason": "'checkout' is not a verb this manager has."}
+    monkeypatch.setattr(gms.socket, "socket",
+                        type("S", (_ScriptedSocket,), {"script": [(json.dumps(old) + "\n").encode()]}))
+    monkeypatch.setenv(gms.SOCKET_ENV, str(tmp_path / "gm.sock"))
+    out = gms.ask_checkout(str(tmp_path), "main", "pr_open")
+    assert out["summary"] == "no decision: unknown_verb (this manager does not have the checkout verb)", out
+    assert "refuse" not in out["summary"]
 
 
 @pytest.mark.parametrize("answer,expect", [
