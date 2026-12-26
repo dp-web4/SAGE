@@ -1413,6 +1413,10 @@ def reflect_prompt(optional=(), refused=True, failed=(), receipts=(), **kw) -> s
     return body
 
 
+#: Enough for the last few beat records (about 60 KB each on cbp, 2026-12).
+BODY_TAIL_CHARS = 1_000_000
+
+
 def _read(p: Path, limit: int = 4000) -> str:
     """The last `limit` characters of `p`, read from its end (being_join._read: the whole-file read it replaced
     cost ~1.1 GB at every beat start on a 179 MB heartbeats.jsonl)."""
@@ -3945,7 +3949,9 @@ def own_state(instance: Path, member: str = "", entrusted: str = "",
         _cur = body_reading if body_reading is not None else _body.reading()
         _prev = None
         try:
-            for _l in reversed(open(instance / "heartbeats.jsonl", errors="replace").readlines()[-3:]):
+            # From the END of the log: readlines() here loaded all of it (790 MB on cbp, 2026-12-16) at every beat
+            # to look at three records. The same read was fixed in being_join._read and missed here.
+            for _l in reversed(_read(instance / "heartbeats.jsonl", BODY_TAIL_CHARS).splitlines()[-3:]):
                 _b = json.loads(_l)
                 if _b.get("body"):
                     _prev = _b["body"]; break
