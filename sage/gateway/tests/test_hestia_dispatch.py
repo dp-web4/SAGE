@@ -2905,6 +2905,29 @@ def test_already_granted_on_a_device_names_the_verb_not_a_direct_read():
     assert "read or write it directly" in env.result["next"]
 
 
+def test_already_granted_names_a_read_only_grant_as_read_only():
+    """cbp-being, 2026-12-23 05:02Z: request_scope on SAGE/sage, held as 're', answered "read or
+    write it directly"; the same beat it recorded a folder there as created, after a refused mkdir.
+    The most specific covering grant decides: the home (rwe) nested under that repo stays writable."""
+    import os, tempfile
+    from sage.gateway.being_gate_client import GatewayVerdict
+    d, _ = _qdisp()
+    repo = os.path.realpath(tempfile.mkdtemp(prefix="repo-"))
+    home = os.path.join(repo, "instances", "me")
+    reach = ((repo, True, "re"), (home, True, "rwe"))
+    FakeMcp.calls.clear()
+    for order in (reach, reach[::-1]):
+        env = d(BeingIntent("request_scope", {"path": repo, "reason": "find a folder"}),
+                GatewayVerdict("allow", granted_reach=order))
+        assert env.ok and env.result["status"] == "already_granted" and env.result["modes"] == "re", env.result
+        assert "write it directly" not in env.result["next"] and "has no w" in env.result["next"], env.result
+        env = d(BeingIntent("request_scope", {"path": home + "/notes", "reason": "my notes"}),
+                GatewayVerdict("allow", granted_reach=order))
+        assert env.result["within"] == home and env.result["modes"] == "rwe", env.result
+        assert "read or write it directly" in env.result["next"], env.result
+    assert not [n for n, _ in FakeMcp.calls if n == "hestia_request_scope"]
+
+
 def test_a_say_that_wakes_nobody_says_why():
     """cbp-being, 2026-10-24 21:32-22:34Z: thirteen turns to its seat came back with no `woke` and
     no word about it. Nobody answered; it asked one question ten ways, then wrote its own "complete
