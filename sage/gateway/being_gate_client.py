@@ -2141,6 +2141,15 @@ def _run_args_from_command_hint(args: dict, memory_root: str = "") -> str:
     return msg
 
 
+def _run_code_as_data_refusal(mark: str, what: str) -> str:
+    """The refusal for code or a value sent as run 'data', from the prose and the list routes."""
+    return (f"run 'data' names FILES already in your home, and this reads as code or a value "
+            f"(it contains {mark!r}), {what}. run copies files into the sandbox and hands "
+            f"nothing else to the script: no code, values or settings. To change a value, edit "
+            f"the script with memory_edit and run it with no data; to give the script a file, "
+            f"write it with memory_write first and send data=[\"scratch/<name>\"].")
+
+
 def _run_entries_preview(entries, limit: int = 10, width: int = 30) -> str:
     """The entries a refusal counted, as the being can check them: "a | = | [10.0 | …". A count
     alone ("you gave 9") was read as a miscount by the being that sent one string (11-29)."""
@@ -2231,14 +2240,9 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
             entries = [x for x in entries if x]
             hit = _re.search(r"[\n=(){};]", s)
             if hit and len(entries) > 1:
-                raise ValueError(
-                    f"run 'data' names FILES already in your home, and this string reads as code "
-                    f"or a value (it contains {hit.group(0)!r}), so it split into {len(entries)} "
-                    f"'paths': {_run_entries_preview(entries)}. run copies files into the sandbox "
-                    f"and hands nothing else to the script: no code, values or settings. To change "
-                    f"a value, edit the script with memory_edit and run it with no data; to give "
-                    f"the script a file, write it with memory_write first and send "
-                    f"data=[\"scratch/<name>\"].")
+                raise ValueError(_run_code_as_data_refusal(
+                    hit.group(0), f"so it split into {len(entries)} 'paths': "
+                    f"{_run_entries_preview(entries)}"))
             data = entries
     if isinstance(data, dict):
         # A MAPPING ARRIVES AND IS READ AS PROSE. cbp-being, 2026-10-23..11-16: 189 run calls
@@ -2279,6 +2283,19 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
                 + route)
     if not isinstance(data, (list, tuple)):
         raise ValueError(f"run 'data' must be a list of paths in your home, got {type(data).__name__}")
+    # CODE OR A VALUE ARRIVES AS A LIST ENTRY. legion-claude, reviewing SAGE #1030 (2026-12-22):
+    # "['x = 1', 'a.py']" is now read whole as a literal list, so it skipped the prose split's
+    # code check above and was refused only as "may not contain whitespace", the same as the
+    # JSON form '["x = 1", "a.py"]' already was. An entry with BOTH whitespace and a code mark
+    # is refused either way (no path may hold whitespace), so naming it as code costs no real
+    # path: "scratch/f(1).py" has no whitespace and still stages. Strip first, as names does
+    # below: padding is not part of a path, so "a.py\n" stages (legion review of #1031).
+    for d in data:
+        e = str(d).strip()
+        hit = re.search(r"[\n=(){};]", e)
+        if hit and any(ch.isspace() for ch in e):
+            raise ValueError(_run_code_as_data_refusal(
+                hit.group(0), f"and it sits in the list as one 'path': {e[:60]!r}"))
     names = [path] + [str(d).strip() for d in data]
     if len(names) - 1 > RUN_MAX_DATA:
         raise ValueError(f"run takes at most {RUN_MAX_DATA} 'data' files beside the script "
