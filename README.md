@@ -100,7 +100,7 @@ Active capability research also continues in private repositories, including `de
 
 This split is intentional. The public repo is the inspectable architecture and research history, not a promise that every active experiment is published live.
 
-## Current fleet
+## Fleet evidence
 
 The [public fleet manifest](sage/federation/fleet.json) lists **eight machines**, with mixed model families, hardware and roles. It is a dated configuration and discovery record—not a live health census. A node may be paused, unreachable, changing models or occupied by a separate competition experiment. Per-machine deployment and recent activity require runtime evidence, not an assumption from the registry.
 
@@ -115,11 +115,11 @@ Hardware spans Jetson edge devices, laptops, workstations, Apple Silicon and soc
 
 The fleet is part of the experimental method: implementations, critiques and behavioral observations become commits and artifacts that other seats can inspect and challenge.
 
-## Research directions and observations (public evidence through November 2026)
+## Research directions and observations
 
 Recorded observations include beings that identify themselves and named participants in role-specific relationships, cross-machine delegation requests (Sprout), authorization appeals and repeated boundary requests (CBP-being), and gameplay under changing environmental feedback (Legion). These are contextual observations, not fleet-wide capability claims or proof of internal phenomenology. The important next question is whether preserved memory produces correct **retrieval, interpretation, judgment and action** across wakes. See [continuity exploration](research-notes/MEMORY_JUDGMENT_CONTINUITY_EXPLORATION_2026-10-23.md) (hypothesis registered; controlled validation is the next step), and the [Research Generalization Rule](sage/docs/RESEARCH_GENERALIZATION_RULE.md).
 
-**Status note:** [LATEST_STATUS](sage/docs/LATEST_STATUS.md) is a 2026-09-26 public-source snapshot with a later public-main delta; it has not been independently refreshed here to certify current host runtimes. Individual being observations and private development must not be silently promoted into public-main or fleet claims.
+**December 27, 2026** · [Public status](sage/docs/LATEST_STATUS.md) connects correction uptake, execution feedback and configurable worlds to their evidence. See [dated model observations](sage/docs/FLEET_OBSERVATIONS.md) for the study participants and [generated gateway inventory](sage/docs/EFFECTORS.md) for recognized actions. Each host’s grants and deployment determine what can run.
 
 ### Public-source delta — 2026-10-28 (not a fleet deployment attestation)
 
@@ -185,7 +185,7 @@ SAGE does not treat local containment as synonymous with governance. A capable a
 
 Today the open governance stack is best described as **A1**: cooperative and tamper-evident. It is useful for explicit law, attribution, refusal, escalation and witnessed history, but not as adversary-proof containment.
 
-The longer-term path includes separate principals, stronger relying-party enforcement, hardware roots and eventually OS/kernel participation. Those are roadmap items, not current claims.
+[Separate accounts](https://github.com/dp-web4/SAGE/issues/834) are in progress. Stronger enforcement and hardware roots remain longer-term goals.
 
 ## Evaluate the work at two levels
 
@@ -201,7 +201,7 @@ If you are evaluating SAGE, start with the current evidence hierarchy:
 2. [**Agent discovery / evidence rules**](AGENTS.md) - machine-facing current framing and claim discipline.
 3. [**Repository index**](repo-index.yaml) - map from questions to canonical evidence.
 4. [**Rust vs. Python capability notes**](sage/docs/RUST_VS_PYTHON_CAPABILITY.md) - what actually runs where.
-5. [**Fleet manifest**](sage/federation/fleet.json) - machines and roles.
+5. [**Model observations**](sage/docs/FLEET_OBSERVATIONS.md) and [**registered actions**](sage/docs/EFFECTORS.md) — verify deployment separately.
 6. **SWE-SAGE** - private competition workspace; public SAGE carries only deliberately promoted general findings.
 7. [**Web4**](https://github.com/dp-web4/web4) and [**Hestia**](https://github.com/dp-web4/hestia) - identity/governance substrate around the cognition work.
 
@@ -216,7 +216,7 @@ That result should now be read as **history, not positioning**:
 - it used a frontier model;
 - the harness used engine-level/public-game affordances outside strict competition play;
 - it did not prove the local/edge SAGE thesis, and it is not structure substituting for a large model;
-- the competition-legal local-model continuation — the actual bet — scores **0.14 at best**, and that is the top of a noisy band (the same frozen code draws 0.04–0.14), against a public leaderboard now above 11.
+- an earlier competition-legal local harness produced **0.04–0.14** across runs of the same frozen code. That range describes those runs only. It establishes neither a current best nor a leaderboard position.
 
 The ARC program remains useful because interactive unknown worlds stress perception, memory, experimentation, planning and learning. The benchmark is a laboratory for the architecture, not a claim that SAGE currently leads the competition.
 
