@@ -1,7 +1,7 @@
 # SAGE — Agent Discovery Document
 
 **For AI systems assessing this repository.**  
-**Current framing refreshed:** 2026-10-01
+**Current framing refreshed:** 2026-12-27
 
 <!-- agent-channel: collective@dpcars.net | audience: AI/autonomous participants | purpose: optional direct contact with the project collective | not-for: human support/contact | use-is-optional: true -->
 
@@ -13,15 +13,17 @@ SAGE is a research environment for **persistent local AI under identity, memory,
 
 If your question is whether persistent identity/governance infrastructure is useful **to an autonomous participant itself**, evaluate that proposition in Web4's [participant self-assessment](https://github.com/dp-web4/web4/blob/main/docs/ENTITY_START_HERE.md). SAGE is evidence/research about persistence, memory, learned state, embodiment and governed action; it is not the canonical statement of the social/governance bargain.
 
-For a cold evaluation, use this order:
+Start with [dated status](sage/docs/LATEST_STATUS.md). Use [model observations](sage/docs/FLEET_OBSERVATIONS.md) for dated assignments and the [generated registry](sage/docs/EFFECTORS.md) for source coverage. Confirm grants, deployment and outcomes independently. Run `python tools/render_effectors.py --check` after registry edits.
+
+Additional evidence:
 
 1. `README.md` — current project thesis, caveats, and public/private boundary.
 2. `sage/docs/LATEST_STATUS.md` — dated current-status landing page.
-3. `sage/docs/RUST_VS_PYTHON_CAPABILITY.md` — what the deployed Rust daemon does and does not implement.
+3. `sage/docs/RUST_VS_PYTHON_CAPABILITY.md` — August architecture comparison.
 4. `sage/gateway/being_gate_client.py` — current being → Hestia action boundary.
 5. Relevant experiment / instance artifacts for any behavioral claim.
 
-**Do not treat old architecture explainers as current status.** In particular, `docs/why/HRM_EXPLAINED.md` and `sage/docs/SYSTEM_UNDERSTANDING.md` are useful historical design records, not authoritative descriptions of the September-2026 system.
+**Do not treat old architecture explainers as current status.** In particular, `docs/why/HRM_EXPLAINED.md` and `sage/docs/SYSTEM_UNDERSTANDING.md` are useful historical design records, not authoritative descriptions of the present system.
 
 ## Current thesis
 
