@@ -1628,6 +1628,22 @@ def note_resolutions(esc_dir: Path, decisions, stamp: str, seen_by: str, decided
     return written
 
 
+def land_resolutions(esc_dir: Path, names, member: str) -> dict:
+    """Commit and push the notes `note_resolutions` just wrote, one file per commit, the way the
+    filing itself was landed (escalate.py). Returns {name: error} for each note that did not land.
+    A git failure is reported, never raised: it must not cost a beat. Without this the ruling stayed
+    on this machine until someone committed it by hand (cbp, 2026-10-19 to 2026-12-29)."""
+    from sage.gateway.hestia_dispatch import _git_land
+    unlanded = {}
+    for name in names:
+        try:
+            _git_land(str(Path(esc_dir) / name), f"escalation({member}): ruling recorded on {name}")
+        except Exception as e:
+            unlanded[name] = f"{type(e).__name__}: {e}"
+            print(f"[heartbeat] ruling written to {name} but NOT landed ({unlanded[name]})", file=sys.stderr)
+    return unlanded
+
+
 # Chars per token for mixed English + paths + JSON. The guard is defeated by
 # UNDER-counting tokens, so this must sit BELOW the true ratio, never above it: a larger
 # chars/token means fewer tokens per char, which admits more text than fits.
@@ -6122,6 +6138,9 @@ def main(argv=None) -> int:
             noted = note_resolutions(esc_dir, new_decisions, f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
                                      host_session_id, decided_by=who_ruled, reasons=why_ruled)
             scope_record = {"grants": grants, "decided": [list(x) for x in decided], "noted": noted}
+            unlanded = land_resolutions(esc_dir, noted, args.member)
+            if unlanded:
+                scope_record["unlanded"] = unlanded
             scope = ("granted paths: " + (", ".join(map(str, grants)) or "none") + "\n"
                      "requests: " + ("; ".join(f"{i} {p} -> {d}" for i, p, d in reqs) or "none") + "\n"
                      + ("decided since your last beat:\n" + "\n".join(
