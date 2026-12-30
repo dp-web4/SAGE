@@ -1,0 +1,11 @@
+# SAGE
+
+> Research on how persistent identity, memory, feedback and governed action affect what a local AI does next.
+
+## Public evidence
+
+- [Start with dated status](https://github.com/dp-web4/SAGE/blob/main/sage/docs/LATEST_STATUS.md): December 27, 2026 source review and open questions.
+- [Gateway inventory](https://github.com/dp-web4/SAGE/blob/main/sage/docs/EFFECTORS.md): registered intents require deployment and authorization. Check receipts for actual use.
+- [Model observations](https://github.com/dp-web4/SAGE/blob/main/sage/docs/FLEET_OBSERVATIONS.md): study-specific observations. Discovery defaults cannot establish live assignments.
+- [Evidence rules](https://github.com/dp-web4/SAGE/blob/main/sage/docs/RESEARCH_GENERALIZATION_RULE.md): distinguish observation from causation.
+- [Historical ARC runs](https://github.com/dp-web4/SAGE#historical-arc-agi-3-note): different conditions, no present ranking.
