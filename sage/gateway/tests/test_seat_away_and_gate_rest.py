@@ -272,7 +272,9 @@ def test_wrappers_delegate_everything_else():
 def test_the_beat_wires_the_rest_into_its_act_phases_and_its_record():
     src = open(os.path.join(os.path.dirname(__file__), "..", "heartbeat.py")).read()
     assert "_gate_rest = GateRest(SeatAwayOnRepeat(client, instance, args.member))" in src
-    assert src.count("should_yield=_yield_act") == 3, "explore, posture and act-after-answer"
+    # explore and posture. act-after-answer keeps the person-only yield test_answer_context pins: it has at
+    # most 2 steps, so a down gate costs it at most 2 refusals.
+    assert src.count("should_yield=_yield_act") == 2, "explore and posture"
     assert '"gate_rest": _gate_rest.record()' in src
     assert "if posture_turn is not None and not _r3 and not _gate_rest.rest_reason():" in src, \
         "a rested explore skips posture instead of leaving its ask unanswered"

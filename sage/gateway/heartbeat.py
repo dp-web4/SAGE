@@ -4730,7 +4730,8 @@ def gate_down_at_start(client) -> Optional[str]:
 class GateRest:
     """The gate client for the beat, watching for the gate saying it is DOWN. Once it is (at the start, or
     a refusal carrying a GATE_DOWN_RULES code), `rest_reason()` says why and the act phases (explore,
-    posture, act-after-answer) yield at their next step instead of spending steps on refusals. Reflection
+    posture) yield at their next step instead of spending steps on refusals. Act-after-answer keeps its
+    person-only yield (at most 2 steps, so at most 2 refusals; test_answer_context pins it). Reflection
     and the answer turn still run: this ends the act phase, not the being. A GATE_PARTLY_DOWN refusal does
     not rest the phase; it carries a one-time note saying which acts the outage covers and that the rest
     still work."""
@@ -7054,7 +7055,7 @@ def main(argv=None) -> int:
             # pr_open and the reply was only "[Your complete, well-structured response ...]" (0 acts in 6 beats).
             act_after = run_ollama_tool_turn(client, llm, _aa_seed, max_steps=2, tools=_aa_tools,
                                              on_generate=_on_generate("act_after_answer"),
-                                             should_yield=_yield_act,
+                                             should_yield=_yield_for_a_person,
                                              act_form=explore_turn_mode(instance), retake_bare_placeholder=True)
 
         # AN ASK'S OWN TURN (option (c); ask_turn_json). After a person: only when this beat answered no one
