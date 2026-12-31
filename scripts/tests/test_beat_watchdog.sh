@@ -116,6 +116,28 @@ if [ "$rc" -eq 3 ] && grep -q "probe 'no-model-named'" "$T/out" && grep -q "MUTE
 then pass "a mute alarm with no model named is reported as unprobeable, and repaired in dry run"
 else fail "no model named" "rc=$rc $(cat "$T/out")"; fi
 
+echo "== between beats, gate down: said, faulted, and the model is NOT restarted (#1057 follow-up)"
+echo inactive > "$T/active"
+echo '{}' > "$T/inst/heartbeats.jsonl"
+printf '3\nALARM: 3 gate_down beat(s) in a row, newest 2026-12-31T07:00:00Z\n' > "$T/health"
+: > "$T/calls.log"
+run
+if [ "$(cat "$T/rc")" -eq 3 ] && grep -q "^.*GATE: ALARM: 3 gate_down" "$T/out" && grep -q "an operator's to fix" "$T/out"
+then pass "a gate_down alarm is said and exits 3"
+else fail "gate down" "rc=$(cat "$T/rc") $(cat "$T/out")"; fi
+if grep -qE "systemctl restart|curl -m" "$T/calls.log"
+then fail "gate down" "probed or restarted the model: $(cat "$T/calls.log")"
+else pass "and the model is neither probed nor restarted"; fi
+
+echo "== between beats, a stuck streak is shown but is not the watchdog's fault"
+printf '3\nALARM: 3 stuck beat(s) in a row, newest 2026-12-31T07:00:00Z\n' > "$T/health"
+: > "$T/calls.log"
+run
+if [ "$(cat "$T/rc")" -eq 0 ] && grep -q "HEALTH: ALARM: 3 stuck" "$T/out" && ! grep -q "systemctl restart" "$T/calls.log"
+then pass "a stuck alarm is shown, exit 0, no restart"
+else fail "stuck shown" "rc=$(cat "$T/rc") $(cat "$T/out")"; fi
+printf '0\n' > "$T/health"
+
 echo "== the deadline (Nova, HOLD on #962): a model that never answers still gets its restart"
 UNIT="$(cd "$SCRIPT_DIR/.." && pwd)/beat-watchdog.service"
 unit_timeout="$(sed -n 's/^TimeoutStartSec=\([0-9]*\)$/\1/p' "$UNIT")"
