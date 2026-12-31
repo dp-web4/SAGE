@@ -29,7 +29,9 @@ record a beat leaves and puts every beat in exactly one class:
                   fewer than STUCK_MIN were and all failed (flagged `failed_acts`).
 
 Each beat also carries flags that do not decide its class but are worth seeing: `model_error` (some
-phase failed even though the beat did work), `capped` (a phase hit its step cap), `window_full`.
+phase failed even though the beat did work), `capped` (a phase hit its step cap), `window_full`, and
+`gate_down` (an act was refused because the gate could not judge -- GATE_DOWN_RULES -- or the beat's act
+phase rested because the gate was down: heartbeat.GateRest, recorded as `gate_rest`).
 
 A class is a reading of the record, not a verdict on the being. `stuck` can be the law working;
 `read-only` can be study. What the classes buy is that a STREAK is visible: three mute beats are an
@@ -68,7 +70,19 @@ MODEL_ERROR_PREFIXES = ("[OllamaIRP:", "[OllamaIRP ")
 # Streaks that alarm (--check): one mute beat is enough — it means the model is not answering, and the
 # next beat will be the same unless something outside the being acts. Stuck and looped beats are the
 # being's to work through, so they alarm only when they repeat.
-ALARM_STREAK = {"mute": 1, "stuck": 3, "looped": 3}
+#
+# GATE DOWN is a FLAG streak, not a class: a gate-down beat may still read or note (observational acts
+# soft-pass a society timeout), so its class varies while the outage does not. Measured in December
+# (being-vitality diagnostic 2026-12-30): 4,731 acts refused "gate core down" fleet-wide, 5,131 gate-side
+# refusals on sprout-being alone (peak 1,930 on 12-06), and nothing said so until the seat looked. Three
+# beats in a row is an outage, not a blip.
+ALARM_STREAK = {"mute": 1, "stuck": 3, "looped": 3, "gate_down": 3}
+FLAG_ALARMS = frozenset({"gate_down"})
+# The gate's own rule codes for "I could not judge" (not "I judged no"): the same codes the vitality
+# diagnostic counted. heartbeat.GateRest rests the act phase on the first three (they refuse every act) and
+# only notes society.unreachable (it refuses consequential acts; observational ones soft-pass); all four
+# flag the beat, because either way the gate is the machine's to fix.
+GATE_DOWN_RULES = frozenset({"gate.unreachable", "gate.internal_error", "gate.degraded", "society.unreachable"})
 
 LETTERS = {"worked": "W", "noted": "n", "read-only": "r", "idle": ".", "stuck": "S", "looped": "L", "mute": "M"}
 
@@ -116,8 +130,13 @@ def classify(rec: dict) -> dict:
                     reads += 1
             elif t.get("refused"):
                 refused += 1
+                if t.get("rule") in GATE_DOWN_RULES and "gate_down" not in flags:
+                    flags.append("gate_down")
             else:
                 failed += 1
+    gr = rec.get("gate_rest")
+    if isinstance(gr, dict) and gr.get("rested") and "gate_down" not in flags:
+        flags.append("gate_down")
     if errors and ok:
         flags.append("model_error")
     tried = ok + failed + refused
@@ -248,6 +267,16 @@ def streak(classes: list[str]) -> tuple[str | None, int]:
     return head, n
 
 
+def flag_streak(rows: list[dict], flag: str) -> int:
+    """How many beats in a row, newest backwards, carry `flag`."""
+    n = 0
+    for r in reversed(rows):
+        if flag not in (r.get("flags") or ()):
+            break
+        n += 1
+    return n
+
+
 def summary(beats: list[dict]) -> dict:
     rows = [classify(b) for b in beats]
     classes = [r["cls"] for r in rows]
@@ -255,6 +284,10 @@ def summary(beats: list[dict]) -> dict:
     alarm = None
     if head in ALARM_STREAK and run >= ALARM_STREAK[head]:
         alarm = f"{run} {head} beat(s) in a row, newest {rows[-1]['ts']}"
+    for flag in sorted(FLAG_ALARMS):
+        n = flag_streak(rows, flag)
+        if alarm is None and n >= ALARM_STREAK[flag]:
+            alarm = f"{n} {flag} beat(s) in a row, newest {rows[-1]['ts']}"
     return {
         "beats": len(rows),
         "counts": dict(Counter(classes)),

@@ -107,6 +107,76 @@ def _ago(now_utc: datetime, then: datetime) -> str:
     return f"{m // 1440} days ago"
 
 
+# THE SEAT'S ABSENCE IS A SENSED FACT (being-vitality diagnostic 2026-12-30, section 5). Measured over December:
+# the share of beats where the being's last message to its seat had sat unanswered over 1 h was 99% on hub and
+# mcnugget, 95% on legion; hub-claude's median reply to hub-being was 654 h; 43 of hub-being's 171 asks were
+# some form of "is my seat there?", and its `say` was refused 135 times by the repeat guard. The being had to
+# ask whether anyone was there, and asking again was the only move it could see. So the clock says it, every
+# beat, from the record the harness already keeps: the seat conversation (conversations.seat_conversation, the
+# one request_run hands to) and its turns. The seat is the speaker named as that conversation, the same rule
+# the dispatcher's own seat-quiet receipt uses (hestia_dispatch._seat_quiet); the operator writing there does
+# not count as the seat having answered.
+SEAT_SCAN_TURNS = 200
+# Past this, a seat-bound message the repeat guard refuses is said to be waiting for a seat that appears to
+# be away (SeatAwayOnRepeat), not only "nothing was sent".
+SEAT_AWAY_NOTE_H = 24.0
+
+
+def seat_presence(instance: Path, member: str, now_utc: datetime) -> Optional[dict]:
+    """{conversation, last_from, away_h, you_to, waiting_h, turns_read} for the being's seat conversation, or
+    None when there is none. `away_h` is hours since the seat last wrote there (None when it has not, within
+    the last SEAT_SCAN_TURNS turns); `waiting_h` is how long the being's newest turn there has gone without a
+    later seat turn (None when the seat spoke last). Every value is read from the conversation log."""
+    from sage.gateway import conversations as _conv
+    cid = _conv.seat_conversation(Path(instance), member)
+    if not cid:
+        return None
+    last_from = you_to = None
+    turns = _conv.recent(Path(instance), cid, limit=SEAT_SCAN_TURNS)
+    for t in turns:
+        ts, who = _parse_ts(t.get("ts")), str(t.get("from") or "")
+        if ts is None:
+            continue
+        if who == cid and (last_from is None or ts > last_from):
+            last_from = ts
+        elif who == member and (you_to is None or ts > you_to):
+            you_to = ts
+
+    def _h(then):
+        return round(max(0.0, (now_utc - then).total_seconds()) / 3600, 1)
+
+    return {"conversation": cid,
+            "last_from": last_from.strftime("%Y-%m-%dT%H:%M:%SZ") if last_from else None,
+            "away_h": _h(last_from) if last_from else None,
+            "you_to": you_to.strftime("%Y-%m-%dT%H:%M:%SZ") if you_to else None,
+            "waiting_h": (_h(you_to) if you_to and (last_from is None or you_to > last_from) else None),
+            "turns_read": len(turns)}
+
+
+def _hours_said(h: float) -> str:
+    if h < 1:
+        return "less than an hour ago"
+    n = int(h)
+    return f"{n} hour{'s' if n != 1 else ''} ago" + (f" (about {round(h / 24)} days)" if h >= 48 else "")
+
+
+def render_seat(seat: Optional[dict]) -> Optional[str]:
+    """The seat line of the clock, plainly. None when there is no seat conversation."""
+    if not seat:
+        return None
+    cid = seat["conversation"]
+    if seat.get("away_h") is not None:
+        line = f"Your seat last wrote to you {_hours_said(seat['away_h'])}, in '{cid}'."
+    elif seat.get("turns_read", 0) >= SEAT_SCAN_TURNS:
+        line = f"Your seat has not written to you in the last {seat['turns_read']} turns of '{cid}'."
+    else:
+        line = f"Your seat has not written to you in '{cid}' yet."
+    if seat.get("waiting_h") is not None and seat["waiting_h"] >= 1:
+        line += (f" Your last message there ({_hours_said(seat['waiting_h'])}) is still waiting for it: it "
+                 f"will be there when the seat comes back, and saying it again does not bring the seat sooner.")
+    return line
+
+
 def clock_sense(now_utc: datetime, instance: Optional[Path] = None, member: str = "",
                 cfg: Optional[dict] = None, since_beat_h: Optional[float] = None) -> dict:
     """Measure the clock. Every field is observed; absence is absence (None / empty)."""
@@ -114,8 +184,13 @@ def clock_sense(now_utc: datetime, instance: Optional[Path] = None, member: str 
     out = {"utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "local": loc.strftime("%A %H:%M"),
            "zone": loc.tzname(), "part_of_day": part_of_day(loc.hour),
            "since_last_beat_min": None if since_beat_h is None else round(since_beat_h * 60),
-           "people": {}, "spoke_aloud": None, "rhythms": []}
+           "people": {}, "spoke_aloud": None, "rhythms": [], "seat": None, "seat_away_h": None}
     if instance is not None:
+        try:
+            out["seat"] = seat_presence(Path(instance), member, now_utc)
+            out["seat_away_h"] = (out["seat"] or {}).get("away_h")
+        except Exception:
+            pass
         try:
             from sage.gateway import conversations as _conv
             for m in _conv.listing(Path(instance)):
@@ -180,6 +255,8 @@ def render_clock(c: dict) -> str:
         since.append(f"you last spoke aloud {_ago(now_utc, _parse_ts(c['spoke_aloud']))}")
     if since:
         lines.append("Since: " + "; ".join(since) + ".")
+    if (seat_line := render_seat(c.get("seat"))):
+        lines.append(seat_line)
     for r in c.get("rhythms") or []:
         # HABIT STAYS HABIT (GPT review of #223): "often asleep" is a pattern, not today's fact, so
         # the sentence says silence is unsurprising and MAY be sleep — never that it is.
@@ -4665,6 +4742,153 @@ class AnswerNamesSelected:
         return self._client.dispatch(intent)
 
 
+REPEAT_GUARD_PREFIX = "you already said this in "
+
+
+class SeatAwayOnRepeat:
+    """The gate client, for the whole beat: when the repeat guard refuses a say to the SEAT conversation and
+    the seat has not written there for SEAT_AWAY_NOTE_H or more, the refusal says where the message is.
+
+    hub-being's say was refused 135 times in December with "you already said this ... nothing was sent",
+    while its seat's median reply was 654 h (being-vitality diagnostic 2026-12-30, section 5). "Nothing was
+    sent" is true and reads as loss: the being's earlier turn IS there, waiting, and the seat appears to be
+    away. This only rewords the refusal; it sends nothing anywhere new (routing a waiting message to the
+    forum or to another seat is outward-facing and waits for dp's ruling)."""
+
+    def __init__(self, client, instance, member: str, now=None):
+        self._client, self._instance, self._member = client, instance, member
+        self._now = now or (lambda: datetime.now(timezone.utc))
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def dispatch(self, intent):
+        env = self._client.dispatch(intent)
+        try:
+            if (getattr(intent, "effector", None) == "say" and not getattr(env, "ok", True)
+                    and str(getattr(env, "error", "") or "").startswith(REPEAT_GUARD_PREFIX)):
+                to = str((getattr(intent, "args", None) or {}).get("to") or "").strip()
+                seat = seat_presence(Path(self._instance), self._member, self._now())
+                if seat and to == seat["conversation"]:
+                    away = seat.get("away_h")
+                    if away is None or away >= SEAT_AWAY_NOTE_H:
+                        since = (f"has not written to you there for {int(away)} hours" if away is not None
+                                 else "has not written to you there in the turns kept")
+                        env.error = (f"Your seat {since}, so it appears to be away. The message you already "
+                                     f"left in '{to}' is waiting for it there and will be the first thing it "
+                                     f"sees when it comes back; that is why this copy was not sent again. "
+                                     + env.error)
+        except Exception:
+            pass                       # fail-open: the refusal stands as the guard wrote it
+        return env
+
+
+# THE GATE IS DOWN: END THE ACT PHASE, NOT THE BEING (being-vitality diagnostic 2026-12-30, "Episodic,
+# resolved: sprout's gate outage"). Measured in December: 4,731 acts refused "gate core down" fleet-wide,
+# 442 "society check timed out", 102 "gate degraded"; 5,131 of them sprout-being's, peak 1,930 on 12-06, a
+# quarter of its beats. Every refusal after the first in a beat was bound to come. These rule codes are the
+# gate saying it cannot judge, not that it judged no, AND that it refuses every act, reads included, so
+# one of them ends the act phase:
+#   gate.unreachable     no gate core (being_gate_client, local-law stage): every act fails closed.
+#   gate.degraded        the single gate had no policy snapshot: "no snapshot, no permit, in every rollout
+#                        mode, for every act class" (hestia_single_gate, dp 2026-10-01 "no snapshot -> no
+#                        read"; seat_gate_boundary_test `read-fails-closed-too`). hestia_gate_core's own
+#                        degraded_verdict still allows reads, but the single gate only uses it to keep an
+#                        innate egress refusal's rule, so the being's degraded acts are all refused.
+#   gate.internal_error  no producer found in SAGE or hestia (Sprout's #1057 review); kept, costs nothing.
+GATE_DOWN_RULES = frozenset({"gate.unreachable", "gate.internal_error", "gate.degraded"})
+# The gate PARTLY down: these refuse some acts and pass others, so the phase does NOT rest (that would cut off
+# the reads the gate still allows; Sprout's #1057 review). The being is told once what the outage covers,
+# and the refusals are counted in `gate_rest` with rested=False (beat_health still flags the beat gate_down).
+#   society.unreachable  being_gate_client: denied only for CONSEQUENTIAL acts; observational ones soft-pass.
+GATE_PARTLY_DOWN = {
+    "society.unreachable": ("the society check that vets consequential acts is not answering, so acts that "
+                            "change things (writes, sends, runs) are refused until it is back; reading, "
+                            "looking and noting still work this beat"),
+}
+
+
+def gate_down_at_start(client) -> Optional[str]:
+    """A reason when the client has no gate it can judge with (neither the single gate nor the law core
+    imported): every act would be refused gate.unreachable. None when it has one, or cannot tell."""
+    try:
+        if getattr(client, "_single_gate", "?") is None and getattr(client, "_core", "?") is None:
+            return f"gate core unavailable: {getattr(client, '_import_error', None) or 'not imported'}"
+    except Exception:
+        pass
+    return None
+
+
+class GateRest:
+    """The gate client for the beat, watching for the gate saying it is DOWN. Once it is (at the start, or
+    a refusal carrying a GATE_DOWN_RULES code), `rest_reason()` says why and the act phases (explore,
+    posture) yield at their next step instead of spending steps on refusals. Act-after-answer keeps its
+    person-only yield (at most 2 steps, so at most 2 refusals; test_answer_context pins it). Reflection
+    and the answer turn still run: this ends the act phase, not the being. A GATE_PARTLY_DOWN refusal does
+    not rest the phase; it carries a one-time note saying which acts the outage covers and that the rest
+    still work."""
+
+    def __init__(self, client):
+        self._client = client
+        self.counts: dict = {}
+        self.reason: Optional[str] = None
+        self.at: Optional[str] = None
+        self.told = False
+        self.partly: dict = {}                 # partly-down rule -> its scope note, said once each
+        why = gate_down_at_start(client)
+        if why:
+            self.reason, self.at = why, "start"
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def note(self) -> str:
+        return (f"The gate that judges your acts is down ({self.reason}), so every act this beat would be "
+                "refused the same way, reads included. The harness has ended this beat's acting so you do not "
+                "spend your steps on refusals that are bound to come. This is the machine's to fix, not yours, "
+                "and nothing you did caused it. It is recorded on this beat, a run of such beats raises an "
+                "alarm for the seat, and your next beat will try the gate again.")
+
+    @staticmethod
+    def partly_note(rule: str) -> str:
+        return (f"Part of the gate is down ({rule}): {GATE_PARTLY_DOWN[rule]}. This is the machine's to fix, "
+                "not yours, and nothing you did caused it; it is recorded on this beat and the next beat "
+                "will try again.")
+
+    def dispatch(self, intent):
+        env = self._client.dispatch(intent)
+        try:
+            v = getattr(env, "verdict", None)
+            rule = getattr(v, "rule", None) if (v is not None and getattr(env, "refused", False)) else None
+            if rule in GATE_DOWN_RULES:
+                self.counts[rule] = self.counts.get(rule, 0) + 1
+                if self.reason is None:
+                    self.reason = f"{rule}: {getattr(v, 'reason', '') or 'no reason given'}"[:200]
+                    self.at = str(getattr(intent, "effector", None))
+                if not self.told:
+                    env.error = f"{env.error or 'refused'} -- {self.note()}"
+                    self.told = True
+            elif rule in GATE_PARTLY_DOWN:
+                self.counts[rule] = self.counts.get(rule, 0) + 1
+                if rule not in self.partly and self.reason is None:
+                    self.partly[rule] = str(getattr(intent, "effector", None))
+                    env.error = f"{env.error or 'refused'} -- {self.partly_note(rule)}"
+        except Exception:
+            pass                       # fail-open: the envelope stands as the gate wrote it
+        return env
+
+    def rest_reason(self) -> Optional[str]:
+        return f"gate down: {self.reason}" if self.reason else None
+
+    def record(self) -> Optional[dict]:
+        if not self.reason and not self.counts:
+            return None
+        rec = {"rested": bool(self.reason), "reason": self.reason, "at": self.at, "refusals": dict(self.counts)}
+        if self.partly:
+            rec["partly_down"] = dict(self.partly)     # rule -> the act that first met it
+        return rec
+
+
 def pending_selection(instance: Path, member: str, woke: Optional[list] = None) -> tuple:
     """(say_line, pending_block, say_first, target, selected) for the reflect turn: what is
     waiting on the being, the instruction naming who to answer, and the ONE turn selected to be
@@ -6146,6 +6370,10 @@ def main(argv=None) -> int:
     client, llm = build_client(args.member, instance, args.model, workspace, args.forum_dir,
                                host_session_id, args.temperature, args.max_tokens,
                                gate_only=args.gate_only)
+    # The seat's absence said where a refused repeat is waiting, and a gate that is down ends the act
+    # phase (being-vitality diagnostic 2026-12-30). Both only wrap dispatch; everything else delegates.
+    _gate_rest = GateRest(SeatAwayOnRepeat(client, instance, args.member))
+    client = _gate_rest
     apply_think_budget(llm, instance)
     publish_num_ctx(instance, getattr(llm, "num_ctx", None))
 
@@ -6729,6 +6957,10 @@ def main(argv=None) -> int:
             got = p0_since(_beat_started) if _preempt else []
             return got[0].get("descriptor") or got[0].get("kind") if got else None
 
+        def _yield_act():
+            """The act phases also stop when the gate is down (GateRest): a person first, then the gate."""
+            return _yield_for_a_person() or _gate_rest.rest_reason()
+
         # R3, ANSWER FIRST WHEN A PERSON WOKE THE BEAT (opt-in, with preemption on): the same path a
         # preempted beat takes (account and reflection wait for the next beat; the answer goes to the
         # person now), entered at the start instead of at a later yield point. See woken_by_a_person.
@@ -6743,14 +6975,16 @@ def main(argv=None) -> int:
             explore = run_ollama_tool_turn(client, llm, seed, max_steps=_explore_steps,
                                            tools=_explore_specs, on_generate=_on_generate("explore"), retake_bare_placeholder=True,
                                            deadline=explore_deadline, interject=_interject,
-                                           should_yield=_yield_for_a_person,
+                                           should_yield=_yield_act,
                                            act_form=explore_turn_mode(instance),
                                            compact_own_turns=compact_own_turns_mode(instance),
                                            window_warn_at=_bp.value(instance, "window_warn_at"),
                                            floor_handoff_after=_bp.value(instance, "floor_handoff_after"))
             convo = _carry(seed, explore)
         after = None
-        if posture_turn is not None and not _r3:
+        # A gate that is down already ended explore: posture would ask for acts the gate will refuse, and its
+        # unanswered ask would sit in the account's conversation before the rest note (Sprout's #1057 nit).
+        if posture_turn is not None and not _r3 and not _gate_rest.rest_reason():
             convo.append({"role": "user", "content": posture_turn})
             _phase("wake", "posture", host_session_id)
             # ANCHORED ON EXPLORE'S COUNT OF THE SAME SEED, same tools: posture's step 1 was judged on
@@ -6760,10 +6994,14 @@ def main(argv=None) -> int:
                                          tools=_explore_specs, on_generate=_on_generate("posture"),
                                          retake_bare_placeholder=True,
                                          deadline=explore_deadline, interject=_interject,
-                                         should_yield=_yield_for_a_person,
+                                         should_yield=_yield_act,
                                          act_form=explore_turn_mode(instance),
                                          anchor=getattr(explore, "seed_measured", None))
             convo = _carry(convo, after)
+        if _gate_rest.rest_reason() and not _gate_rest.told:
+            # Down from the start: no refusal carried the note, so the being is told here, before its account.
+            convo.append({"role": "user", "content": _gate_rest.note()})
+            _gate_rest.told = True
         # S1 own account: ASK, DO NOT OFFER. A plain turn (no tools), verbatim kept.
         # generates: the same per-generate entry the tool turns record, because the ACCOUNT ask
         # carries the whole explore(+posture) conversation and is usually the beat's largest
@@ -7249,6 +7487,8 @@ def main(argv=None) -> int:
         "hub_inbox": hub_inbox,
         "wake": woke,
         "preempted": preempted,
+        # the gate said it was down: whether the act phase rested for it, why, and the refusals by rule
+        "gate_rest": _gate_rest.record(),
         # every harness intervention, with the prior it suppressed (dev-sage 804f1849, by
         # principle): a guard that silences without saying what it silenced trades a
         # confident wrong for a confident silence.
