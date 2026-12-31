@@ -1049,7 +1049,10 @@ def _ready_target(entries: List[dict], groups: List[List[dict]], close: Optional
          question (the s100/s101 rule: "the answer that holds", never "your newest");
       2. else an entry another entry restates (_close_groups): the first of the group, since a later one says
          its question again, so reopening it gives up no question;
-      3. else the entry whose question shares the most words with the new one (below CLOSE_AT), to check.
+      3. else the entry whose question shares the most words with the new one (below CLOSE_AT), named with its
+         answer to check, and WITH NO CALL (nomad-claude on #1058): by construction it is not the same question,
+         and beings carry out the action a message describes, "only if" or not; a reopen string here is the
+         shortest way to lose a conclusion that still holds, the same argument as against the oldest.
     NEVER THE OLDEST. Age is not a reason a conclusion stops holding: sprout-being reopened the three oldest it
     was shown, in order, 11-18..19, s72 among them while it still held. Named with a ready call, the oldest
     would be the shortest path to losing a true conclusion. With no entry sharing a word, none is named."""
@@ -1080,10 +1083,8 @@ def _ready_target(entries: List[dict], groups: List[List[dict]], close: Optional
     if best[0] <= 0:
         return ""
     t = entries[best[1]]
-    return (f" Nearest entry: {t['id']} ({_copyable(t['question'])}) shares the most words with yours (not "
-            f"enough to be the same question) and says {said(t)}. Only if your new conclusion replaces it (its "
-            f"answer no longer holds), two calls do it: " + two(t["id"])
-            + f" If {t['id']} still holds, keep it.")
+    return (f" Nearest entry, to check: {t['id']} ({_copyable(t['question'])}) shares the most words with yours, "
+            f"not enough to be the same question, and says {said(t)}.")
 
 
 #: How close a new question must read to an existing one to be named in the receipt (relevance's idf overlap).

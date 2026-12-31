@@ -59,9 +59,9 @@ def test_with_nothing_close_the_entry_sharing_most_words_is_named_to_check(tmp_p
     # shares "hallway lamp" and nothing else: under CLOSE_AT, so it is named to check, not as the same question
     ok, msg, _ = _s(tmp_path, question="Does the hallway lamp flicker when the kitchen heater cycles at night?",
                     answer="b")
-    assert not ok and "Nearest entry: s30 " in msg, msg
-    assert "Only if your new conclusion replaces it" in msg and "settle id=s30 reopen='true'" in msg, msg
-    assert "If s30 still holds, keep it." in msg
+    assert not ok and "Nearest entry, to check: s30 " in msg and "'v2'" in msg, msg
+    # named with its answer, but no ready call: it is not the same question (nomad-claude on #1058)
+    assert "id=s30" not in msg and "settle id=" not in msg, msg
 
 
 def test_the_oldest_is_never_named_for_its_age(tmp_path):

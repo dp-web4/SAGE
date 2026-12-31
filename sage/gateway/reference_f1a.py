@@ -1650,7 +1650,11 @@ def _edit_anchor(line: str) -> str:
     if m:
         return f"{m.group(1)}:{m.group(2)}"
     m = _ASSIGN_HEAD.match(line)
-    return f"=:{re.findall(r'[\w.]+', m.group(0))[0]}" if m else ""
+    if not m:
+        return ""
+    # no backslash inside the f-string expression: that is legal only from 3.12 (PEP 701), and CI is 3.11
+    name = re.findall(r"[\w.]+", m.group(0))[0]
+    return f"=:{name}"
 
 
 def _rebased(new: str, old: str, cand: str) -> str:
@@ -3229,7 +3233,13 @@ class ReferenceF1aDispatcher:
                 f"it is used, or until its file changes. Send your edit again without confirm: if the "
                 f"close match is still there, the refusal gives a fresh token."))
         path = str(a.get("path", "")).strip()
-        if path and posixpath.normpath(path) != rec["path"]:
+        # PATH IS REQUIRED ON CONFIRM (nomad-claude on #1058): the gate judges path_args=("path",) on THIS
+        # call, so a confirm without it would land a write judged only at offer time, up to 24 h earlier
+        if not path:
+            return ResultEnvelope(ok=False, error=(
+                f"confirm needs path as well: send the same memory_edit with path '{rec['path']}' and confirm "
+                f"{tok!r}. Nothing was changed."))
+        if posixpath.normpath(path) != rec["path"]:
             return ResultEnvelope(ok=False, error=(
                 f"the token {tok!r} is for '{rec['path']}', not '{path}', so nothing was changed. Send "
                 f"it with path '{rec['path']}', or edit '{path}' without it."))

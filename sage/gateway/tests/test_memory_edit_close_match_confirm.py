@@ -209,3 +209,17 @@ def test_a_def_or_assignment_is_offered_only_where_its_name_is():
     d, f = _disp(src)
     env = _edit(d, path="scratch/t.py", old="projected_modified  = proj(A, w_with_outside)", new="x = 1")
     assert "closest text is line 2" in env.error and "line 1 (" not in env.error, env.error
+
+
+def test_confirm_without_path_is_refused_so_the_gate_judges_the_write_when_it_lands():
+    # nomad-claude on #1058: the gate reads path_args=("path",) on the confirm call; without path, the write
+    # would be judged only at offer time, and a token lives 24 h
+    d, f = _disp()
+    env = _edit(d, path="scratch/t.py", old="loss  = model.step(batch)", new="loss = model.step(batch) * 0.5")
+    tok = _token(env.error)
+    env = _edit(d, confirm=tok)
+    assert env.ok is False and "confirm needs path as well" in env.error and "'scratch/t.py'" in env.error, env
+    assert f.read_text() == SRC
+    # the token is not spent by the refusal: the same call with path lands
+    env = _edit(d, path="scratch/t.py", new="loss = model.step(batch) * 0.5", confirm=tok)
+    assert env.ok is True, env
