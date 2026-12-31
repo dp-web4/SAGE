@@ -10,6 +10,16 @@
 #   sudo bash sage/gateway/systemd/deploy_code.sh --apply <rev>    # deploy a named revision
 #   bash sage/gateway/systemd/deploy_code.sh --verify              # compare `current` with its commit
 #   sudo bash sage/gateway/systemd/deploy_code.sh --rollback       # point `current` at the previous deploy
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune          # lists the copies it would remove
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply  # removes them
+#
+# Every deploy leaves a whole copy behind. --prune removes every copy that neither `current` nor `previous` points
+# at, and any unfinished one; those two are always kept, so --rollback still works after it. A copy a running
+# process still uses is kept too, and the process is named: a daemon started before later deploys runs from the
+# copy that was `current` when it started (the link is resolved at exec), not from today's. "Uses" means its
+# executable, working directory, root, a mapped file or an open file lies in the copy. A Python process that has
+# finished reading a module holds none of those, so one started before a deploy can still be missed: restart such
+# a process onto `current` before pruning. Without root only the caller's own processes can be seen, and it says so.
 #
 # What is copied: the tracked files under sage/ at that revision, without any instance's own files
 # (sage/instances/<name>/...): a being's record is not code. The daemon's release binary is copied to bin/
@@ -24,15 +34,64 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=${SAGE_CODE_REPO:-$(cd "$here/../../.." && pwd)}     # this script sits at sage/gateway/systemd/
 mode=dry
 rev=HEAD
+prune=
 for a in "$@"; do
   case "$a" in
     --apply) mode=apply ;;
     --verify) mode=verify ;;
     --rollback) mode=rollback ;;
+    --prune) prune=1 ;;
     -*) echo "unknown option $a" >&2; exit 2 ;;
     *) rev=$a ;;
   esac
 done
+
+# The first process found using a copy, as "pid (command)"; nothing when none is.
+user_of() {
+  local d=$1 p l t
+  for p in /proc/[0-9]*; do
+    for l in "$p/exe" "$p/cwd" "$p/root" "$p"/fd/*; do
+      t=$(readlink "$l" 2>/dev/null) || continue
+      case "$t" in "$d"|"$d"/*|"$d (deleted)") echo "${p#/proc/} ($(cat "$p/comm" 2>/dev/null))"; return 0 ;; esac
+    done
+    if grep -qsF " $d/" "$p/maps"; then echo "${p#/proc/} ($(cat "$p/comm" 2>/dev/null))"; return 0; fi
+  done
+  return 0
+}
+
+if [ -n "$prune" ]; then
+  [ "$mode" = dry ] || [ "$mode" = apply ] || { echo "--prune goes alone, or with --apply" >&2; exit 2; }
+  # Without `current` there is no telling which copy is in use, so nothing is offered for removal.
+  [ -L "$ROOT/current" ] && [ -d "$ROOT/current/" ] || { echo "no current deploy at $ROOT: nothing is pruned without one" >&2; exit 1; }
+  # By where each link ends up, not by how it is written: a link somebody rewrote as a full path still keeps its copy.
+  keep=" $(basename "$(readlink -f "$ROOT/current")") "
+  [ ! -L "$ROOT/previous" ] || keep="$keep$(basename "$(readlink -f "$ROOT/previous")") "
+  if [ "$mode" = apply ]; then
+    [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
+  fi
+  [ "$(id -u)" = 0 ] || echo "not root: only $(id -un)'s own processes can be seen, so a copy another user's process runs from looks unused"
+  n=0
+  for d in "$ROOT"/*; do
+    name=${d##*/}
+    # Only what a deploy makes: a directory (never a link) named by twelve hex digits, or its unfinished form.
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [[ "$name" =~ ^[0-9a-f]{12}(\.partial)?$ ]] || continue
+    case "$keep" in *" $name "*) continue ;; esac
+    by=$(user_of "$(readlink -f "$d")")
+    if [ -n "$by" ]; then echo "in use    $name, by pid $by: kept"; keep="$keep$name "; continue; fi
+    n=$((n+1))
+    size=$(du -sh "$d" | cut -f1)
+    if [ "$mode" = apply ]; then
+      rm -rf -- "$d"
+      echo "removed   $name ($size)"
+    else
+      echo "would remove  $name ($size)"
+    fi
+  done
+  echo "kept     $keep"
+  if [ "$n" = 0 ]; then echo "nothing to prune"; elif [ "$mode" = dry ]; then echo; echo "dry run: nothing changed. Add --apply (as root)."; fi
+  exit 0
+fi
 
 # GIT NEVER RUNS AS ROOT HERE (nomad on #878). The checkout's own config belongs to the operator's uid, and
 # `git archive` applies attribute filters: a filter command in that config, selected by a .gitattributes line in

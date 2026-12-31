@@ -188,6 +188,52 @@ def test_verify_sees_a_changed_mode_and_a_deploy_does_not_build_on_leftovers(tmp
     assert _deploy(repo, root, "--verify").returncode == 1
 
 
+def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses(tmp_path):
+    repo, root = tmp_path / "repo", tmp_path / "opt"
+    (repo / "sage").mkdir(parents=True)
+    (repo / "sage" / "a.py").write_text("v0\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "zero")
+    assert _deploy(repo, root, "--prune").returncode == 1                  # nothing deployed: nothing to judge by
+    names = []
+    for n in (1, 2, 3, 4):
+        (repo / "sage" / "a.py").write_text(f"v{n}\n")
+        _git(repo, "commit", "-q", "-am", f"n{n}")
+        assert _deploy(repo, root, "--apply").returncode == 0
+        names.append(os.readlink(root / "current"))
+    oldest, running, previous, current = names
+    (root / "0123456789ab.partial").mkdir()                                # an unfinished deploy
+    (root / "membot").mkdir()                                              # not a deploy's name: never touched
+    os.symlink(oldest, root / "abcdefabcdef")                              # a link with a deploy's name: never followed
+    # A process started while `running` was current still runs from it.
+    user = subprocess.Popen(["sleep", "60"], cwd=str(root / running))
+    try:
+        dry = _deploy(repo, root, "--prune")
+        assert dry.returncode == 0, dry.stderr
+        assert f"would remove  {oldest}" in dry.stdout and "would remove  0123456789ab.partial" in dry.stdout
+        assert f"in use    {running}, by pid {user.pid} (sleep): kept" in dry.stdout
+        offered = dry.stdout.split("kept     ")[0]
+        assert f"would remove  {running}" not in offered and current not in offered and previous not in offered
+        assert "abcdefabcdef" not in offered and "membot" not in offered
+        assert (root / oldest).is_dir() and "dry run: nothing changed" in dry.stdout
+        r = _deploy(repo, root, "--prune", "--apply")
+        assert r.returncode == 0, r.stderr
+        assert not (root / oldest).exists() and not (root / "0123456789ab.partial").exists()
+        assert (root / running).is_dir() and (root / current).is_dir() and (root / previous).is_dir()
+        assert (root / "membot").is_dir() and os.path.islink(root / "abcdefabcdef")
+    finally:
+        user.kill()
+        user.wait()
+    gone = _deploy(repo, root, "--prune", "--apply")                       # once nothing runs from it, it goes
+    assert gone.returncode == 0 and f"removed   {running}" in gone.stdout
+    assert _deploy(repo, root, "--rollback").returncode == 0               # previous is still there to go back to
+    assert os.readlink(root / "current") == previous and _deploy(repo, root, "--verify").returncode == 0
+    again = _deploy(repo, root, "--prune", "--apply")
+    assert again.returncode == 0 and "nothing to prune" in again.stdout
+    assert _deploy(repo, root, "--prune", "--verify").returncode == 2      # prune goes alone or with --apply
+
+
 def test_the_script_never_runs_git_as_root_or_turns_off_gits_ownership_check():
     src = DEPLOY.read_text()
     code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
