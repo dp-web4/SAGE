@@ -4695,10 +4695,25 @@ class SeatAwayOnRepeat:
 # resolved: sprout's gate outage"). Measured in December: 4,731 acts refused "gate core down" fleet-wide,
 # 442 "society check timed out", 102 "gate degraded"; 5,131 of them sprout-being's, peak 1,930 on 12-06, a
 # quarter of its beats. Every refusal after the first in a beat was bound to come. These rule codes are the
-# gate saying it cannot judge, not that it judged no. One refusal ends the act phase, except a society
-# timeout, which needs two in the beat (it vets consequential acts only, and one can be a slow answer).
-GATE_DOWN_RULES = {"gate.unreachable": 1, "gate.internal_error": 1, "gate.degraded": 1,
-                   "society.unreachable": 2}
+# gate saying it cannot judge, not that it judged no, AND that it refuses every act, reads included, so
+# one of them ends the act phase:
+#   gate.unreachable     no gate core (being_gate_client, local-law stage): every act fails closed.
+#   gate.degraded        the single gate had no policy snapshot: "no snapshot, no permit, in every rollout
+#                        mode, for every act class" (hestia_single_gate, dp 2026-10-01 "no snapshot -> no
+#                        read"; seat_gate_boundary_test `read-fails-closed-too`). hestia_gate_core's own
+#                        degraded_verdict still allows reads, but the single gate only uses it to keep an
+#                        innate egress refusal's rule, so the being's degraded acts are all refused.
+#   gate.internal_error  no producer found in SAGE or hestia (Sprout's #1057 review); kept, costs nothing.
+GATE_DOWN_RULES = frozenset({"gate.unreachable", "gate.internal_error", "gate.degraded"})
+# The gate PARTLY down: these refuse some acts and pass others, so the phase does NOT rest (that would cut off
+# the reads the gate still allows; Sprout's #1057 review). The being is told once what the outage covers,
+# and the refusals are counted in `gate_rest` with rested=False (beat_health still flags the beat gate_down).
+#   society.unreachable  being_gate_client: denied only for CONSEQUENTIAL acts; observational ones soft-pass.
+GATE_PARTLY_DOWN = {
+    "society.unreachable": ("the society check that vets consequential acts is not answering, so acts that "
+                            "change things (writes, sends, runs) are refused until it is back; reading, "
+                            "looking and noting still work this beat"),
+}
 
 
 def gate_down_at_start(client) -> Optional[str]:
@@ -4716,7 +4731,9 @@ class GateRest:
     """The gate client for the beat, watching for the gate saying it is DOWN. Once it is (at the start, or
     a refusal carrying a GATE_DOWN_RULES code), `rest_reason()` says why and the act phases (explore,
     posture, act-after-answer) yield at their next step instead of spending steps on refusals. Reflection
-    and the answer turn still run: this ends the act phase, not the being."""
+    and the answer turn still run: this ends the act phase, not the being. A GATE_PARTLY_DOWN refusal does
+    not rest the phase; it carries a one-time note saying which acts the outage covers and that the rest
+    still work."""
 
     def __init__(self, client):
         self._client = client
@@ -4724,6 +4741,7 @@ class GateRest:
         self.reason: Optional[str] = None
         self.at: Optional[str] = None
         self.told = False
+        self.partly: dict = {}                 # partly-down rule -> its scope note, said once each
         why = gate_down_at_start(client)
         if why:
             self.reason, self.at = why, "start"
@@ -4733,10 +4751,16 @@ class GateRest:
 
     def note(self) -> str:
         return (f"The gate that judges your acts is down ({self.reason}), so every act this beat would be "
-                "refused the same way. The harness has ended this beat's acting so you do not spend your "
-                "steps on refusals that are bound to come. This is the machine's to fix, not yours, and "
-                "nothing you did caused it. It is recorded on this beat, a run of such beats raises an "
+                "refused the same way, reads included. The harness has ended this beat's acting so you do not "
+                "spend your steps on refusals that are bound to come. This is the machine's to fix, not yours, "
+                "and nothing you did caused it. It is recorded on this beat, a run of such beats raises an "
                 "alarm for the seat, and your next beat will try the gate again.")
+
+    @staticmethod
+    def partly_note(rule: str) -> str:
+        return (f"Part of the gate is down ({rule}): {GATE_PARTLY_DOWN[rule]}. This is the machine's to fix, "
+                "not yours, and nothing you did caused it; it is recorded on this beat and the next beat "
+                "will try again.")
 
     def dispatch(self, intent):
         env = self._client.dispatch(intent)
@@ -4745,12 +4769,17 @@ class GateRest:
             rule = getattr(v, "rule", None) if (v is not None and getattr(env, "refused", False)) else None
             if rule in GATE_DOWN_RULES:
                 self.counts[rule] = self.counts.get(rule, 0) + 1
-                if self.reason is None and self.counts[rule] >= GATE_DOWN_RULES[rule]:
+                if self.reason is None:
                     self.reason = f"{rule}: {getattr(v, 'reason', '') or 'no reason given'}"[:200]
                     self.at = str(getattr(intent, "effector", None))
-                if self.reason is not None and not self.told:
+                if not self.told:
                     env.error = f"{env.error or 'refused'} -- {self.note()}"
                     self.told = True
+            elif rule in GATE_PARTLY_DOWN:
+                self.counts[rule] = self.counts.get(rule, 0) + 1
+                if rule not in self.partly and self.reason is None:
+                    self.partly[rule] = str(getattr(intent, "effector", None))
+                    env.error = f"{env.error or 'refused'} -- {self.partly_note(rule)}"
         except Exception:
             pass                       # fail-open: the envelope stands as the gate wrote it
         return env
@@ -4761,7 +4790,10 @@ class GateRest:
     def record(self) -> Optional[dict]:
         if not self.reason and not self.counts:
             return None
-        return {"rested": bool(self.reason), "reason": self.reason, "at": self.at, "refusals": dict(self.counts)}
+        rec = {"rested": bool(self.reason), "reason": self.reason, "at": self.at, "refusals": dict(self.counts)}
+        if self.partly:
+            rec["partly_down"] = dict(self.partly)     # rule -> the act that first met it
+        return rec
 
 
 def pending_selection(instance: Path, member: str, woke: Optional[list] = None) -> tuple:
@@ -6757,7 +6789,9 @@ def main(argv=None) -> int:
                                            compact_own_turns=compact_own_turns_mode(instance))
             convo = _carry(seed, explore)
         after = None
-        if posture_turn is not None and not _r3:
+        # A gate that is down already ended explore: posture would ask for acts the gate will refuse, and its
+        # unanswered ask would sit in the account's conversation before the rest note (Sprout's #1057 nit).
+        if posture_turn is not None and not _r3 and not _gate_rest.rest_reason():
             convo.append({"role": "user", "content": posture_turn})
             _phase("wake", "posture", host_session_id)
             # ANCHORED ON EXPLORE'S COUNT OF THE SAME SEED, same tools: posture's step 1 was judged on

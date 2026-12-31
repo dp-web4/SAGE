@@ -182,12 +182,52 @@ def test_one_gate_down_refusal_rests_the_act_phase_and_says_why_once():
                           "at": "memory_write", "refusals": {"gate.unreachable": 2}}
 
 
-def test_a_society_timeout_needs_two_and_a_law_refusal_never_rests():
+def test_a_degraded_gate_rests_because_the_single_gate_refuses_reads_too():
+    # hestia_single_gate: no policy snapshot -> no permit for EVERY act class (dp 2026-10-01); the
+    # boundary test pins `read-fails-closed-too`. So one gate.degraded refusal means reads would fail as well.
+    g = hb.GateRest(_Fake("gate.degraded"))
+    env = g.dispatch(_write())
+    assert g.rest_reason().startswith("gate down: gate.degraded") and "reads included" in env.error
+
+
+def test_society_down_never_rests_and_says_its_true_scope_once():
     g = hb.GateRest(_Fake("society.unreachable"))
-    g.dispatch(_write())
-    assert g.rest_reason() is None and g.record()["rested"] is False
-    g.dispatch(_write())
-    assert g.rest_reason().startswith("gate down: society.unreachable")
+    first = g.dispatch(_write())
+    for _ in range(4):
+        later = g.dispatch(_write())
+    assert g.rest_reason() is None, "society down refuses consequential acts only; reads still pass"
+    assert "reading, looking and noting still work" in first.error and "every act" not in first.error
+    assert "Part of the gate is down" not in later.error, "the scope note is said once"
+    assert g.record() == {"rested": False, "reason": None, "at": None,
+                          "refusals": {"society.unreachable": 5}, "partly_down": {"society.unreachable": "memory_write"}}
+
+
+def test_with_society_down_a_read_after_a_refused_write_still_dispatches():
+    class _SocietyDown:
+        def __init__(self):
+            self.seen = []
+
+        def dispatch(self, intent):
+            self.seen.append(intent.effector)
+            if intent.effector == "memory_write":
+                return _refusal("society.unreachable", "society-safety failed (TimeoutError); consequential act denied")
+            return ResultEnvelope(ok=True, result="the file")
+
+    fake = _SocietyDown()
+    g = hb.GateRest(fake)
+    steps = iter([_write(), _write(), BeingIntent("memory_read", {"path": "journal.md"})])
+
+    def generate(convo):
+        nxt = next(steps, None)
+        return {"content": "" if nxt else "done", "intents": [nxt] if nxt else []}
+
+    res = run_tool_turn(g, generate, [{"role": "user", "content": "beat"}], max_steps=3,
+                        should_yield=g.rest_reason)
+    assert fake.seen == ["memory_write", "memory_write", "memory_read"], "the phase went on to the read"
+    assert not res.yielded and res.trace[-1][1].ok
+
+
+def test_a_law_refusal_never_rests():
     law = hb.GateRest(_Fake("mrh.path"))
     for _ in range(5):
         law.dispatch(_write())
@@ -234,6 +274,8 @@ def test_the_beat_wires_the_rest_into_its_act_phases_and_its_record():
     assert "_gate_rest = GateRest(SeatAwayOnRepeat(client, instance, args.member))" in src
     assert src.count("should_yield=_yield_act") == 3, "explore, posture and act-after-answer"
     assert '"gate_rest": _gate_rest.record()' in src
+    assert "if posture_turn is not None and not _r3 and not _gate_rest.rest_reason():" in src, \
+        "a rested explore skips posture instead of leaving its ask unanswered"
 
 
 # ----------------------------------------------------------------------------------------- the watchdog

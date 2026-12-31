@@ -79,7 +79,9 @@ MODEL_ERROR_PREFIXES = ("[OllamaIRP:", "[OllamaIRP ")
 ALARM_STREAK = {"mute": 1, "stuck": 3, "looped": 3, "gate_down": 3}
 FLAG_ALARMS = frozenset({"gate_down"})
 # The gate's own rule codes for "I could not judge" (not "I judged no"): the same codes the vitality
-# diagnostic counted, and heartbeat.GATE_DOWN_RULES rests on.
+# diagnostic counted. heartbeat.GateRest rests the act phase on the first three (they refuse every act) and
+# only notes society.unreachable (it refuses consequential acts; observational ones soft-pass); all four
+# flag the beat, because either way the gate is the machine's to fix.
 GATE_DOWN_RULES = frozenset({"gate.unreachable", "gate.internal_error", "gate.degraded", "society.unreachable"})
 
 LETTERS = {"worked": "W", "noted": "n", "read-only": "r", "idle": ".", "stuck": "S", "looped": "L", "mute": "M"}
