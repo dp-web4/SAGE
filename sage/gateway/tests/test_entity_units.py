@@ -4,9 +4,12 @@ Nothing here touches a real account, /opt or systemd: the account is a stand-in 
 tmp_path, and the deploy script runs against a three-file repository made for the test.
 """
 import configparser
+import fcntl
 import os
 import re
 import subprocess
+import sys
+import time
 from collections import namedtuple
 from pathlib import Path
 
@@ -206,7 +209,8 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
     (root / "0123456789ab.partial").mkdir()                                # an unfinished deploy
     (root / "membot").mkdir()                                              # not a deploy's name: never touched
     os.symlink(oldest, root / "abcdefabcdef")                              # a link with a deploy's name: never followed
-    # A process started while `running` was current still runs from it.
+    # A process in `running`, started after the last switch (so it is no stale starter, only a user of a copy).
+    time.sleep(1.1)
     user = subprocess.Popen(["sleep", "60"], cwd=str(root / running))
     try:
         dry = _deploy(repo, root, "--prune")
@@ -232,6 +236,71 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
     again = _deploy(repo, root, "--prune", "--apply")
     assert again.returncode == 0 and "nothing to prune" in again.stdout
     assert _deploy(repo, root, "--prune", "--verify").returncode == 2      # prune goes alone or with --apply
+
+
+def _three_deploys(tmp_path, between=None):
+    repo, root = tmp_path / "repo", tmp_path / "opt"
+    (repo / "sage").mkdir(parents=True)
+    (repo / "sage" / "a.py").write_text("v0\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "zero")
+    names = []
+    for n in (1, 2, 3):
+        (repo / "sage" / "a.py").write_text(f"v{n}\n")
+        _git(repo, "commit", "-q", "-am", f"n{n}")
+        assert _deploy(repo, root, "--apply").returncode == 0
+        names.append(os.readlink(root / "current"))
+        if n == 1 and between:
+            between(root)
+    return repo, root, names
+
+
+def test_a_process_started_before_the_last_switch_stops_the_prune_even_holding_no_file_of_a_copy(tmp_path):
+    # The blind spot the first version named: a Python process that has finished importing holds nothing open in
+    # the copy it imported from. It is seen only by its command line naming `current`, and it started before the
+    # switch, so it may run any copy that was current then. Nothing is removed while it runs.
+    started = []
+
+    def start(root):
+        started.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                         str(root / "current" / "sage" / "a.py")], cwd=str(root.parent)))
+        time.sleep(1.1)                                                    # the next switch is a later second
+
+    repo, root, (oldest, previous, current) = _three_deploys(tmp_path, start)
+    proc = started[0]
+    try:
+        dry = _deploy(repo, root, "--prune")
+        assert dry.returncode == 0, dry.stderr
+        assert f"pid {proc.pid} (python" in dry.stdout and "(--apply would refuse while it runs)" in dry.stdout
+        r = _deploy(repo, root, "--prune", "--apply")
+        assert r.returncode == 1 and "nothing removed" in r.stderr and f"pid {proc.pid}" in r.stdout
+        assert (root / oldest).is_dir()                                    # its copy may be the one it runs
+    finally:
+        proc.kill()
+        proc.wait()
+    r = _deploy(repo, root, "--prune", "--apply")                          # gone: today's processes all resolved current
+    assert r.returncode == 0 and f"removed   {oldest}" in r.stdout and "started before" not in r.stdout
+    assert (root / current).is_dir() and (root / previous).is_dir()
+
+
+def test_deploy_rollback_and_prune_share_one_lock_and_refuse_while_it_is_held(tmp_path):
+    repo, root, (oldest, previous, current) = _three_deploys(tmp_path)
+    (repo / "sage" / "a.py").write_text("v4\n")
+    _git(repo, "commit", "-q", "-am", "n4")
+    with open(root / ".deploy.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)                   # another operation is mid-way
+        for args in (("--apply",), ("--rollback",), ("--prune", "--apply")):
+            r = _deploy(repo, root, *args)
+            assert r.returncode == 1 and "holds" in r.stderr and "nothing changed" in r.stderr, args
+        assert os.readlink(root / "current") == current and os.readlink(root / "previous") == previous
+        assert (root / oldest).is_dir() and len([d for d in os.listdir(root) if re.fullmatch("[0-9a-f]{12}", d)]) == 3
+        assert _deploy(repo, root, "--prune").returncode == 0              # a dry run changes nothing and needs no lock
+        assert _deploy(repo, root, "--verify").returncode == 0
+    assert _deploy(repo, root, "--prune", "--apply").returncode == 0        # released: each goes through
+    assert not (root / oldest).exists()
+    assert _deploy(repo, root, "--apply").returncode == 0 and os.readlink(root / "previous") == current
+    assert _deploy(repo, root, "--rollback").returncode == 0 and os.readlink(root / "current") == current
 
 
 def test_the_script_never_runs_git_as_root_or_turns_off_gits_ownership_check():
