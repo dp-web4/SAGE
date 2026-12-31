@@ -1009,7 +1009,8 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
         # is not a reason a conclusion stops holding.
         subjects = _file_subjects(entries)
         return False, (f"you have {len(entries)} settled entries, the most this list holds, so a new one was "
-                       "not added. Nothing was changed. To make room, reopen one whose answer no longer holds, "
+                       "not added. Nothing was changed." + _ready_target(entries, groups, close, question)
+                       + " To make room, reopen one whose answer no longer holds, "
                        "or one another entry already says (its id and reopen='true'). A conclusion that still "
                        "holds keeps its place however old it is, and not being about your current work is no "
                        "reason to reopen one."
@@ -1018,13 +1019,7 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
                           "conclusion." if groups else "")
                        + _subject_note(subjects, len(entries))
                        + " Settle with no arguments to see every entry with its answer. Do not put this answer "
-                       "under a different question: every beat reads a settled answer as the answer to its question."
-                       # "THE ANSWER THAT HOLDS", AS IN THE RECEIPT (legion on #661): followed literally at the cap,
-                       # "your newest answer" replaced s30's true answer with the false one on the s100/s101 shape
-                       + (f" This reads close to {close['id']} ({_copyable(close['question'])}), which says "
-                          f"{_flat(close.get('answer', ''))[:200]!r} (settled {str(close.get('at', ''))[:10]}): if "
-                          f"they are the same question, settle id={close['id']} with that question and the answer "
-                          "that holds." if close else ""))
+                       "under a different question: every beat reads a settled answer as the answer to its question.")
     entries = entries + [new]
     ok, msg = _commit(instance, entries, nxt + 1, {"op": "settle", "id": new["id"], "to": new, "why": why}, now,
                       f"settled {new['id']}: {_copyable(question)} -> {answer[:200]!r}. It is shown to you at the "
@@ -1043,6 +1038,52 @@ def _settle(instance, a: Dict[str, str], now) -> Tuple[bool, str]:
                 f"{new['id']}, then settle id={close['id']}, question {_copyable(close['question'])} word for word, with the "
                 "answer that holds. If they differ, both stay, and each beat marks them with \u2248.")
     return ok, msg
+
+
+def _ready_target(entries: List[dict], groups: List[List[dict]], close: Optional[dict], question: str) -> str:
+    """THE FULL-LIST REFUSAL NAMES ONE ENTRY, WITH THE CALL (fleet vitality diagnostic, 2026-12-30, cause 4).
+    In December 2,245 new conclusions were refused at this cap; legion-being hit it in 74% of its beats (889
+    refusals) and coped with 847 replace ops, each a step it first had to work out. So the refusal now leads
+    with a single ready target and the exact settle call(s) that replace it, closest first:
+      1. the entry the new question reads close to (CLOSE_AT): one call puts the answer that holds under its
+         question (the s100/s101 rule: "the answer that holds", never "your newest");
+      2. else an entry another entry restates (_close_groups): the first of the group, since a later one says
+         its question again, so reopening it gives up no question;
+      3. else the entry whose question shares the most words with the new one (below CLOSE_AT), to check.
+    NEVER THE OLDEST. Age is not a reason a conclusion stops holding: sprout-being reopened the three oldest it
+    was shown, in order, 11-18..19, s72 among them while it still held. Named with a ready call, the oldest
+    would be the shortest path to losing a true conclusion. With no entry sharing a word, none is named."""
+    def said(e: dict) -> str:
+        return f"{_flat(e.get('answer', ''))[:200]!r} (settled {str(e.get('at', ''))[:10]})"
+    if close is not None:
+        q = _copyable(close["question"])
+        # "THE ANSWER THAT HOLDS", AS IN THE RECEIPT (legion on #661): followed literally at the cap,
+        # "your newest answer" replaced s30's true answer with the false one on the s100/s101 shape
+        return (f" Ready target: this reads close to {close['id']} ({q}), which says {said(close)}. If they are "
+                f"the same question, one call replaces its answer: settle id={close['id']} question={q} and "
+                "answer set to the answer that holds (yours, if it does).")
+    def two(i: str) -> str:
+        return (f"settle id={i} reopen='true', then settle question={_copyable(question)} with your answer. "
+                "The earlier answer is kept in settled_log.jsonl either way.")
+    if groups:
+        g = groups[0]
+        t, rest = g[0], ", ".join(e["id"] for e in g[1:])
+        return (f" Ready target: {t['id']} ({_copyable(t['question'])}) reads like {rest}, settled after it, "
+                f"and says {said(t)}. If {g[1]['id']} already says what {t['id']} concluded, two calls make room "
+                f"for yours without giving up a question: " + two(t["id"]))
+    try:
+        _, score = _closeness([e["question"] for e in entries])
+        qt = _subject_terms(question)
+        best = max(((score(qt, i), i) for i in range(len(entries))), default=(0.0, -1))
+    except Exception:
+        best = (0.0, -1)
+    if best[0] <= 0:
+        return ""
+    t = entries[best[1]]
+    return (f" Nearest entry: {t['id']} ({_copyable(t['question'])}) shares the most words with yours (not "
+            f"enough to be the same question) and says {said(t)}. Only if your new conclusion replaces it (its "
+            f"answer no longer holds), two calls do it: " + two(t["id"])
+            + f" If {t['id']} still holds, keep it.")
 
 
 #: How close a new question must read to an existing one to be named in the receipt (relevance's idf overlap).
