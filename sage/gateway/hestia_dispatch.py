@@ -1407,7 +1407,8 @@ class HestiaF1aDispatcher:
 
     def _record_ask(self, to: str, via: str, text: str, queued_id: Any) -> None:
         row = {"t": self._now(), "peer": self._peer_key(to), "to": to, "via": via,
-               "text": (text or "")[:300], "queued_id": queued_id}
+               "text": (text or "")[:self._ASK_KEPT], "words_h": self._words_digest(text),
+               "queued_id": queued_id}
         try:
             with open(self._asks_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -1426,7 +1427,12 @@ class HestiaF1aDispatcher:
     # Both read the stores that already exist: asks_sent.jsonl for what was sent, the courier's envelopes in
     # notes/inbox/ plus the drain's seat-owned sender record for what arrived. No new store.
     ASK_REPEAT_S = 72 * 3600
-    _ASK_WORDS_CMP = 250          # normalized characters compared when either side was clipped (300 kept)
+    _ASK_KEPT = 300               # characters of an ask _record_ask keeps in asks_sent.jsonl
+    # AN ECHO IS A QUESTION, AND A SPECIFIC ONE (legion review of #1056). "I don't know.", "thanks", "ok"
+    # or "still waiting on CI" match a peer's last post word for word without asking anything back, and
+    # the first is the answer the echo refusal recommends. Only a post with a "?" and at least this many
+    # words can be echoed; the PR #1041 loop ("What is SAGE PR #1041 waiting for?") meets both.
+    _ECHO_MIN_WORDS = 4
     _SEAT_NOTE_MARK = "[seat note, attached by"
 
     @staticmethod
@@ -1442,15 +1448,37 @@ class HestiaF1aDispatcher:
         return re.sub(r"[\W_]+", " ", t.lower()).strip()
 
     @classmethod
-    def _same_words(cls, a: str, b: str) -> bool:
-        na, nb = cls._ask_words(a), cls._ask_words(b)
-        if not na or not nb:
+    def _same_words(cls, body: str, other: str) -> bool:
+        """Whether `body` says, word for word, what `other` says. Both whole: a received post, or a sent
+        ask kept in full."""
+        na, nb = cls._ask_words(body), cls._ask_words(other)
+        return bool(na) and na == nb
+
+    @classmethod
+    def _words_digest(cls, text: str) -> str:
+        return hashlib.sha256(cls._ask_words(text).encode()).hexdigest()[:16]
+
+    @classmethod
+    def _same_as_sent(cls, body: str, row: Dict[str, Any]) -> bool:
+        """Whether `body` says what a row of asks_sent.jsonl said. The row keeps _ASK_KEPT characters of
+        text, and since #1056 a digest of ALL its words: a longer ask that adds to an earlier one after
+        those characters is a new ask (legion review of #1056: a 250-character prefix match refused "the
+        same, plus: CI is now green"; cutting the new ask at 300 too would refuse it the same way). A row
+        written before the digest is compared on the kept text, and when that text was clipped, on the
+        new ask's first _ASK_KEPT characters: older rows can still refuse an extended ask, for 72 h."""
+        if not cls._ask_words(body):
             return False
-        if na == nb:
-            return True
-        # asks_sent.jsonl keeps 300 characters, so two long asks can differ only where one was clipped
-        n = cls._ASK_WORDS_CMP
-        return len(na) >= n and len(nb) >= n and na[:n] == nb[:n]
+        h = row.get("words_h")
+        if h:
+            return h == cls._words_digest(body)
+        text = str(row.get("text") or "")
+        return cls._same_words(body[:cls._ASK_KEPT] if len(text) >= cls._ASK_KEPT else body, text)
+
+    @classmethod
+    def _echoable(cls, words: str) -> bool:
+        """A received post that sending back would echo: a question, specific enough to be one."""
+        t = str(words or "").split(cls._SEAT_NOTE_MARK, 1)[0]
+        return "?" in t and len(cls._ask_words(t).split()) >= cls._ECHO_MIN_WORDS
 
     def _received_from(self, to: str, since: float) -> List[Dict[str, Any]]:
         """Envelopes the courier delivered into this home since `since` whose hub-authenticated sender is
@@ -1505,7 +1533,7 @@ class HestiaF1aDispatcher:
         received = self._received_from(to, since)
         # 1. THE PEER'S OWN QUESTION, SENT BACK (the PR #1041 loop: cbp-being asked, nomad-being asked it back)
         for r in reversed(received):
-            if r["words"] and self._same_words(body, r["words"]):
+            if r["words"] and self._echoable(r["words"]) and self._same_words(body, r["words"]):
                 return (f"not sent: these are the words {to!r} sent you. {to!r} asked you this same "
                         f"question {self._ago(now - r['t'])} ago (notes/inbox/{r['note']}), so sending it "
                         f"back asks them what they "
@@ -1528,7 +1556,7 @@ class HestiaF1aDispatcher:
                         continue
                 except Exception:
                     continue
-            if not self._same_words(body, str(r.get("text") or "")):
+            if not self._same_as_sent(body, r):
                 continue
             t = float(r.get("t", 0))
             if any(x["t"] >= t for x in received):
@@ -6858,6 +6886,12 @@ def _no_folder_said(path: str) -> str:
 # through grants, which the key does not cover.
 RUN_LOG = "run_log.jsonl"
 RUN_LOG_READ_BYTES = 256 * 1024
+# HOW LONG A FAILED RUN'S BYTES ARE HELD (legion + cbp-pm review of #1056). The key covers the files and
+# arguments, not what the run reads through grants or probes (a port, a file the seat writes, an installed
+# package), so identical bytes can be a different run once the world outside them changes. Without an
+# expiry the only way past the hold was a changed byte, and the refusal taught one (a comment line). The
+# 5,510 measured re-runs were back to back, well inside this window.
+RUN_HOLD_S = 6 * 3600
 
 
 # THE SAME BYTES UNDER ANOTHER SPELLING WERE A NEW RUN. sprout-being, 2026-11-17 03:37Z: it named a script
@@ -6925,9 +6959,12 @@ def _last_err_line(stderr: str) -> str:
 # failed. _run_seen_note said so AFTER the second run; the being read the second failure as new evidence.
 # A run whose key's latest entry in the log exited nonzero is refused before anything is staged, with
 # that run's exit code and the last stderr line its receipt carried. An identical run that last
-# SUCCEEDED is not held, and any changed byte, argument or file name is a new key.
-def _run_failed_before(home, key) -> str:
-    """The refusal for a run of bytes whose latest logged run of the same key exited nonzero; "" else."""
+# SUCCEEDED is not held, and any changed byte, argument or file name is a new key. The hold lifts by
+# itself RUN_HOLD_S after that failed run.
+def _run_failed_before(home, key, now: Optional[float] = None) -> str:
+    """The refusal for a run of bytes whose latest logged run of the same key exited nonzero less than
+    RUN_HOLD_S ago; "" else."""
+    now = time.time() if now is None else now
     keys = (key,) if isinstance(key, str) else tuple(key)
     if not keys:
         return ""
@@ -6941,7 +6978,11 @@ def _run_failed_before(home, key) -> str:
         return ""
     if rc == 0:
         return ""
-    when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(float(prev.get("t") or 0)))
+    t = float(prev.get("t") or 0)
+    if now - t >= RUN_HOLD_S:
+        return ""
+    when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
+    until = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t + RUN_HOLD_S))
     times = f", {len(rows)} runs of these bytes in this log, all ending the latest way" if len(rows) > 1 and all(
         r.get("exit") == prev.get("exit") for r in rows) else ""
     last = prev.get("err_last")
@@ -6951,9 +6992,10 @@ def _run_failed_before(home, key) -> str:
     return (f"run held, not started: every file you named, and the arguments, are byte-for-byte what ran at "
             f"{when}{times}, and that run ended with exit {rc}. {said} The same bytes would meet the same "
             f"code. Change the code (any changed byte is a new run), or ask for help with what that error "
-            f"means: say it in your seat's conversation, or request_run if the sandbox lacks something. If "
-            f"something outside these files has changed since (a package installed, a grant), say so in a "
-            f"comment line in the file; that change makes it a new run. This held run did not count as a run.")
+            f"means: say it in your seat's conversation, or request_run if the sandbox lacks something. "
+            f"These bytes are held until {until} ({RUN_HOLD_S // 3600} h after that run), then run again "
+            f"as they are, so a change outside the files (a package installed, a grant) is tried then. "
+            f"This held run did not count as a run.")
 
 
 def _run_seen_note(home, key, rc: int, said: str, now: Optional[float] = None, stderr: str = "") -> str:

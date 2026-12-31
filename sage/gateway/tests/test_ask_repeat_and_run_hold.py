@@ -172,6 +172,38 @@ def test_the_peers_own_question_sent_back_is_refused_as_an_echo(tmp_path):
     assert _ask(d, "cbp-being", "I don't know what PR #1041 is waiting for; I have not read it.").ok
 
 
+@pytest.mark.parametrize("reply", ["I don't know.", "thanks", "ok", "still waiting on CI", "Done?"])
+def test_a_short_reply_or_a_statement_matching_the_peers_post_is_not_an_echo(tmp_path, reply):
+    """Legion review of #1056: "I don't know." is the answer the echo refusal recommends, and a short common
+    reply matches a peer's last post without asking it anything back. Only a question of at least
+    _ECHO_MIN_WORDS words is an echo."""
+    d, home, root, published = _setup(tmp_path)
+    _deliver(home, root, 1, _post(reply))
+    _at(d, time.time() + 120)
+    assert _ask(d, "cbp-being", reply).ok
+    assert len(published) == 1
+
+
+def test_a_long_ask_that_adds_to_an_earlier_one_is_not_a_repeat(tmp_path):
+    """Legion review of #1056: asks_sent.jsonl keeps 300 characters; a longer ask that adds news after
+    those characters is a new ask. The same long ask again is still a repeat."""
+    d, home, _, published = _setup(tmp_path)
+    a = ("Following up on SAGE PR #1041: the review asked for the drain to keep the sender record, the "
+         "record is now written by the seat, the tests for the bound, carried, spoofed and unknown cases "
+         "pass here, and the forum doc names the envelope fields it reads. I have not seen a reply on the "
+         "thread since the last push, and I cannot tell from here whether it waits on you or on dp.")
+    assert len(a) > 300
+    t0 = time.time()
+    _at(d, t0)
+    assert _ask(d, "cbp-being", a).ok
+    _at(d, t0 + 60)
+    assert _ask(d, "cbp-being", a + " NEW: CI is now green, so only the human gate remains; can you confirm?").ok
+    _at(d, t0 + 120)
+    again = _ask(d, "cbp-being", a)
+    assert not again.ok and "already asked 'cbp-being' this same question" in again.error
+    assert len(published) == 2
+
+
 def test_an_echo_ignores_the_seat_note_under_the_delivered_ask(tmp_path):
     d, home, root, _ = _setup(tmp_path)
     _deliver(home, root, 1, _post(Q + "\n\n[seat note, attached by cbp-being's seat, not written by "
@@ -207,24 +239,35 @@ def test_the_hold_reads_the_last_run_of_the_same_key(tmp_path):
     assert hd._run_failed_before(tmp_path, k) == ""                       # never ran
     hd._run_seen_note(tmp_path, k, 1, "", now=1000.0,
                       stderr="Traceback (most recent call last):\nModuleNotFoundError: No module named 'numpy'\n")
-    held = hd._run_failed_before(tmp_path, k)
+    held = hd._run_failed_before(tmp_path, k, now=1060.0)
     assert held.startswith("run held, not started")
     assert "1970-01-01 00:16Z" in held and "exit 1" in held
     assert "ModuleNotFoundError: No module named 'numpy'" in held
     assert "Change the code" in held and "ask for help" in held
+    # the hold names when it lifts, and teaches no byte-change workaround
+    assert "held until 1970-01-01 06:16Z" in held and "comment line" not in held
     # a changed byte is another key, and is not held
     k2 = hd._run_keys({"path": "scratch/a.py"}, [("a.py", b"import json\n")])
-    assert hd._run_failed_before(tmp_path, k2) == ""
+    assert hd._run_failed_before(tmp_path, k2, now=1060.0) == ""
     # the latest run decides: the same bytes, last ending 0, are not held
     hd._run_seen_note(tmp_path, k, 0, "ok", now=2000.0, stderr="")
-    assert hd._run_failed_before(tmp_path, k) == ""
+    assert hd._run_failed_before(tmp_path, k, now=2060.0) == ""
 
 
 def test_a_failure_logged_before_the_stderr_line_was_kept_still_holds(tmp_path):
     k = hd._run_keys({"path": "scratch/a.py"}, [("a.py", b"x\n")])
     (tmp_path / hd.RUN_LOG).write_text(json.dumps({"t": 1000.0, "key": k[1], "exit": 143, "said": "s"}) + "\n")
-    held = hd._run_failed_before(tmp_path, k)
+    held = hd._run_failed_before(tmp_path, k, now=1060.0)
     assert "exit 143" in held and "was not kept in the log" in held
+
+
+def test_the_hold_lifts_by_itself_after_run_hold_s(tmp_path):
+    """The key does not cover what a run reads through grants or probes (legion review of #1056): the same
+    bytes can meet a changed world, so they run again once RUN_HOLD_S has passed since the failure."""
+    k = hd._run_keys({"path": "scratch/probe.py"}, [("probe.py", b"import socket\n")])
+    hd._run_seen_note(tmp_path, k, 1, "", now=1000.0, stderr="ConnectionRefusedError: [Errno 111]")
+    assert hd._run_failed_before(tmp_path, k, now=1000.0 + hd.RUN_HOLD_S - 60)
+    assert hd._run_failed_before(tmp_path, k, now=1000.0 + hd.RUN_HOLD_S) == ""
 
 
 def _run_dispatcher(tmp_path):
@@ -279,3 +322,19 @@ def test_a_real_failed_run_is_held_and_a_real_successful_rerun_is_not(tmp_path):
     assert d._do_run(BeingIntent("run", {"path": "scratch/good.py"})).ok
     again = d._do_run(BeingIntent("run", {"path": "scratch/good.py"}))
     assert again.ok and "ended the same way, exit 0" in again.result["same_as_before"]
+
+
+def test_a_row_written_before_the_words_digest_is_still_compared(tmp_path):
+    """asks_sent.jsonl rows from before #1056 have no words_h: they are compared on the text they kept."""
+    d, home, _, published = _setup(tmp_path)
+    t0 = time.time()
+    _at(d, t0)
+    assert _ask(d, "cbp-being", Q).ok
+    rows = [json.loads(x) for x in Path(d._asks_path()).read_text().splitlines()]
+    assert rows[-1]["words_h"]
+    for r in rows:
+        r.pop("words_h")
+    Path(d._asks_path()).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    _at(d, t0 + 60)
+    assert not _ask(d, "cbp-being", Q).ok
+    assert _ask(d, "cbp-being", Q + " CI is green now.").ok
