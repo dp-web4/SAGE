@@ -261,6 +261,10 @@ def pr_read_command(args: dict, ctx: Optional[dict] = None) -> str:
     conversation comments are."""
     import re
     repo = str(args.get("repo") or PR_REPO).strip()
+    # A bare fleet repo name means that dp-web4 repo. cbp-being sent repo "SAGE" 10 times in
+    # 2026-12-27..30 and never read #1041; the owner is fixed, so the seat can supply it.
+    if re.fullmatch(r"[A-Za-z0-9._-]+", repo) and repo != "dp-web4":
+        repo = f"dp-web4/{repo}"
     number = str(args.get("number", "")).strip().lstrip("#")
     if not re.fullmatch(r"dp-web4/[A-Za-z0-9._-]+", repo):
         raise ValueError(f"pr_read 'repo' must be a dp-web4/<name> repo, got {repo!r}")
@@ -320,6 +324,17 @@ _REV = (r"(?:[0-9a-fA-F]{7,40}|HEAD|[A-Za-z][A-Za-z0-9._/-]{0,60})"
 # request_run takes `path`. Pinned by test_no_worktree_refusals_say_what_the_verb_is_for, which
 # checks each named parameter against _TOOL_SCHEMAS. The dispatcher (hestia_dispatch) and the
 # toolset's availability line say the same text, so the being hears one answer however it asks.
+# MERGING IS NOT A VERB HERE (2026-12-31). cbp-being sent pr_sync, pr_amend and pr_open with
+# "Merge PR #1041" / "Merge PR #1025" messages 11 times from 2026-12-27 to 12-31, meaning "merge
+# this pull request into main". Neither PR was its own, and no verb merges into a base branch:
+# pr_sync merges the base INTO a PR's branch. The refusals named only the missing worktree, so the
+# being took the worktree for the blocker and appealed for one (hestia appeal 2fd94dd1, 12-31).
+# The way it can really move a merge is the one it already uses: a pr_review comment on that PR.
+_NO_TOOL_MERGES = (
+    "It never merges a pull request into its base branch (main), and no tool here does that. To "
+    "ask for a pull request to be merged, use pr_review with its repo and number, and say why in "
+    "body.")
+
 NO_WORKTREE_REFUSAL = {
     # #357 correctly avoided promising find before the tool could do it. #390 adds literal
     # per-file find; name its parameter explicitly, without suggesting worktree setup.
@@ -369,15 +384,16 @@ NO_WORKTREE_REFUSAL = {
     "pr_open": (
         "pr_open opens a pull request from commits on your own branch in a code-repository "
         "checkout (a worktree), and this seat has none, so pr_open cannot "
-        "propose files from your home."),
+        "propose files from your home. " + _NO_TOOL_MERGES),
     "pr_amend": (
         "pr_amend revises a pull request you opened, by committing changes from your "
         "code-repository checkout (a worktree) onto its branch, and this seat has none, so "
-        "pr_amend cannot revise your proposal here."),
+        "pr_amend cannot revise your proposal here. " + _NO_TOOL_MERGES),
     "pr_sync": (
         "pr_sync brings a pull request you opened up to date with its base branch, by merging "
-        "inside your code-repository checkout (a worktree), and this seat has none, so pr_sync "
-        "cannot update your proposal here."),
+        "the base into the pull request's own branch inside your code-repository checkout (a "
+        "worktree), and this seat has none, so pr_sync cannot update your proposal here. "
+        + _NO_TOOL_MERGES),
     # #637: cbp-being meant "retire scratch/svd-compress-tests.py", was told only that git_clean
     # had nothing to delete, and then memory_edited the file into one that failed to run; on
     # 11-15 it sent 61 git_clean calls in one phase. retire_note is the verb that closes a file
