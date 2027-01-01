@@ -223,3 +223,142 @@ def test_confirm_without_path_is_refused_so_the_gate_judges_the_write_when_it_la
     # the token is not spent by the refusal: the same call with path lands
     env = _edit(d, path="scratch/t.py", new="loss = model.step(batch) * 0.5", confirm=tok)
     assert env.ok is True, env
+
+
+# -- Nova's HOLD on #1058 at 327ada33: a token only for a diff shown whole, bound to the file's bytes --
+
+LONG = "note = '" + "the long line goes on " * 14 + "end'"      # over EDIT_SHOWN_CHARS
+
+
+def test_a_long_line_diff_is_marked_cut_and_gets_no_token():
+    assert len(LONG) > rf.EDIT_SHOWN_CHARS
+    src = "a = 1\n" + LONG + "\nb = 2\n"
+    d, f = _disp(src)
+    old = LONG.replace("note = ", "note  =  ")
+    new = LONG.replace("end'", "END'")
+    env = _edit(d, path="scratch/t.py", old=old, new=new)
+    assert env.ok is False and "closest text is line 2" in env.error, env.error
+    assert "[CUT:" in env.error and "more characters not shown" in env.error, env.error
+    assert "confirm \"" not in env.error and "applies exactly this diff" not in env.error, env.error
+    assert "no confirm token is given for it" in env.error, env.error
+    assert "start_line 2, end_line 2" in env.error, env.error
+    assert f.read_text() == src
+    assert not (d.memory_root / rf.EDIT_PENDING).exists(), "a cut preview keeps no proposal"
+
+
+def test_a_diff_past_the_line_cap_is_marked_cut_and_gets_no_token():
+    body = "".join(f"    step_{k} = run(k={k})\n" for k in range(rf.EDIT_SHOWN_LINES + 4))
+    src = "def pipeline():\n" + body + "    return 0\n"
+    d, f = _disp(src)
+    old = "def pipeline():\n" + body.replace(" = run", "  =  run")
+    new = "def pipeline():\n" + body.replace("run(", "run_fast(")
+    env = _edit(d, path="scratch/t.py", old=old, new=new)
+    assert env.ok is False and "closest text is lines 1-" in env.error, env.error
+    assert "more lines not shown]" in env.error, env.error
+    assert "confirm \"" not in env.error and "no confirm token is given for it" in env.error, env.error
+    assert "start_line 1, end_line" in env.error, env.error
+    assert f.read_text() == src
+
+
+def test_a_cut_old_on_a_long_line_gets_no_token():
+    src = "a = 1\n" + LONG + "\nb = 2\n"
+    d, f = _disp(src)
+    env = _edit(d, path="scratch/t.py", old="a = 1\n" + LONG[:40], new="a = 1\n" + LONG.replace("end'", "END'"))
+    assert env.ok is False and "stops in the middle of line 2" in env.error, env.error
+    assert "[CUT:" in env.error and "confirm \"" not in env.error, env.error
+    assert "start_line 1, end_line 2" in env.error, env.error
+    assert f.read_text() == src
+
+
+def test_a_copy_whose_diff_is_cut_gets_no_token():
+    src = LONG + "\nx = 1\n" + LONG + "\n"
+    d, f = _disp(src)
+    env = _edit(d, path="scratch/t.py", old=LONG, new=LONG + "  # changed")
+    assert env.ok is False and "appears 2 times" in env.error, env.error
+    assert "confirm \"" not in env.error, env.error
+    assert f.read_text() == src
+
+
+def test_a_byte_only_change_between_offer_and_confirm_makes_the_token_stale():
+    # \r\n for \n: read_text reads both files as the same text, so a digest of the text would pass
+    d, f = _disp()
+    env = _edit(d, path="scratch/t.py", old="loss  = model.step(batch)", new="loss = model.step(batch) * 0.5")
+    tok = _token(env.error)
+    f.write_bytes(SRC.replace("\n", "\r\n").encode())
+    assert f.read_text() == SRC, "the decoded text is the same; only the bytes differ"
+    env = _edit(d, path="scratch/t.py", new="loss = model.step(batch) * 0.5", confirm=tok)
+    assert env.ok is False and "has changed since the token" in env.error, env
+    assert f.read_bytes() == SRC.replace("\n", "\r\n").encode()
+
+
+def test_a_replacement_character_swapped_for_a_bad_byte_makes_the_token_stale():
+    # a literal U+FFFD on disk and an undecodable byte both read as U+FFFD with errors="replace"
+    src = "label = 'x\ufffdy'\nvalue = compute(x)\n"
+    d, f = _disp(src)
+    env = _edit(d, path="scratch/t.py", old="value  =  compute(x)", new="value = compute(y)")
+    tok = _token(env.error)
+    f.write_bytes(src.encode().replace("\ufffd".encode(), b"\xff"))
+    assert f.read_text(errors="replace") == src
+    env = _edit(d, path="scratch/t.py", new="value = compute(y)", confirm=tok)
+    assert env.ok is False and "has changed since the token" in env.error, env
+    assert f.read_bytes() == src.encode().replace("\ufffd".encode(), b"\xff")
+
+
+def test_a_file_that_is_not_clean_utf8_or_has_cr_endings_gets_no_token():
+    for raw in ((SRC.replace("print(loss)", "print('\xff')").encode("latin-1")),
+                SRC.replace("\n", "\r\n").encode()):
+        d, f = _disp()
+        f.write_bytes(raw)
+        env = _edit(d, path="scratch/t.py", old="loss  = model.step(batch)", new="loss = model.step(batch) * 0.5")
+        assert env.ok is False and "closest text is line 3" in env.error, env.error
+        assert "confirm \"" not in env.error and "not exactly the text this diff was computed on" in env.error, env.error
+        assert "start_line 3, end_line 3" in env.error, env.error
+        assert f.read_bytes() == raw
+        assert not (d.memory_root / rf.EDIT_PENDING).exists()
+
+
+def test_the_pending_record_is_removed_once_it_holds_none():
+    d, f = _disp()
+    env = _edit(d, path="scratch/t.py", old="loss  = model.step(batch)", new="loss = model.step(batch) * 0.5")
+    rec = json.loads((d.memory_root / rf.EDIT_PENDING).read_text())[0]
+    assert set(rec) == {"token", "path", "sha_bytes", "start", "end", "repl", "new", "ts"}, rec
+    import hashlib
+    assert rec["sha_bytes"] == hashlib.sha256(SRC.encode()).hexdigest()
+    env = _edit(d, path="scratch/t.py", new="loss = model.step(batch) * 0.5", confirm=_token(env.error))
+    assert env.ok is True, env
+    assert not (d.memory_root / rf.EDIT_PENDING).exists(), "no replacement text outlasts its proposal"
+
+
+def test_the_home_mirror_leaves_the_pending_record_out():
+    # end to end, as scripts/tests/test_mirror_*.sh run it: a throwaway home and private-context with a bare remote
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    if not (shutil.which("rsync") and shutil.which("git") and shutil.which("bash")):
+        pytest.skip("the mirror needs rsync, git and bash")
+    sh = Path(__file__).resolve().parents[3] / "scripts" / "mirror_being_private.sh"
+    t = Path(tempfile.mkdtemp(prefix="mirror-pending-"))
+    inst, pc, remote = t / "instances" / "test-being", t / "private-context", t / "remote.git"
+    (inst / "notes").mkdir(parents=True)
+    (inst / "notes" / "plan.md").write_text("mine\n")
+    (inst / "heartbeats.jsonl").write_text('{"ts": "2026-12-31T00:00:00Z", "n": 1}\n')
+    (inst / rf.EDIT_PENDING).write_text('[{"token": "abc123", "repl": "replacement text"}]')
+    git = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True)   # noqa: E731
+    git("init", "-q", "--bare", str(remote))
+    git("init", "-q", str(pc))
+    git("-C", str(pc), "config", "user.name", "test")
+    git("-C", str(pc), "config", "user.email", "test@example.invalid")
+    git("-C", str(pc), "remote", "add", "origin", str(remote))
+    (pc / "README").write_text("seed\n")
+    git("-C", str(pc), "add", "-A")
+    git("-C", str(pc), "commit", "-q", "-m", "seed")
+    git("-C", str(pc), "push", "-q", "-u", "origin", "HEAD")
+    env = dict(os.environ, SAGE_INSTANCE=str(inst), PRIVATE_CONTEXT=str(pc), SAGE_BEING="test-being",
+               SEAT_ID="test-seat")
+    run = subprocess.run(["bash", str(sh)], env=env, capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout + run.stderr            # the before/after file check agrees
+    m = pc / "beings" / "test-being"
+    assert (m / "notes" / "plan.md").read_text() == "mine\n"
+    assert not (m / rf.EDIT_PENDING).exists(), "the proposals' replacement texts stay in the home"
+    assert (inst / rf.EDIT_PENDING).exists(), "the home is left as it was"
