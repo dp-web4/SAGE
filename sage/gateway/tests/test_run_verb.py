@@ -1830,3 +1830,16 @@ def test_a_data_file_out_of_reach_is_refused_as_data_not_as_path(tmp_path):
     assert "outside anything you can reach" in msg, msg
     assert msg.startswith("run 'data' is outside") and str(away) in msg, msg
     assert "run 'path' is outside" not in msg, msg
+
+
+def test_run_data_folder_is_named_as_a_folder_not_as_missing(tmp_path):
+    """A folder in the home named as `data` gets "is a folder ... there in your home", never
+    "no such file" (2027-01-01: the miss wording was stored as "the folder does not exist").
+    Staging refuses before any sandbox starts, so this needs none."""
+    d, home = _run_dispatcher(tmp_path)
+    (home / "scratch" / "e.py").write_text("print('hi')\n")
+    (home / "notes" / "box").mkdir(parents=True); (home / "notes" / "box" / "a.md").write_text("x\n")
+    for name in ("notes/box", str(home / "notes" / "box")):
+        r = d._do_run(BeingIntent("run", {"path": "scratch/e.py", "data": [name]}))
+        assert r.ok is False and "is a folder, and it is there in your home" in r.error, r.error
+        assert "no such file" not in r.error, r.error
