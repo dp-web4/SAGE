@@ -1364,16 +1364,32 @@ def _short(e: dict, cap: int, near: Optional[Dict[str, List[str]]] = None,
     return pre + _cut(q, qn) + arrow + _cut(a, body - qn) + tail
 
 
-def render(instance, scope_snap=None) -> str:
+def has_measured_fact(instance, entries: List[dict], entry_id: str) -> bool:
+    """Whether `render` would put something measured beside this entry: a seat's note, or a fact about a process
+    number, a scope request, an account or the eyes it names. A short line has no room for any of them."""
+    e = next((x for x in entries if x["id"] == entry_id), None)
+    if e is None:
+        return False
+    text = " ".join(str(e.get(k, "")) for k in ("question", "answer", "evidence"))
+    return bool(seat_notes(instance, [e]) or _pid_entries([e])[0] or _scopes_named(text)
+                or any(_accounts_named(instance, text))
+                or _eyes_named(" ".join(str(e.get(k, "")) for k in ("question", "answer"))) and _eye_fact())
+
+
+def render(instance, scope_snap=None, only: Optional[List[str]] = None) -> str:
     """The beat's block: every settled entry, newest first, within RENDER_CHARS. Empty until there is one.
     `scope_snap` is this beat's hestia read (todo_membot.ScopeSnapshot), for the scope ids entries name.
 
     No entry leaves the block. The newest are shown whole; once the rest would not fit, they are shown as
     id, question and day. Dropping the oldest instead dropped the conclusion settled once and never
-    revisited, which is the one this exists to keep in view (cbp's review of #574)."""
+    revisited, which is the one this exists to keep in view (cbp's review of #574).
+
+    `only` (focus_window): just the entries with these ids, with every note and measured fact that belongs to them."""
     entries, _, err = read(instance)
     if err:
         return f"## What you have settled\n({err})"
+    if only is not None:
+        entries = [e for e in entries if e["id"] in only]
     if not entries:
         return ""
     near = _neighbours(entries)

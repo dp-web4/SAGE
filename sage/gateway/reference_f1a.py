@@ -56,8 +56,14 @@ SEAT_OWNED_NOTES = ("from-dp.md", "from-the-seat.md")
 # scope_rulings.jsonl is how its scope requests were ruled, kept after hestia's list drops them (scope_rulings): the
 # ruler's word, which a being that could edit it could rewrite.
 SEAT_OWNED = ("entrustment.md", "settled_seat_notes.jsonl", "scope_rulings.jsonl")
+# THE FOCUS WINDOW'S OWN FILES (focus_window.py): dp's posture copied so the being can read it whole on beats
+# that don't repeat it, the fleet digest, and the record of what reached the model whole. A being that could write the
+# first would read back its own words as dp's; anything else writing the last would make "supplied whole earlier today"
+# untrue (Nova on #841).
 # output_stream.jsonl (and its one older copy) is the harness's live record of what the model produced (being_stream):
 # what dp and the seat watch the being say as it says it, so it is the harness's to write, not the being's.
+FOCUS_OWNED = tuple(n + end for n in ("standing_posture.md", "fleet_digest.md", ".focus_seen.json")
+                    for end in ("", ".tmp"))
 STREAM_OWNED = ("output_stream.jsonl", "output_stream.jsonl.1")
 # GOVERNANCE RECORDS IN THE HOME (SAGE #544). The being's home also holds the files that say who
 # it is to the society, and no being verb may write them:
@@ -1895,6 +1901,11 @@ class ReferenceF1aDispatcher:
                     f"{p.name} is yours to read and not to edit: the harness writes into it what your "
                     "model calls produce, as they produce it, and others watch it to see you working. "
                     "Nothing was changed")
+            if _home and _named(p, FOCUS_OWNED):
+                raise ValueError(
+                    f"{p.name} is kept by the harness, which rewrites it: it holds what was said or shown to you, "
+                    "so it is yours to read and not to edit. Nothing was changed. Your own words about it belong "
+                    "in your notes or your journal, which are entirely yours")
             if _home and p.name == "scope_rulings.jsonl":
                 raise ValueError(
                     "scope_rulings.jsonl is yours to read and not to edit: it is how your scope "
