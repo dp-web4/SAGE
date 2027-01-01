@@ -421,6 +421,14 @@ def test_pages_lose_nothing():
         assert "".join(got) == text and all(0 < len(p) <= 10 for p in got)
 
 
+def test_a_block_whose_seen_record_fails_is_shown_and_not_remembered():
+    def seen():
+        raise OSError
+    b = fw._block("x", "measured", lambda: "due", lambda: "REAL TEXT", seen=seen)
+    assert b.form == fw.FULL and b.text() == "REAL TEXT"
+    assert b.error == "OSError" and b.record()["error"] == "OSError" and b.seen == {}
+
+
 def test_a_block_that_failed_is_not_remembered():
     def fails():
         raise OSError

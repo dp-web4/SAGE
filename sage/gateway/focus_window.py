@@ -122,8 +122,13 @@ def _block(name: str, slot: str, when: Callable[[], Any], full: Callable[[], str
     if why:
         # What to remember is read BEFORE the text: a file rewritten between the two is then shown again, never
         # remembered unshown. And a block that failed in any way is not remembered: its text may be the failure.
+        # A failure to read what to remember is not a failure to read the text: the text is still shown.
+        remember = {}
         try:
             remember = (seen() or {}) if seen else {}
+        except Exception as e:
+            b.error = type(e).__name__
+        try:
             b.full = (full() or "").strip("\n")
         except Exception as e:
             b.error = type(e).__name__
