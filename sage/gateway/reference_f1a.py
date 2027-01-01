@@ -1689,18 +1689,31 @@ def _rebased(new: str, old: str, cand: str) -> str:
 
 
 def _span_diff(text: str, start: int, end: int, repl: str, cap: int = EDIT_SHOWN_LINES) -> tuple:
-    """(s0, s1, shown, whole): the file lines a replacement of text[start:end] by repl touches, those
+    """(s0, s1, shown, whole): the file lines a replacement of text[start:end] by repl changes, those
     lines as they are and as they would be, numbered as memory_read numbers them, and whether `shown`
-    holds every character of both sides. Where it does not, it says [CUT] at each place it was cut."""
-    ls = text.rfind("\n", 0, start) + 1
-    tail = max(start, end - 1) if end > start else start
-    le = text.find("\n", tail)
-    le = len(text) if le == -1 else le
+    holds every character of both sides. Where it does not, it says [CUT] at each place it was cut.
+
+    Both sides are cut from the real before and after texts, at the same whole-line boundaries: what is
+    outside them is the same whole lines in both, so a line joined to its neighbour is always inside."""
+    done = text[:start] + repl + text[end:]
+    ls = text.rfind("\n", 0, start) + 1       # text[:ls] is whole lines, and the same in both
+    # The lines after the span are untouched only if one starts at `end` in BOTH texts. A replacement that
+    # drops the span's last newline joins the next line to it (Nova on #1058), so that line is shown too.
+    at = start + len(repl)
+    le = end
+    if end == start or text[end - 1] != "\n" or (at and done[at - 1] != "\n"):
+        nl = text.find("\n", end)
+        le = len(text) if nl == -1 else nl + 1
+    old_part, new_part = text[ls:le], done[ls:at + le - end]
     s0 = text.count("\n", 0, ls) + 1
-    before = text[ls:le].split("\n")
-    after = (text[ls:start] + repl + text[end:le]).split("\n")
-    if after and after[-1] == "" and len(after) > 1 and end > le:
-        after.pop()
+
+    def rows_of(part):
+        rows = part.split("\n")
+        return rows[:-1] if rows[-1] == "" else rows
+    before, after = rows_of(old_part), rows_of(new_part)
+    # a part with no newline at its end is at the end of the file: said when the edit adds or drops it
+    bare_old, bare_new = (bool(x) and not x.endswith("\n") for x in (old_part, new_part))
+    no_nl = "(no newline at the end of the file)"
 
     whole = True
 
@@ -1716,9 +1729,13 @@ def _span_diff(text: str, start: int, end: int, repl: str, cap: int = EDIT_SHOWN
             whole = False
             out.append(f"  {mark} [CUT: {len(rows) - cap} more lines not shown]")
         return out
-    body = show(before, "-") + (show(after, "+") if (text[ls:start] + repl + text[end:le]) else
-                                ["  + (the lines are deleted)"])
-    return s0, s0 + len(before) - 1, "\n".join(body), whole
+    body = show(before, "-")
+    if bare_old and not bare_new:
+        body.append(f"  - {no_nl}")
+    body += show(after, "+") if after else ["  + (the lines are deleted)"]
+    if bare_new and not bare_old:
+        body.append(f"  + {no_nl}")
+    return s0, max(s0, s0 + len(before) - 1), "\n".join(body), whole
 
 
 def _line_route(s0: int, s1: int) -> str:
@@ -3105,13 +3122,13 @@ class ReferenceF1aDispatcher:
                 # THE WHOLE LINE AS A CONFIRMABLE DIFF: new in place of old and the rest of its last
                 # line, which is what a cut copy or a whole-line new meant (diagnostic 2026-12-30).
                 begin = text.index(old)
-                sha, why = self._bound_bytes(path, text)
+                sha, why_bytes = self._bound_bytes(path, text)
                 tok, shown, s0, s1, cut = self._offer(path, sha, text, begin, end + len(rest),
                                                       new.rstrip("\n"), new)
                 offer = (f" If you meant to replace through the end of line {at}, this is that edit:"
                          f"\n{shown}\n" + (f"Send the same memory_edit again with confirm \"{tok}\" "
                                            f"added to apply exactly it." if tok else
-                                           _no_token(cut, why, s0, s1)))
+                                           _no_token(cut, why_bytes, s0, s1)))
                 return ResultEnvelope(ok=False, error=(
                     f"your old text stops in the middle of line {at} of '{path}', so nothing "
                     f"was changed. {why}. To replace the whole line, include all of it in old, "

@@ -317,6 +317,108 @@ def test_a_file_that_is_not_clean_utf8_or_has_cr_endings_gets_no_token():
         assert not (d.memory_root / rf.EDIT_PENDING).exists()
 
 
+# -- Nova's HOLD on #1058 at 1944ddaa: the preview is the real splice, joined lines included --
+
+def _copies(msg):
+    import re
+    return re.findall(r'copy on line \d+ \(confirm "([0-9a-f]{6})"\):\n((?:  [-+] .*\n)+)', msg)
+
+
+def test_a_copy_that_drops_its_newline_shows_the_line_it_joins():
+    src = "old line\nnext line\nold line\nother line\n"
+    d, f = _disp(src, "n.md")
+    env = _edit(d, path="scratch/n.md", old="old line\n", new="new line")
+    got = _copies(env.error)
+    assert [g[1] for g in got] == [
+        "  - 1| old line\n  - 2| next line\n  + 1| new linenext line\n",
+        "  - 3| old line\n  - 4| other line\n  + 3| new lineother line\n"], env.error
+    env = _edit(d, path="scratch/n.md", new="new line", confirm=got[0][0])
+    assert env.ok is True and "lines 1-2" in env.result, env
+    assert f.read_text() == "new linenext line\nold line\nother line\n"
+
+
+def test_a_copy_that_keeps_its_newline_shows_only_its_line():
+    src = "old line\nnext line\nold line\nother line\n"
+    d, f = _disp(src, "n.md")
+    env = _edit(d, path="scratch/n.md", old="old line\n", new="new line\n")
+    got = _copies(env.error)
+    assert [g[1] for g in got] == ["  - 1| old line\n  + 1| new line\n",
+                                   "  - 3| old line\n  + 3| new line\n"], env.error
+    env = _edit(d, path="scratch/n.md", new="new line\n", confirm=got[1][0])
+    assert env.ok is True, env
+    assert f.read_text() == "old line\nnext line\nnew line\nother line\n"
+
+
+def test_a_copy_that_drops_the_newline_before_it_shows_the_line_it_joins():
+    d, f = _disp("a\nold\nb\nold\nc\n", "n.md")
+    env = _edit(d, path="scratch/n.md", old="\nold", new="new")
+    assert [g[1] for g in _copies(env.error)] == [
+        "  - 1| a\n  - 2| old\n  + 1| anew\n", "  - 3| b\n  - 4| old\n  + 3| bnew\n"], env.error
+
+
+def test_a_long_joined_line_is_cut_and_gets_no_token():
+    d, f = _disp("old line\n" + LONG + "\nold line\nshort\n", "n.md")
+    env = _edit(d, path="scratch/n.md", old="old line\n", new="new line")
+    assert "copy on line 1 (no token: the preview is cut)" in env.error, env.error
+    assert len(_copies(env.error)) == 1, env.error
+
+
+def test_a_newline_dropped_or_added_at_the_end_of_the_file_is_said():
+    bare = "(no newline at the end of the file)"
+    d, f = _disp("old line\nmid\nold line\n", "n.md")
+    env = _edit(d, path="scratch/n.md", old="old line\n", new="new line")
+    assert _copies(env.error)[1][1] == f"  - 3| old line\n  + 3| new line\n  + {bare}\n", env.error
+    # a close match on a last line with no newline, new bringing one
+    d, f = _disp("a = 1\nvalue = compute(x)")
+    env = _edit(d, path="scratch/t.py", old="value  =  compute(x)", new="value = compute(y)\n")
+    assert f"  - 2| value = compute(x)\n  - {bare}\n  + 2| value = compute(y)\n" in env.error, env.error
+    env = _edit(d, path="scratch/t.py", new="value = compute(y)\n", confirm=_token(env.error))
+    assert env.ok is True and f.read_text() == "a = 1\nvalue = compute(y)\n", env
+
+
+def test_a_cut_old_keeps_its_reason_and_shows_a_blank_line_as_one():
+    d, f = _disp()
+    old = "    for batch in data:\n        loss = model.st"
+    env = _edit(d, path="scratch/t.py", old=old, new="\n")
+    assert "The rest of that line, 'ep(batch)', would have been left in place" in env.error, env.error
+    # new is a bare newline: the lines become one blank line, they are not deleted
+    assert "  + 2| \n" in env.error and "(the lines are deleted)" not in env.error, env.error
+    env = _edit(d, path="scratch/t.py", new="\n", confirm=_token(env.error))
+    assert env.ok is True, env
+    assert f.read_text() == SRC.replace("    for batch in data:\n        loss = model.step(batch)\n", "\n")
+
+
+def test_every_preview_rebuilds_the_file_the_splice_makes():
+    # every span of every text, with and without newlines at each edge: the preview alone, put back into the
+    # file at the lines it names, gives exactly what the edit writes
+    import re
+    bare = "(no newline at the end of the file)"
+    n = 0
+    for text in ("a\nb\nc\n", "a\nb\nc", "a\n\nb\n", "\n\na", "ab\ncd\n", "\n", "a"):
+        for start in range(len(text)):
+            for end in range(start + 1, len(text) + 1):
+                for repl in ("", "X", "X\n", "\nX", "\n", "X\nY", "\n\n", "X\n\n"):
+                    want = text[:start] + repl + text[end:]
+                    s0, s1, shown, whole = rf._span_diff(text, start, end, repl)
+                    case = (text, start, end, repl, shown)
+                    assert whole, case
+                    side = {m: re.findall(rf"^  \{m} \d+\| (.*)$", shown, re.M) for m in "-+"}
+                    lines = text.split("\n")
+                    ended = lines[-1] == ""
+                    lines = lines[:-1] if ended else lines
+                    assert lines[s0 - 1:s1] == side["-"], case
+                    after = lines[:s0 - 1] + side["+"] + lines[s1:]
+                    if s1 == len(lines):    # the preview reaches the end of the file
+                        if f"  + {bare}" in shown:
+                            ended = False
+                        elif f"  - {bare}" in shown:
+                            ended = True
+                    built = "\n".join(after) + ("\n" if ended and after else "")
+                    assert built == want, case
+                    n += 1
+    assert n > 500
+
+
 def test_the_pending_record_is_removed_once_it_holds_none():
     d, f = _disp()
     env = _edit(d, path="scratch/t.py", old="loss  = model.step(batch)", new="loss = model.step(batch) * 0.5")
