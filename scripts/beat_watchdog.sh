@@ -87,6 +87,7 @@ OLLAMA="${OLLAMA_URL:-http://localhost:11434}"
 OLLAMA_UNIT="${OLLAMA_UNIT:-ollama.service}"
 PY="${SAGE_PY:-python3}"
 mute_fault=0
+gate_fault=0   # a gate-down streak: not this script's to repair, but a fault all the same
 
 # ONE BUDGET FOR THE WHOLE RUN (Nova, HOLD on #962). The unit is a oneshot with a start timeout, and the
 # repair it exists for comes LAST: probe, restart, wait, probe again. With a 120 s probe inside a 120 s unit,
@@ -170,19 +171,31 @@ else
             say "MUTE: the model does not answer (probe '${code}')"
             repair "${alarm}; probe ${code}" probe
         fi
-    elif [ "$hrc" -ne 0 ] && [ "$hrc" -ne 3 ]; then
+    elif [ "$hrc" -eq 3 ] && printf '%s' "$health" | grep -q '^ALARM: [0-9]* gate_down'; then
+        # GATE DOWN (SAGE #1057): the being's acts were refused because the gate could not judge them.
+        # The model is fine, so a restart here would only cost the being its warm model: say it, notify, and
+        # fault. Until #1057's follow-up this rc-3 answer fell through both branches and the run exited 0.
+        alarm="$(printf '%s' "$health" | grep '^ALARM')"
+        say "GATE: ${alarm}"
+        say "GATE: the gate could not judge the being's acts; restarting the model will not help. The gate (hestia) must come back: an operator's to fix"
+        gate_fault=1
+        command -v notify-send >/dev/null && notify-send -u critical "$(basename "$INSTANCE") gate is DOWN" "$alarm" 2>/dev/null
+    elif [ "$hrc" -eq 3 ]; then
+        # stuck / looped: the being's own conduct, not the machine's. Shown, not repaired, not a fault here.
+        say "HEALTH: $(printf '%s' "$health" | grep '^ALARM') (not the watchdog's to repair)"
+    elif [ "$hrc" -ne 0 ]; then
         say "MUTE: could not read beat health (rc ${hrc}): $(printf '%s' "$health" | tail -1)"
     fi
 fi
 
 if [ "$running" = "active" ] || [ "$running" = "activating" ]; then
     say "OK: a beat is running now (quiet ${quiet}s; the being is working)"
-    exit $(( mute_fault ? 3 : 0 ))
+    exit $(( mute_fault || gate_fault ? 3 : 0 ))
 fi
 if [ "$quiet" -lt "$limit" ]; then
     say "OK: quiet ${quiet}s, under the ${limit}s limit; next wake: ${next:-unknown}"
     # A mute repair is a fault even when the wake schedule is fine: exiting 0 would make it a diary.
-    exit $(( mute_fault ? 3 : 0 ))
+    exit $(( mute_fault || gate_fault ? 3 : 0 ))
 fi
 
 # Silent too long. Say everything an operator needs before doing anything about it.

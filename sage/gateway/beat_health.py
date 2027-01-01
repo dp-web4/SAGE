@@ -281,13 +281,29 @@ def summary(beats: list[dict]) -> dict:
     rows = [classify(b) for b in beats]
     classes = [r["cls"] for r in rows]
     head, run = streak(classes)
+    # ONE alarm is reported, and the watchdog acts on which one it is, so the order is the repair order:
+    #   1. mute      -- the model is not answering; the watchdog can repair it (probe, restart).
+    #   2. gate_down -- the gate cannot judge; an operator's to fix, and a model restart would only cost
+    #                   the being its warm model.
+    #   3. stuck / looped -- the being's conduct, said and not repaired.
+    # Until 2026-12-31 the class streak was checked first, so a gate outage in which every beat tried
+    # three or more acts (all refused "gate core down") read as `N stuck beat(s)`: the watchdog printed
+    # HEALTH and exited 0 through the whole outage (PR #1059 review). A gate-down beat's class is
+    # whatever the refusals make it -- stuck is the COMMON shape, not an edge case.
+    def _say(n: int, what: str) -> str:
+        return f"{n} {what} beat(s) in a row, newest {rows[-1]['ts']}"
+
     alarm = None
-    if head in ALARM_STREAK and run >= ALARM_STREAK[head]:
-        alarm = f"{run} {head} beat(s) in a row, newest {rows[-1]['ts']}"
-    for flag in sorted(FLAG_ALARMS):
-        n = flag_streak(rows, flag)
-        if alarm is None and n >= ALARM_STREAK[flag]:
-            alarm = f"{n} {flag} beat(s) in a row, newest {rows[-1]['ts']}"
+    if head == "mute" and run >= ALARM_STREAK["mute"]:
+        alarm = _say(run, "mute")
+    if alarm is None:
+        for flag in sorted(FLAG_ALARMS):
+            n = flag_streak(rows, flag)
+            if n >= ALARM_STREAK[flag]:
+                alarm = _say(n, flag)
+                break
+    if alarm is None and head in ALARM_STREAK and run >= ALARM_STREAK[head]:
+        alarm = _say(run, head)
     return {
         "beats": len(rows),
         "counts": dict(Counter(classes)),
