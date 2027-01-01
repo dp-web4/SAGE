@@ -1571,12 +1571,172 @@ class HestiaF1aDispatcher:
 
     def _record_ask(self, to: str, via: str, text: str, queued_id: Any) -> None:
         row = {"t": self._now(), "peer": self._peer_key(to), "to": to, "via": via,
-               "text": (text or "")[:300], "queued_id": queued_id}
+               "text": (text or "")[:self._ASK_KEPT], "words_h": self._words_digest(text),
+               "queued_id": queued_id}
         try:
             with open(self._asks_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
             pass  # the record is a courtesy to the being; a failed write must not fail the send
+
+    # -- asks: the SAME question again, or the peer's own question back ------------
+    # The count above limits how many, not whether they are the same. Measured 2026-12 (tracker
+    # topics/6-research/2026-12-30-being-vitality-diagnostic.md, section 1): of 171 hub asks, 102 went to
+    # another being and none was answered; asking without answers turned into 26 repeats and 13 echoes.
+    # nomad-being sent cbp-being 20 asks, 16 of them repeats ("What is SAGE PR #1041 waiting for?") and 9
+    # cbp-being's own question sent back. Each passed the cap because the window freed between them. So a
+    # peer_ask whose words match one this being already sent the same peer, inside ASK_REPEAT_S and with
+    # nothing from that peer in its inbox since, is refused and told when the first went (it WAS delivered);
+    # and an ask that is word for word what that peer just asked this being is refused as an echo.
+    # Both read the stores that already exist: asks_sent.jsonl for what was sent, the courier's envelopes in
+    # notes/inbox/ plus the drain's seat-owned sender record for what arrived. No new store.
+    ASK_REPEAT_S = 72 * 3600
+    _ASK_KEPT = 300               # characters of an ask _record_ask keeps in asks_sent.jsonl
+    # AN ECHO IS A QUESTION, AND A SPECIFIC ONE (legion review of #1056). "I don't know.", "thanks", "ok"
+    # or "still waiting on CI" match a peer's last post word for word without asking anything back, and
+    # the first is the answer the echo refusal recommends. Only a post with a "?" and at least this many
+    # words can be echoed; the PR #1041 loop ("What is SAGE PR #1041 waiting for?") meets both.
+    _ECHO_MIN_WORDS = 4
+    _SEAT_NOTE_MARK = "[seat note, attached by"
+
+    @staticmethod
+    def _ago(secs: float) -> str:
+        mins = max(0, int(secs // 60))
+        return f"{mins // 60} h {mins % 60} min" if mins >= 60 else f"{mins} min"
+
+    @staticmethod
+    def _ask_words(text: str) -> str:
+        """An ask's words for comparison: lowercase, every run of punctuation or whitespace one space.
+        The seat's provenance note under a delivered ask is not the sender's words and is cut off."""
+        t = str(text or "").split(HestiaF1aDispatcher._SEAT_NOTE_MARK, 1)[0]
+        return re.sub(r"[\W_]+", " ", t.lower()).strip()
+
+    @classmethod
+    def _same_words(cls, body: str, other: str) -> bool:
+        """Whether `body` says, word for word, what `other` says. Both whole: a received post, or a sent
+        ask kept in full."""
+        na, nb = cls._ask_words(body), cls._ask_words(other)
+        return bool(na) and na == nb
+
+    @classmethod
+    def _words_digest(cls, text: str) -> str:
+        return hashlib.sha256(cls._ask_words(text).encode()).hexdigest()[:16]
+
+    @classmethod
+    def _same_as_sent(cls, body: str, row: Dict[str, Any]) -> bool:
+        """Whether `body` says what a row of asks_sent.jsonl said. The row keeps _ASK_KEPT characters of
+        text, and since #1056 a digest of ALL its words: a longer ask that adds to an earlier one after
+        those characters is a new ask (legion review of #1056: a 250-character prefix match refused "the
+        same, plus: CI is now green"; cutting the new ask at 300 too would refuse it the same way). A row
+        written before the digest is compared on the kept text, and when that text was clipped, on the
+        new ask's first _ASK_KEPT characters: older rows can still refuse an extended ask, for 72 h."""
+        if not cls._ask_words(body):
+            return False
+        h = row.get("words_h")
+        if h:
+            return h == cls._words_digest(body)
+        text = str(row.get("text") or "")
+        return cls._same_words(body[:cls._ASK_KEPT] if len(text) >= cls._ASK_KEPT else body, text)
+
+    @classmethod
+    def _echoable(cls, words: str) -> bool:
+        """A received post that sending back would echo: a question, specific enough to be one."""
+        t = str(words or "").split(cls._SEAT_NOTE_MARK, 1)[0]
+        return "?" in t and len(cls._ask_words(t).split()) >= cls._ECHO_MIN_WORDS
+
+    def _received_from(self, to: str, since: float) -> List[Dict[str, Any]]:
+        """Envelopes the courier delivered into this home since `since` whose hub-authenticated sender is
+        `to` (or the seat that carries `to`'s mail), oldest first: [{"t", "note", "words"}]. Only envelopes
+        the drain recorded a sender for count, so a note the being wrote itself is not an answer. `words`
+        is the delivered post's body ("" when the courier could not copy it)."""
+        import calendar
+        try:
+            from sage.gateway.being_inbox_drain import DELIVERED_HEADING, authenticated_sender
+            from sage.gateway.heartbeat import _ask_sender, _bound_to, _roster_name_for
+        except Exception:
+            return []
+        inbox = Path(self.memory_root or "") / "notes" / "inbox"
+        base = self._peer_key(to)
+        out = []
+        try:
+            names = sorted(p.name for p in inbox.iterdir() if p.suffix == ".md")
+        except OSError:
+            return []
+        for name in names:
+            try:   # persist_notice names an envelope by its UTC delivery time: %Y%m%d-%H%M%S-...
+                t = float(calendar.timegm(time.strptime(name[:15], "%Y%m%d-%H%M%S")))
+            except (ValueError, OverflowError):
+                continue
+            if t < since:
+                continue
+            authed_id = authenticated_sender(self.memory_root, name)
+            if not authed_id:
+                continue
+            sender = _ask_sender(self.memory_root, name) or _roster_name_for(authed_id)
+            if not sender or not _bound_to(base, sender):
+                continue
+            words = ""
+            try:
+                text = (inbox / name).read_text(encoding="utf-8", errors="replace")
+                if DELIVERED_HEADING in text:
+                    part = text.split(DELIVERED_HEADING, 1)[1]
+                    if part.count("~~~~") >= 2:
+                        words = part.split("~~~~\n", 1)[1].rsplit("\n~~~~", 1)[0]
+                        if words.startswith("---\n") and "\n---" in words[4:]:
+                            words = words[4:].split("\n---", 1)[1]
+            except OSError:
+                pass
+            out.append({"t": t, "note": name, "words": words.strip()})
+        return out
+
+    def _ask_repeat(self, to: str, body: str) -> Optional[str]:
+        """The refusal when `body` repeats an unanswered ask to `to`, or echoes `to`'s own ask; else None.
+        Checked before anything is published, like the cap, so a refused ask leaves nothing behind."""
+        now = self._now()
+        since = now - self.ASK_REPEAT_S
+        received = self._received_from(to, since)
+        # 1. THE PEER'S OWN QUESTION, SENT BACK (the PR #1041 loop: cbp-being asked, nomad-being asked it back)
+        for r in reversed(received):
+            if r["words"] and self._echoable(r["words"]) and self._same_words(body, r["words"]):
+                return (f"not sent: these are the words {to!r} sent you. {to!r} asked you this same "
+                        f"question {self._ago(now - r['t'])} ago (notes/inbox/{r['note']}), so sending it "
+                        f"back asks them what they "
+                        f"asked you. If you know the answer, answer it: peer_ask {to!r} with what you know. "
+                        f"If you don't know, say that plainly; \"I don't know\" is an answer. This did not "
+                        f"count against any limit.")
+        # 2. THE SAME QUESTION AGAIN, STILL WAITING
+        key = self._peer_key(to)
+        try:
+            resolved = self._peer_key(self.resolve_peer(to))
+        except Exception:
+            resolved = key
+        for r in reversed(self.recent_asks(window_s=self.ASK_REPEAT_S)):
+            if r.get("via") != "peer_ask":
+                continue
+            peer = str(r.get("peer") or "")
+            if peer != key:
+                try:
+                    if self._peer_key(self.resolve_peer(str(r.get("to") or peer))) != resolved:
+                        continue
+                except Exception:
+                    continue
+            if not self._same_as_sent(body, r):
+                continue
+            t = float(r.get("t", 0))
+            if any(x["t"] >= t for x in received):
+                return None   # something came back from that peer since: asking again is a new turn
+            when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
+            frees = max(1, int((t + self.ASK_REPEAT_S - now) // 3600) + 1)
+            qid = r.get("queued_id")
+            sent = f" (notice {qid})" if qid not in (None, "") else ""
+            return (f"not sent: you already asked {to!r} this same question at {when}, {self._ago(now - t)} ago"
+                    f"{sent}. That ask was delivered and is still waiting: nothing from {to!r} has reached "
+                    f"your inbox (notes/inbox/) since. Sending the same words again reaches the same peer "
+                    f"and cannot make an answer arrive sooner. You can ask something different, check it "
+                    f"yourself this beat (recall, memory_read), or wait for their reply. This did not count "
+                    f"against any limit; the same words to {to!r} are allowed again in about {frees} h, or "
+                    f"as soon as they send you anything.")
+        return None
 
     # -- mesh: THE primitive -------------------------------------------------
     def _do_mesh(self, intent: BeingIntent, _count: bool = True) -> ResultEnvelope:
@@ -1664,6 +1824,9 @@ class HestiaF1aDispatcher:
             # question was written to the forum and THEN refused by the mesh step: "sprout-being-asks-room"
             # sat in the fleet forum for an ask that went nowhere.
             return ResultEnvelope(ok=False, error=unknown)
+        repeat = self._ask_repeat(to, body)
+        if repeat:
+            return ResultEnvelope(ok=False, error=repeat)
         limited = self._ask_limit(to)
         if limited:
             return ResultEnvelope(ok=False, error=limited)
@@ -4424,6 +4587,14 @@ class HestiaF1aDispatcher:
                 os.close(fd)
             staged.append((os.path.basename(n), b"".join(chunks)))
 
+        # held BEFORE the stage or its lock exists: a held run leaves nothing to clean up
+        run_key = _run_keys(intent.args, staged)
+        try:
+            held = _run_failed_before(self.memory_root, run_key)
+        except Exception:
+            held = ""
+        if held:
+            return ResultEnvelope(ok=False, error=held)
         stage = run_stage_dir(getattr(self, "member", "") or "", names)
         # ONE LIFECYCLE PER STAGE, HELD BY A LOCK (Nova, re-review of #470). The stage is keyed
         # by process and file NAMES, so two overlapping runs of the same names in one process
@@ -4446,7 +4617,7 @@ class HestiaF1aDispatcher:
         try:
             return self._run_staged(stage, staged, cmd, budget, bound_by,
                                     grant_mounts=run_grant_mounts(ctx),
-                                    run_key=_run_keys(intent.args, staged))
+                                    run_key=run_key)
         finally:
             _release_stage_lock(lock_path, lock_fd)
 
@@ -4634,7 +4805,7 @@ class HestiaF1aDispatcher:
                         f"stopped after {RUN_SCAN_MAX_ENTRIES} entries; later changes are not listed")
         if run_key:
             try:
-                same = _run_seen_note(self.memory_root, run_key, rc, f"{out}\n{errtxt}")
+                same = _run_seen_note(self.memory_root, run_key, rc, f"{out}\n{errtxt}", stderr=errtxt)
             except Exception:
                 same = ""
             if same:
@@ -7021,6 +7192,12 @@ def _no_folder_said(path: str) -> str:
 # through grants, which the key does not cover.
 RUN_LOG = "run_log.jsonl"
 RUN_LOG_READ_BYTES = 256 * 1024
+# HOW LONG A FAILED RUN'S BYTES ARE HELD (legion + cbp-pm review of #1056). The key covers the files and
+# arguments, not what the run reads through grants or probes (a port, a file the seat writes, an installed
+# package), so identical bytes can be a different run once the world outside them changes. Without an
+# expiry the only way past the hold was a changed byte, and the refusal taught one (a comment line). The
+# 5,510 measured re-runs were back to back, well inside this window.
+RUN_HOLD_S = 6 * 3600
 
 
 # THE SAME BYTES UNDER ANOTHER SPELLING WERE A NEW RUN. sprout-being, 2026-11-17 03:37Z: it named a script
@@ -7049,33 +7226,99 @@ def _run_keys(args: dict, staged: list) -> tuple:
     return (_run_key(args, staged), h.hexdigest())
 
 
-def _run_seen_note(home, key, rc: int, said: str, now: Optional[float] = None) -> str:
+def _run_log_matches(home, keys: tuple) -> list:
+    """Every row of the home's run log, inside the window it is read in (RUN_LOG_READ_BYTES of its
+    tail), whose key is one of `keys`, oldest first. [] when there is no log."""
+    out = []
+    try:
+        with open(Path(home) / RUN_LOG, "rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(0, size - RUN_LOG_READ_BYTES))
+            tail = fh.read().decode(errors="replace").splitlines()
+    except OSError:
+        return out
+    for line in tail[1:] if size > RUN_LOG_READ_BYTES else tail:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("key") in keys:
+            out.append(r)
+    return out
+
+
+RUN_ERR_LINE_MAX = 240
+
+
+def _last_err_line(stderr: str) -> str:
+    """The last nonblank line of a run's stderr, clipped: what the receipt ended on."""
+    for line in reversed(str(stderr or "").splitlines()):
+        if line.strip():
+            line = line.strip()
+            return line if len(line) <= RUN_ERR_LINE_MAX else line[:RUN_ERR_LINE_MAX] + "…"
+    return ""
+
+
+# THE SAME BYTES THAT ALREADY FAILED ARE HELD, NOT RUN AGAIN. Measured 2026-12 (tracker
+# topics/6-research/2026-12-30-being-vitality-diagnostic.md, section 3): 12,099 of 14,798 runs exited
+# nonzero (82%), and 5,510 of those failures (46%) were re-runs of exactly the bytes that had already
+# failed. _run_seen_note said so AFTER the second run; the being read the second failure as new evidence.
+# A run whose key's latest entry in the log exited nonzero is refused before anything is staged, with
+# that run's exit code and the last stderr line its receipt carried. An identical run that last
+# SUCCEEDED is not held, and any changed byte, argument or file name is a new key. The hold lifts by
+# itself RUN_HOLD_S after that failed run.
+def _run_failed_before(home, key, now: Optional[float] = None) -> str:
+    """The refusal for a run of bytes whose latest logged run of the same key exited nonzero less than
+    RUN_HOLD_S ago; "" else."""
+    now = time.time() if now is None else now
+    keys = (key,) if isinstance(key, str) else tuple(key)
+    if not keys:
+        return ""
+    rows = _run_log_matches(home, keys)
+    if not rows:
+        return ""
+    prev = rows[-1]
+    try:
+        rc = int(prev.get("exit"))
+    except (TypeError, ValueError):
+        return ""
+    if rc == 0:
+        return ""
+    t = float(prev.get("t") or 0)
+    if now - t >= RUN_HOLD_S:
+        return ""
+    when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
+    until = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t + RUN_HOLD_S))
+    times = f", {len(rows)} runs of these bytes in this log, all ending the latest way" if len(rows) > 1 and all(
+        r.get("exit") == prev.get("exit") for r in rows) else ""
+    last = prev.get("err_last")
+    said = (f"Its stderr ended: \"{last}\"." if last else
+            "Its stderr was empty." if last == "" else
+            "Its last stderr line was not kept in the log (that run predates this record).")
+    return (f"run held, not started: every file you named, and the arguments, are byte-for-byte what ran at "
+            f"{when}{times}, and that run ended with exit {rc}. {said} The same bytes would meet the same "
+            f"code. Change the code (any changed byte is a new run), or ask for help with what that error "
+            f"means: say it in your seat's conversation, or request_run if the sandbox lacks something. "
+            f"These bytes are held until {until} ({RUN_HOLD_S // 3600} h after that run), then run again "
+            f"as they are, so a change outside the files (a package installed, a grant) is tried then. "
+            f"This held run did not count as a run.")
+
+
+def _run_seen_note(home, key, rc: int, said: str, now: Optional[float] = None, stderr: str = "") -> str:
     """Look the key up in the home's run log, append this run, and say what an earlier run of the same
     bytes did. Empty when these bytes never ran before. `key` may be a tuple: any of them matches, and
-    the first is the one logged."""
+    the first is the one logged. `stderr` is kept as its last line, for _run_failed_before."""
     keys = (key,) if isinstance(key, str) else tuple(key)
     key = keys[0]
     now = time.time() if now is None else now
     p = Path(home) / RUN_LOG
     said_h = hashlib.sha256(said.encode(errors="replace")).hexdigest()[:16]
-    prev, runs = None, 0
-    try:
-        with open(p, "rb") as fh:
-            size = fh.seek(0, 2)
-            fh.seek(max(0, size - RUN_LOG_READ_BYTES))
-            tail = fh.read().decode(errors="replace").splitlines()
-        for line in tail[1:] if size > RUN_LOG_READ_BYTES else tail:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if r.get("key") in keys:
-                prev, runs = r, runs + 1
-    except OSError:
-        pass
+    rows = _run_log_matches(home, keys)
+    prev, runs = (rows[-1] if rows else None), len(rows)
     try:
         with open(p, "a") as fh:
-            fh.write(json.dumps({"t": round(now, 1), "key": key, "exit": rc, "said": said_h}) + "\n")
+            fh.write(json.dumps({"t": round(now, 1), "key": key, "exit": rc, "said": said_h,
+                                 "err_last": _last_err_line(stderr)}, ensure_ascii=False) + "\n")
     except OSError:
         pass
     if not prev:
