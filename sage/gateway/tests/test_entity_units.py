@@ -221,7 +221,7 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
         assert f"would remove  {running}" not in offered and current not in offered and previous not in offered
         assert "abcdefabcdef" not in offered and "membot" not in offered
         assert (root / oldest).is_dir() and "dry run: nothing changed" in dry.stdout
-        r = _deploy(repo, root, "--prune", "--apply")
+        r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
         assert r.returncode == 0, r.stderr
         assert not (root / oldest).exists() and not (root / "0123456789ab.partial").exists()
         assert (root / running).is_dir() and (root / current).is_dir() and (root / previous).is_dir()
@@ -229,11 +229,11 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
     finally:
         user.kill()
         user.wait()
-    gone = _deploy(repo, root, "--prune", "--apply")                       # once nothing runs from it, it goes
+    gone = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")                       # once nothing runs from it, it goes
     assert gone.returncode == 0 and f"removed   {running}" in gone.stdout
     assert _deploy(repo, root, "--rollback").returncode == 0               # previous is still there to go back to
     assert os.readlink(root / "current") == previous and _deploy(repo, root, "--verify").returncode == 0
-    again = _deploy(repo, root, "--prune", "--apply")
+    again = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
     assert again.returncode == 0 and "nothing to prune" in again.stdout
     assert _deploy(repo, root, "--prune", "--verify").returncode == 2      # prune goes alone or with --apply
 
@@ -273,15 +273,49 @@ def test_a_process_started_before_the_last_switch_stops_the_prune_even_holding_n
         dry = _deploy(repo, root, "--prune")
         assert dry.returncode == 0, dry.stderr
         assert f"pid {proc.pid} (python" in dry.stdout and "(--apply would refuse while it runs)" in dry.stdout
-        r = _deploy(repo, root, "--prune", "--apply")
+        r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
         assert r.returncode == 1 and "nothing removed" in r.stderr and f"pid {proc.pid}" in r.stdout
         assert (root / oldest).is_dir()                                    # its copy may be the one it runs
     finally:
         proc.kill()
         proc.wait()
-    r = _deploy(repo, root, "--prune", "--apply")                          # gone: today's processes all resolved current
+    r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")                          # gone: today's processes all resolved current
     assert r.returncode == 0 and f"removed   {oldest}" in r.stdout and "started before" not in r.stdout
     assert (root / current).is_dir() and (root / previous).is_dir()
+
+
+def test_a_prune_removes_only_on_the_operators_word_because_the_scan_cannot_see_every_user(tmp_path):
+    # The blind spot that remains after every scan (NOVA's re-review): a process that started before the switch and
+    # refers to no copy by anything the scan reads. Here one sits in a directory outside the tree, naming no copy.
+    hidden = []
+
+    def start(root):
+        hidden.append(subprocess.Popen(["sleep", "60"], cwd=str(root.parent)))
+        time.sleep(1.1)
+
+    repo, root, (oldest, previous, current) = _three_deploys(tmp_path, start)
+    try:
+        dry = _deploy(repo, root, "--prune")
+        assert dry.returncode == 0 and f"pid {hidden[0].pid}" not in dry.stdout   # the scan does not see it
+        assert "current last moved at" in dry.stdout and "--apply --confirm-quiescent" in dry.stdout
+        r = _deploy(repo, root, "--prune", "--apply")                      # so the scan alone never permits removal
+        assert r.returncode == 1 and "Nothing removed" in r.stderr and "does not prove" in r.stderr
+        assert (root / oldest).is_dir() and not (root / ".prune.log").exists()
+    finally:
+        hidden[0].kill()
+        hidden[0].wait()
+    for wrong in (("--confirm-quiescent",), ("--prune", "--confirm-quiescent"), ("--apply", "--confirm-quiescent")):
+        r = _deploy(repo, root, *wrong)
+        assert r.returncode == 2 and "goes only with --prune --apply" in r.stderr, wrong
+    assert (root / oldest).is_dir()
+    r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")   # the operator's word, recorded
+    assert r.returncode == 0 and f"removed   {oldest}" in r.stdout
+    log = (root / ".prune.log").read_text().splitlines()
+    assert len(log) == 1 and "confirmed-quiescent-by=" in log[0] and f"removed={oldest}" in log[0]
+    assert f"kept={current} {previous}" in log[0]
+    again = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
+    assert again.returncode == 0 and "nothing to prune" in again.stdout
+    assert len((root / ".prune.log").read_text().splitlines()) == 1        # nothing removed, nothing logged
 
 
 def test_deploy_rollback_and_prune_share_one_lock_and_refuse_while_it_is_held(tmp_path):
@@ -290,14 +324,14 @@ def test_deploy_rollback_and_prune_share_one_lock_and_refuse_while_it_is_held(tm
     _git(repo, "commit", "-q", "-am", "n4")
     with open(root / ".deploy.lock", "a") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)                   # another operation is mid-way
-        for args in (("--apply",), ("--rollback",), ("--prune", "--apply")):
+        for args in (("--apply",), ("--rollback",), ("--prune", "--apply", "--confirm-quiescent")):
             r = _deploy(repo, root, *args)
             assert r.returncode == 1 and "holds" in r.stderr and "nothing changed" in r.stderr, args
         assert os.readlink(root / "current") == current and os.readlink(root / "previous") == previous
         assert (root / oldest).is_dir() and len([d for d in os.listdir(root) if re.fullmatch("[0-9a-f]{12}", d)]) == 3
         assert _deploy(repo, root, "--prune").returncode == 0              # a dry run changes nothing and needs no lock
         assert _deploy(repo, root, "--verify").returncode == 0
-    assert _deploy(repo, root, "--prune", "--apply").returncode == 0        # released: each goes through
+    assert _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent").returncode == 0        # released: each goes through
     assert not (root / oldest).exists()
     assert _deploy(repo, root, "--apply").returncode == 0 and os.readlink(root / "previous") == current
     assert _deploy(repo, root, "--rollback").returncode == 0 and os.readlink(root / "current") == current

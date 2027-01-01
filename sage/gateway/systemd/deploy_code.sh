@@ -11,19 +11,25 @@
 #   bash sage/gateway/systemd/deploy_code.sh --verify              # compare `current` with its commit
 #   sudo bash sage/gateway/systemd/deploy_code.sh --rollback       # point `current` at the previous deploy
 #   sudo bash sage/gateway/systemd/deploy_code.sh --prune          # lists the copies it would remove
-#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply  # removes them
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply --confirm-quiescent   # removes them
 #
 # Every deploy leaves a whole copy behind. --prune removes every copy that neither `current` nor `previous` points
 # at, and any unfinished one; those two are always kept, so --rollback still works after it.
 #
-# Not seeing a process use a copy is not proof that none does (NOVA on #1055). A process resolves `current` when it
-# starts and keeps the copy that was current then; a Python process that has finished importing holds no file of
-# it open. So --prune --apply removes nothing while any process that refers to a copy, by any route below, started
-# before `current` last moved: it names the process and stops. Restart it onto `current` (through its unit), then
-# prune. Once every such process started after the switch, each one resolved today's `current`. A copy a process
-# is seen in is kept as well. The routes: its executable, working directory, root, an open or mapped file, or a
-# word of its command line lying under a copy, `current` or `previous`. Only the caller's own processes can be
-# read without root, so a prune that removes anything needs root unless it is a trial (SAGE_CODE_ROOT set).
+# WHAT MAKES A REMOVAL SAFE IS THE OPERATOR'S CONFIRMATION, NOT THE SCAN (NOVA on #1055). A process resolves
+# `current` when it starts and keeps the copy that was current then, and nothing this script can read proves that
+# no process does: a Python process that has finished importing holds no file of its copy open, and one that put a
+# copy on its path through its environment names it nowhere this script looks. So --prune --apply removes nothing
+# unless the operator also says --confirm-quiescent: every process that runs SAGE code was started, or restarted
+# through its unit, after `current` last moved. The dry run prints that moment.
+#
+# The scan is supplemental evidence, and it can only stop a prune, never permit one. It reads each process's
+# executable, working directory, root, open and mapped files, and the words of its command line. A process that
+# refers to a copy, `current` or `previous` by one of those and started no later than the switch contradicts the
+# confirmation: it is named, and nothing is removed even when --confirm-quiescent is given. A copy a process is
+# seen in is kept as well. Only the caller's own processes can be read without root, so a prune that removes
+# anything needs root unless it is a trial (SAGE_CODE_ROOT set). Each prune that removes copies appends who
+# confirmed it, when, what it kept and what it removed to $ROOT/.prune.log.
 #
 # --apply, --rollback and --prune --apply take one lock, $ROOT/.deploy.lock, and refuse at once while another
 # holds it: `current` and `previous` cannot move while a prune decides what they keep.
@@ -42,16 +48,19 @@ repo=${SAGE_CODE_REPO:-$(cd "$here/../../.." && pwd)}     # this script sits at 
 mode=dry
 rev=HEAD
 prune=
+quiescent=
 for a in "$@"; do
   case "$a" in
     --apply) mode=apply ;;
     --verify) mode=verify ;;
     --rollback) mode=rollback ;;
     --prune) prune=1 ;;
+    --confirm-quiescent) quiescent=1 ;;
     -*) echo "unknown option $a" >&2; exit 2 ;;
     *) rev=$a ;;
   esac
 done
+[ -z "$quiescent" ] || { [ -n "$prune" ] && [ "$mode" = apply ]; } || { echo "--confirm-quiescent goes only with --prune --apply" >&2; exit 2; }
 
 # One lock for every act that moves `current` or `previous` or removes a copy; refused at once, never waited on.
 take_lock() {
@@ -123,8 +132,15 @@ if [ -n "$prune" ]; then
   [ "$mode" = dry ] || [ "$mode" = apply ] || { echo "--prune goes alone, or with --apply" >&2; exit 2; }
   # Without `current` there is no telling which copy is in use, so nothing is offered for removal.
   [ -L "$ROOT/current" ] && [ -d "$ROOT/current/" ] || { echo "no current deploy at $ROOT: nothing is pruned without one" >&2; exit 1; }
+  switched_at=$(date -d "@$(stat -c %Y "$ROOT/current")" '+%F %T')
   if [ "$mode" = apply ]; then
     [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
+    if [ -z "$quiescent" ]; then
+      echo "a prune removes copies only on the operator's word that every process running SAGE code was started or" >&2
+      echo "restarted after current last moved ($switched_at). Not seeing a process use a copy does not prove that" >&2
+      echo "none does. Restart them through their units, then add --confirm-quiescent. Nothing removed." >&2
+      exit 1
+    fi
     take_lock
   fi
   [ "$(id -u)" = 0 ] || echo "not root: only $(id -un)'s own processes can be read, so another user's use of a copy is not seen"
@@ -137,10 +153,10 @@ if [ -n "$prune" ]; then
   declare -A used=()
   scan
   if [ -n "$stale" ]; then
-    echo "started before current last moved ($(date -d "@$(stat -c %Y "$ROOT/current")" '+%F %T')), and refers to a copy:"
+    echo "started before current last moved ($switched_at), and refers to a copy:"
     printf '%s' "$stale"
     echo "such a process may run code from whichever copy was current when it started. Restart it onto current, then prune."
-    if [ "$mode" = apply ]; then echo "nothing removed" >&2; exit 1; fi
+    if [ "$mode" = apply ]; then echo "nothing removed: the scan contradicts --confirm-quiescent" >&2; exit 1; fi
     echo "(--apply would refuse while it runs)"
   fi
   n=0
@@ -160,12 +176,22 @@ if [ -n "$prune" ]; then
     if [ "$mode" = apply ]; then
       rm -rf -- "$d"
       echo "removed   $name ($size)"
+      removed="${removed:-} $name"
     else
       echo "would remove  $name ($size)"
     fi
   done
   echo "kept     $keep"
-  if [ "$n" = 0 ]; then echo "nothing to prune"; elif [ "$mode" = dry ]; then echo; echo "dry run: nothing changed. Add --apply (as root)."; fi
+  if [ -n "${removed:-}" ]; then
+    printf '%s confirmed-quiescent-by=%s current-moved=%s kept=%s removed=%s\n' "$(date '+%F %T %z')" \
+      "${SUDO_USER:-$(id -un)}" "$switched_at" "$(echo $keep)" "$(echo $removed)" >> "$ROOT/.prune.log"
+  fi
+  if [ "$n" = 0 ]; then echo "nothing to prune"
+  elif [ "$mode" = dry ]; then
+    echo
+    echo "dry run: nothing changed. current last moved at $switched_at. Once every process that runs SAGE code was"
+    echo "started or restarted after that, add --apply --confirm-quiescent (as root)."
+  fi
   exit 0
 fi
 
