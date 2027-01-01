@@ -323,6 +323,197 @@ def test_an_entry_the_seat_disagreed_with_is_whole_until_delivered(home):
     assert _form(b, "settled") == fw.ABSENT
 
 
+# ---------------------------------------------------------------- remembered as shown = shown
+
+def _note(b, entry, says, at, seq=1, by="seat"):
+    """A seat's note on a settled entry, in the file's own format, said at second `at`."""
+    n = {"at": f"2027-01-01T00:00:{at:02d}Z", "id": entry["id"], "entry_at": entry["at"], "by": by, "conv": by,
+         "seq": seq, "said_at": "2027-01-01T00:00:00Z", "says": says}
+    with open(b.inst / being_settled.SEAT_NOTES, "a") as f:
+        f.write(json.dumps(n) + "\n")
+    return being_settled.note_key(n)
+
+
+def _told(b):
+    return set(json.loads((b.inst / fw.SEEN_FILE).read_text()).get("seat_notes") or [])
+
+
+def _printed(b, notes):
+    return {k for k, says in notes.items() if f": {says}" in b.explore}
+
+
+def test_every_fresh_seat_note_arrives_in_words_over_the_next_beats(home):
+    b = home()
+    b.run()
+    es = being_settled.read(b.inst)[0]
+    notes = {_note(b, es[i], f"disagreement number {i}.", at=10 + i): f"disagreement number {i}." for i in range(7)}
+    arrived = []
+    for want in (3, 3, 1):
+        before = _told(b)
+        b.run()
+        got = _printed(b, notes)
+        assert len(got) == want and not got & before
+        assert _told(b) - before == got, "recorded is exactly what was printed"
+        arrived += got
+    assert sorted(arrived) == sorted(notes)
+    b.run()
+    assert not _printed(b, notes) and _form(b, "settled") == fw.ABSENT
+
+
+def test_told_notes_that_are_newer_never_keep_an_untold_one_out(home):
+    b = home()
+    es = being_settled.read(b.inst)[0]
+    q = es[3]["question"]
+    for e in es[4:7]:           # four entries close to what the beat is about, so they are shown on every beat
+        e["question"] = q
+    (b.inst / "settled.json").write_text(json.dumps({"next": 99, "entries": es}))
+    (b.inst / "account.json").unlink()
+    _todo(b, q)
+    told = {_note(b, e, f"old word {e['id']}.", at=50 + i): f"old word {e['id']}." for i, e in enumerate(es[4:7])}
+    b.run()
+    assert _printed(b, told) == set(told) == _told(b)
+    fresh = {_note(b, es[0], "the word that must arrive.", at=5): "the word that must arrive."}
+    b.run()
+    assert _printed(b, fresh) == set(fresh) <= _told(b)
+    assert len(_printed(b, told)) == 2, "the slots left over"
+
+
+def test_two_notes_on_one_entry_both_arrive(home):
+    b = home()
+    b.run()
+    e = being_settled.read(b.inst)[0][0]
+    a = {_note(b, e, "the first word.", at=1, seq=4): "the first word."}
+    z = {_note(b, e, "the second word.", at=2, seq=4, by="other"): "the second word."}
+    b.run()
+    assert (_printed(b, a), _printed(b, z)) == (set(a), set())
+    b.run()
+    assert _printed(b, z) == set(z)
+
+
+def test_without_told_the_notes_printed_are_the_newest_as_before():
+    notes = {f"s{i}": [{"id": f"s{i}", "at": f"{9 - i}", "seq": i, "by": "x"}] for i in range(5)}
+    assert set(being_settled.notes_shown(notes)) == {"s0", "s1", "s2"}
+    assert being_settled.notes_shown(notes) == being_settled.notes_shown(
+        notes, told={being_settled.note_key(n[0]) for n in notes.values()})
+    assert set(being_settled.notes_shown(notes, told=set())) == {"s2", "s3", "s4"}
+
+
+@pytest.mark.parametrize("name,rel", [("from_the_seat", "notes/from-the-seat.md"), ("from_dp", "notes/from-dp.md")])
+def test_a_long_letter_arrives_whole_part_by_part(home, name, rel):
+    b = home()
+    b.run()
+    letter = "\n".join(f"Line {i} of the letter, with the brass sextant in it." for i in range(170))
+    (b.inst / rel).write_text(letter)
+    b.reached = False
+    b.run()
+    assert "Part 1 of" in b.explore
+    b.reached, got = True, []
+    while (b.run() and _form(b, name)) == fw.FULL:
+        got += re.findall(r"Line (\d+) of the letter", b.explore)
+        assert len(got) < 400
+    assert got == [str(i) for i in range(170)]
+    assert f"{rel}, unchanged since shown" in b.explore
+
+
+def test_pages_lose_nothing():
+    for text in ("", "a", "x" * 25, "ab\ncd\n" * 9 + "z" * 30 + "\nend"):
+        got = fw.pages(text, 10)
+        assert "".join(got) == text and all(0 < len(p) <= 10 for p in got)
+
+
+def test_a_block_that_failed_is_not_remembered():
+    def fails():
+        raise OSError
+    for when, full in ((lambda: "due", fails), (fails, lambda: "text")):
+        b = fw._block("x", "measured", when, full, seen=lambda: {"whole": {"x": {}}})
+        assert b.form == fw.FULL and b.error == "OSError" and b.seen == {}
+    # and what is remembered is read before what is shown
+    order = []
+    fw._block("x", "measured", lambda: "due", lambda: order.append("text") or "t", seen=lambda: order.append("seen"))
+    assert order == ["seen", "text"]
+
+
+def test_every_piece_of_mail_is_quoted_before_it_counts_as_shown(home):
+    from sage.gateway.being_inbox_drain import DELIVERED_HEADING
+    b = home()
+    (b.inst / "notes/inbox").mkdir()
+    b.disp.notices = [{"id": None, "kind": "coordination", "from_plugin": "seat", "pointer_uri": "hestia://notice/x"}]
+    for i in range(5):
+        p = b.inst / f"notes/inbox/m{i}.md"
+        p.write_text(f"{DELIVERED_HEADING}\n\n~~~~\nThe words of ask {i}.\n~~~~\n")
+        b.disp.notices.append({"id": i + 1, "kind": "coordination", "from_plugin": "seat", "pointer_uri": str(p)})
+    got = []
+    for waiting in (3, 1, 0):
+        b.run()
+        now = re.findall(r"The words of ask (\d)", b.explore)
+        got.append(now)
+        assert (f"{waiting} more not shown yet" in b.explore) == bool(waiting)
+        seen = json.loads((b.inst / fw.SEEN_FILE).read_text())["inbox"]
+        assert seen == sorted(str(int(x) + 1) for xs in got for x in xs)
+    assert got[0][0] == "4" and sorted(sum(got, [])) == list("01234")
+
+
+def test_a_statement_is_not_cut_and_then_forgotten(home):
+    b = home()
+    _say(b, "seat", "seat", "Start with the sextant. " + "amber " * 300 + "Then the harbor.")
+    b.run()
+    assert "Then the harbor." in b.explore and "cut here" not in b.explore
+
+
+def test_a_turn_passed_over_by_an_answer_is_still_delivered(home):
+    """Answering the newest turn moves the conversation's one seen mark past earlier turns nobody showed it."""
+    b = home()
+    for i in range(7):
+        _say(b, "dp", "dp", f"Note number {i} about the sextant.")
+    asked = _say(b, "dp", "dp", "What do you think?")
+    def shown():
+        text = next(x for x in b.plan._all() if x.name == "waiting").text()
+        return re.findall(r"Note number (\d)", text)
+    b.run()
+    assert shown() == list("01234")
+    conv.append(b.inst, "dp", speaker=ME, text="I think well of it.", enforce_write=False, via="say", extra={"answers": [asked]})
+    conv.mark_seen(b.inst, ME, "dp", asked)
+    b.run()
+    assert shown() == list("56")
+    b.run()
+    assert _form(b, "waiting") == fw.ABSENT
+
+
+def test_a_run_result_the_talk_moved_past_is_shown_as_old(home):
+    b = home()
+    conv.append(b.inst, "seat", speaker="seat", text="[request_run] I ran scratch/a.py: exit code 0",
+                enforce_write=False, via="run-result")
+    later = _say(b, "seat", "seat", "And a word after it.")
+    conv.append(b.inst, "seat", speaker=ME, text="Yes.", enforce_write=False, via="say", extra={"answers": [later]})
+    (b.inst / "conversations" / conv.SEEN_FILE).write_text(json.dumps({f"{ME}:seat": later - 2}))
+    b.run()
+    assert "I ran scratch/a.py" in b.explore and "an older turn" in b.explore
+
+
+def test_appeals_and_replies_survive_a_seed_that_was_refused(home, monkeypatch):
+    from sage.gateway import being_tool_loop
+    b = home()
+    _appeal(b)
+    (b.forum / "other-to-synth-2026-12-31.md").write_text(
+        f"---\nfrom: other-being\nto: {ME}\ndate: {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}\n---\n\n"
+        "The brass sextant is in the harbor.")
+    real = being_tool_loop.run_ollama_tool_turn
+
+    def refused(*a, **k):
+        res = real(*a, **k)
+        res.generates = [{"window_full": "preflight", "retried": 0}] if not b.reached else [{"done_reason": "stop"}]
+        return res
+    monkeypatch.setattr(being_tool_loop, "run_ollama_tool_turn", refused)
+    b.reached = False
+    b.run().run()
+    for reached in (False, True):
+        b.reached = reached
+        b.run()
+        assert "upheld, by dp" in b.explore and "The brass sextant is in the harbor." in b.explore
+    b.run()
+    assert _form(b, "appeals") == _form(b, "replies") == fw.ABSENT
+
+
 def test_a_newest_entry_something_measured_speaks_to_is_whole(home):
     b = home()
     being_settled.settle(b.inst, {"id": "s1", "reopen": "true", "why": "the list is full"})
@@ -390,9 +581,10 @@ def test_unread_scope_mail_and_settled_are_said(home):
         assert words in b.explore, words
 
 
-def test_a_plan_that_fails_leaves_the_whole_window(home, monkeypatch):
+@pytest.mark.parametrize("what", ["plan", "compose", "record", "prompt_parts"])
+def test_a_plan_that_fails_leaves_the_whole_window(home, monkeypatch, what):
     b = home(waiting=True)
-    monkeypatch.setattr(fw, "Plan", _boom)
+    monkeypatch.setattr(*((fw, "Plan") if what == "plan" else (fw.Plan, what)), _boom)
     b.run()
     assert "# Your own state" in b.explore and "## journal.md (tail)" in b.explore
     assert "amber orchard?" in b.explore

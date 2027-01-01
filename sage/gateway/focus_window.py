@@ -65,8 +65,8 @@ SETTLED_CLOSE = 3
 SKILLS_SHOWN = 3
 CONVERSATIONS_SHOWN = 6
 UNSEEN_SHOWN = 5             # other people's unseen turns shown beside the selected one, per beat
-UNSEEN_CHARS = 700           # of each of those; the cut is said, with the read that shows the rest
-WAITING_CHARS = 6000         # of the turn that is waiting; likewise said
+WAITING_CHARS = 6000         # of the waiting turn, and of those others together; one longer turn is cut, and says so
+FALLBACK_CHARS = 700         # per turn, when which turn is waiting can't be told
 INBOX_SHOWN = 8              # render_inbox's own limit
 ASKS_WINDOW_S = 6 * 3600     # the window the ask limit counts in
 WINDOW_TIGHT = 0.9
@@ -120,17 +120,16 @@ def _block(name: str, slot: str, when: Callable[[], Any], full: Callable[[], str
         b.error = type(e).__name__
         why = "the condition could not be read, so it is shown"
     if why:
+        # What to remember is read BEFORE the text: a file rewritten between the two is then shown again, never
+        # remembered unshown. And a block that failed in any way is not remembered: its text may be the failure.
         try:
+            remember = (seen() or {}) if seen else {}
             b.full = (full() or "").strip("\n")
         except Exception as e:
             b.error = type(e).__name__
             b.full = f"({name.replace('_', ' ')}: could not be read this beat: {b.error})"
         if b.full:
-            b.form, b.why = FULL, str(why)
-            try:
-                b.seen = (seen() or {}) if seen else {}
-            except Exception as e:
-                b.error = type(e).__name__
+            b.form, b.why, b.seen = FULL, str(why), {} if b.error else remember
             return b
     try:
         got = line() if line else ""
@@ -185,6 +184,18 @@ def due(seen: dict, readable: bool, key: str, text: str, day: str, daily: bool =
     if was["sha"] != sha(text):
         return "changed since it was supplied whole"
     return "first beat of the UTC day" if daily and was.get("day") != day else ""
+
+
+def pages(text: str, cap: int) -> List[str]:
+    """`text` in parts of at most `cap` characters, cut at line ends where a line fits. ''.join(pages) == text."""
+    out: List[str] = []
+    for ln in text.splitlines(keepends=True):
+        for piece in (ln[i:i + cap] for i in range(0, len(ln), cap)):
+            if out and len(out[-1]) + len(piece) <= cap:
+                out[-1] += piece
+            else:
+                out.append(piece)
+    return out
 
 
 def keep_copy(instance, name: str, text: str, seen: dict) -> bool:
@@ -305,6 +316,7 @@ class Plan:
         self.seen, self.readable = read_seen(s.instance)
         self.focus: Dict[str, Any] = {"kind": "none"}
         self.shown_upto: Dict[str, int] = {}
+        self.owed: Optional[Tuple[list, list]] = None   # unseen turns: all of them, and those left out this beat
         self.inbox_shown: List[Any] = []
         self.services: Dict[str, bool] = {}
         self.blocks: List[Block] = []
@@ -544,21 +556,35 @@ class Plan:
                       lambda: self._whole("self", json.dumps(_self.read(s.instance)[0], sort_keys=True)))
 
     def _letter_block(self, name: str, rel: str, limit: int, head: str, short: str) -> Block:
-        s, p = self.s, Path(self.s.instance) / rel
+        """A letter, whole. One longer than a beat's share comes a part per beat, from its start, until every part has
+        been delivered: shown once at its end only, its opening would be recorded as read and never appear."""
+        text, err, parts = "", None, []
+        try:
+            text = (Path(self.s.instance) / rel).read_text(errors="replace").strip()
+            parts = pages(text, limit)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            err = e
+        was = (self.seen.get("whole") or {}).get(name)
+        done = (was.get("parts") or 0) if isinstance(was, dict) and was.get("sha") == sha(text) else 0
 
-        def raw() -> str:
-            try:
-                return p.read_text(errors="replace").strip()
-            except FileNotFoundError:
-                return ""
+        def when():
+            if err:
+                raise err
+            return done < len(parts) and (done and "the next part of a letter" or due(
+                self.seen, self.readable, name, text, self.day, daily=False))
 
-        def line():
-            got = self._opens(rel, short + ": {}, unchanged since shown")
-            return got if raw() else ""
-        return _block(name, "measured",
-                      lambda: raw() and due(self.seen, self.readable, name, raw(), self.day, daily=False),
-                      lambda: (raw() and head.format(rel) + "\n" + s.hb.letter_view(p, limit, rel).strip()),
-                      line, lambda: self._whole(name, raw()))
+        def full():
+            if err:
+                raise err
+            n = len(parts)
+            return (head.format(rel) + "\n" + (f"[Part {done + 1} of {n}. " + (
+                "The next beats bring the rest; " if done + 1 < n else "This is the last; ")
+                + f"memory_read path {rel} reads it whole.]\n" if n > 1 else "") + parts[done])
+        return _block(name, "measured", when, full,
+                      lambda: self._opens(rel, short + ": {}, unchanged since shown") if text else "",
+                      lambda: {"whole": {name: {"day": self.day, "sha": sha(text), "parts": done + 1}}})
 
     def _session_block(self) -> Block:
         s = self.s
@@ -648,7 +674,8 @@ class Plan:
         """Two: the entries this beat needs whole, and the standing line. An entry close to what the beat is about is
         whole. So is a newest entry something measured speaks to (a scope request, a pid, a seat's note), because a
         short line has no room for that and the conclusion without it would mislead. And an entry the seat has
-        disagreed with is whole until that note has been delivered once, wherever it sits in the list."""
+        disagreed with is whole until that note has been delivered, wherever it sits in the list. being_settled decides
+        which notes are printed (notes_shown), and only those are remembered as told."""
         from sage.gateway import being_settled as _st
         s = self.s
         entries, _, err = _st.read(s.instance)
@@ -656,14 +683,19 @@ class Plan:
         close = [e["id"] for e in _st._close_all(entries, question, SETTLED_CLOSE)] if question else []
         newest = [e["id"] for e in entries[-SETTLED_SHOWN:]]
         told = set(self.seen.get("seat_notes") or [])
-        notes = {f"{i}@{n[-1]['seq']}": i for i, n in _st.seat_notes(s.instance, entries).items()}
-        noted = [i for k, i in notes.items() if k not in told]
+        notes = _st.seat_notes(s.instance, entries)
+        noted = [i for i, n in _st.notes_shown(notes, told).items() if _st.note_key(n) not in told]
 
         def measured():
             return [i for i in newest if _st.has_measured_fact(s.instance, entries, i)]
 
         def ids():
             return list(dict.fromkeys(close + noted + measured()))
+
+        def telling():
+            live = {_st.note_key(n) for ns in notes.values() for n in ns}
+            printed = _st.notes_shown(_st.seat_notes(s.instance, [e for e in entries if e["id"] in ids()]), told)
+            return {"seat_notes": sorted((told & live) | {_st.note_key(n) for n in printed.values()})}
 
         def when():
             if err:
@@ -681,8 +713,8 @@ class Plan:
                     + (" Newest: " + "; ".join(_st._short(e, SETTLED_LINE_CHARS) for e in rest) + "." if rest else ""),
                     [("settle", {})])
         return (_block("settled", "measured", when,
-                       lambda: _st.render(s.instance, scope_snap=s.scope_snap, only=None if err else ids()),
-                       seen=lambda: {} if err else {"seat_notes": sorted(notes)}),
+                       lambda: _st.render(s.instance, scope_snap=s.scope_snap, only=None if err else ids(), told=told),
+                       seen=telling),
                 _block("settled_index", "index", lambda: "", lambda: "", index))
 
     def _threads_block(self) -> Block:
@@ -955,12 +987,23 @@ class Plan:
         live = [n for n in s.notices or [] if isinstance(n, dict) and n.get("id") not in handled
                 and not str(n.get("pointer_uri") or "").startswith("hestia://scope/")]
         known = set(map(str, self.seen.get("inbox") or []))
-        new = sorted((n for n in live if str(n.get("id")) not in known),
-                     key=lambda n: -int(n["id"]) if str(n.get("id") or "").isdigit() else 0)[:INBOX_SHOWN]
-        ids = [n.get("id") for n in new]
+        # the newest, then the oldest, and so on inward: fresh mail is not kept waiting, and nothing waits for ever
+        fresh = sorted((n for n in live if str(n.get("id")) not in known and n.get("id") is not None),
+                       key=lambda n: -int(n["id"]) if str(n["id"]).isdigit() else 0)
+        queue = [fresh.pop(0 if i % 2 == 0 else -1) for i in range(len(fresh))]
+        queue += [n for n in live if n.get("id") is None]       # with no id it can't be remembered: after the rest
+        # render_inbox quotes only its first INLINE_ASKS asks. One more in the batch would count as shown, unquoted.
+        new, quoted = [], 0
+        for n in queue:
+            asks = bool(str(n.get("kind")) in s.hb._INLINE_KINDS
+                        and s.hb.delivered_excerpt(s.instance, str(n.get("pointer_uri") or "")))
+            if len(new) < INBOX_SHOWN and quoted + asks <= s.hb.INLINE_ASKS:
+                new.append(n)
+                quoted += asks
+        later = len(queue) - len(new)
 
         def rest() -> Tuple[str, list]:
-            old = [n for n in live if n.get("id") not in ids]
+            old = [n for n in live if str(n.get("id")) in known]
             if not old:
                 return "", []
             asks = [n for n in old if s.hb.unopened_asks([n], (), s.now)["unopened_asks"]]
@@ -984,11 +1027,13 @@ class Plan:
             if s.inbox_error:
                 return f"## Your inbox\n({s.inbox_error})"
             text = s.hb.render_inbox(new, limit=INBOX_SHOWN, shown=self.inbox_shown, home=s.instance)
-            return "## Your inbox, not shown before\n" + text + ("\n" + rest()[0] if rest()[0] else "")
+            return ("## Your inbox, not shown before\n" + text
+                    + (f"\n- … and {later} more not shown yet, which the next beats show." if later else "")
+                    + ("\n" + rest()[0] if rest()[0] else ""))
         return _block("inbox", "now", when, full, rest,
                       lambda: {} if s.inbox_error else
                       {"inbox": sorted({str(n.get("id")) for n in s.notices if str(n.get("id")) in known}
-                                       | set(map(str, ids)))})
+                                       | {str(n["id"]) for n in new if n.get("id") is not None})})
 
     def _digest_block(self) -> Block:
         """What moved in the fleet goes to a file, and one line counts it. Nobody asked for it on this beat; it stays one
@@ -1012,11 +1057,13 @@ class Plan:
 
         Shown whole: the one turn the beat's own selection says expects a reply, and any turn of someone else's the
         being has never been shown, question or not. An instruction or a run's result asks nothing, and a directory
-        line would not say what it said. `shown_upto` then stops short of any turn that was not shown, so the beat
-        does not mark it seen."""
+        line would not say what it said. They come whole, as many as fit, and the next beats bring the others.
+        `shown_upto` stops short of any turn that was not shown, so the beat does not mark it seen. That mark is one
+        number per conversation, though, and answering a later turn moves it past earlier ones, so the turns still to be
+        delivered are also kept by name (`owed`) until a prompt carrying them reached the model."""
         from sage.gateway import conversations as _conv
         s, hb, inst, me = self.s, self.s.hb, self.s.instance, self.s.member
-        sel, failed, unseen, latest, metas = None, None, [], {}, []
+        sel, failed, unseen, latest, metas, stale = None, None, [], {}, [], set()
         try:
             metas = [m for m in _conv.listing(inst) if me in (m.get("participants") or [])]
             woke = hb.person_turns_that_woke(s.claimed) if hb.answer_woke_on(inst) else []
@@ -1024,17 +1071,33 @@ class Plan:
             if hb.LAST_SELECTION_ERROR:
                 raise RuntimeError(hb.LAST_SELECTION_ERROR)
             latest = _conv.latest_seqs(inst, me)
+            owed = {(str(c), int(n)) for c, n in self.seen.get("owed") or []}
             for m in metas:
-                unseen += [(m["id"], t) for t in _conv.awaiting(inst, m["id"], me, drop_superseded=True)
-                           if t.get("from") != me]
+                cid = m["id"]
+                have = [t for t in _conv.awaiting(inst, cid, me) if t.get("from") != me]
+                named = {n for c, n in owed if c == cid} - {int(t.get("seq") or 0) for t in have}
+                if named:
+                    turns = _conv.recent(inst, cid, limit=10 ** 6)
+                    named -= {n for t in turns if t.get("from") == me for n in t.get("answers") or []}
+                    have += [t for t in turns if t.get("from") != me and int(t.get("seq") or 0) in named]
+                unseen += [(cid, t) for t in have]
+                stale.update((cid, n) for n in _conv.superseded_seqs(_conv.recent(inst, cid, limit=200), me, have))
         except Exception as e:
             failed = e
         picked = (sel.cid, sel.seq) if sel is not None and sel.expects_reply else None
         others = sorted((x for x in unseen if (x[0], int(x[1].get("seq") or 0)) != picked),
                         key=lambda x: (picked is None or x[0] != picked[0], str(x[1].get("ts") or ""),
                                        int(x[1].get("seq") or 0)))
-        shown, left = others[:UNSEEN_SHOWN], others[UNSEEN_SHOWN:]
+        n_shown = room = 0
+        for _, t in others[:UNSEEN_SHOWN]:
+            room += min(len(str(t.get("text") or "")), WAITING_CHARS)
+            if n_shown and room > WAITING_CHARS:
+                break
+            n_shown += 1
+        shown, left = others[:n_shown], others[n_shown:]
         if failed is None:
+            name = lambda xs: [[c, int(t.get("seq") or 0)] for c, t in xs]     # noqa: E731
+            self.owed = (name(others), name(left))
             for cid, last in latest.items():
                 hidden = [int(t.get("seq") or 0) for c, t in left if c == cid]
                 self.shown_upto[cid] = min(hidden) - 1 if hidden else last
@@ -1062,14 +1125,16 @@ class Plan:
             if failed is not None:
                 # which turn is waiting cannot be told, so the conversations themselves are shown
                 return (hb.conversation_header(inst, me) + "\n"
-                        + _conv.render_for_being(inst, me, per_conv=2, turn_chars=UNSEEN_CHARS, mark=False).strip())
+                        + _conv.render_for_being(inst, me, per_conv=2, turn_chars=FALLBACK_CHARS, mark=False).strip())
             out = []
             if shown:
                 out.append("## Said to you, and not shown to you before")
                 for cid, t in shown:
                     asks = hb.turn_expects_reply(t.get("text"))
-                    out.append(head(cid, t, "asked" if asks else "wrote"))
-                    out.append(said(cid, t, UNSEEN_CHARS))
+                    old = (_conv.older_turn_note(_conv.recent(inst, cid, limit=200), me, t)
+                           if (cid, t.get("seq")) in stale else "")
+                    out.append(head(cid, t, "asked" if asks else "wrote") + (f" ({old})" if old else ""))
+                    out.append(said(cid, t, WAITING_CHARS))
                 if left:
                     out.append(f"- … and {len(left)} more unseen turns, which the next beats show.")
             if picked:
@@ -1177,6 +1242,16 @@ class Plan:
                     for k, v in b.seen.items():
                         was = rec.get(k) if isinstance(rec.get(k), dict) else {}
                         rec[k], new = {**was, **v} if isinstance(v, dict) else v, True
+            reached = seed or posture_turn
+            if self.owed is not None:
+                owed = self.owed[1 if reached else 0]
+                if owed != (rec.get("owed") or []):
+                    rec["owed"], new = owed, True
+            if not reached and self.shows("appeals"):
+                # the heartbeat reads "ruled since your last beat" from its own record, so an undelivered ruling is
+                # taken back out of what that record calls seen
+                r = self.s.appeals_record
+                r["ruled_seen"] = [x for x in r.get("ruled_seen") or [] if x not in r["new_this_beat"]]
             return new and write_seen(self.s.instance, rec)
         except Exception:
             return False

@@ -6593,6 +6593,11 @@ def main(argv=None) -> int:
                 appeals_record=appeals_record, notices=_inbox_notices, inbox_error=_inbox_peek.get("error"),
                 replies=(forum_replies or {}).get("block") or "", recall=recall, recall_keyed=bool(_q_turns),
                 digest=_fleet, session=sess_text, session_number=sess_meta.get("session"), presence=pres_text)
+            # composed and recorded once here, as sent and with the file pictures taken off: a plan that cannot be is
+            # found while the whole window can still be built instead
+            for _l in (withhold_for_room(_looks), _looks):
+                _focus.compose(frames=_frame_b64s, frame_metas=_frame_metas, looks=_l)
+            json.dumps([_focus.record(), _focus.prompt_parts(0)])
             recall_query["in_window"] = _focus.shows("recall")
             _shown_upto, _inbox_shown = _focus.shown_upto, _focus.inbox_shown
             own_state.last_body = _body_cur
@@ -7343,7 +7348,9 @@ def main(argv=None) -> int:
         "ask_turn": _turn(ask_turn) if ask_turn is not None else None,
         "escalations": escalations, "egress": egress, "seat_rearm": seat_rearm,
         "forum_replies": ({**{k: v for k, v in forum_replies.items() if k != "block"},
-                           "delivered": _fr_delivered(explore, killed)}
+                           # a refused seed leaves an entry in `generates`, so the focus window asks for a real send
+                           "delivered": _fr_delivered(explore, killed)
+                           and (_focus is None or prompt_reached_model(explore))}
                           if isinstance(forum_replies, dict) else None),
     }
     # THE LAST THING A BEAT DOES IS MAKE SURE THERE WILL BE ANOTHER ONE (opt-in; Legion since
