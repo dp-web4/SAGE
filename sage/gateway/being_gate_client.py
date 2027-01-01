@@ -1968,12 +1968,17 @@ def _search_reach(worktree: str, workspace) -> tuple:
     return tuple(dict.fromkeys(r for r in roots if r and r != os.sep))
 
 
-def _reach_refusal(verb: str, path, reach: str) -> str:
+def _reach_refusal(verb: str, path, reach: str, field: str = "path") -> str:
     """Refused for being OUTSIDE the machine's shared tree — with the form that needs no
     memory at all. The escape refusal has named the relative form since SAGE#90; this one
     did not, and it is the one a being hits when it guesses at an absolute path (measured
-    2026-09-14: four refusals in one beat, all guesses, none corrected by the refusal)."""
-    return (f"{verb} 'path' is outside anything you can reach: {str(path)!r}. Absolute paths "
+    2026-09-14: four refusals in one beat, all guesses, none corrected by the refusal).
+
+    `field` names the argument that held the path. legion-being, 2026-12-28 and 12-29: a
+    `run` whose 'path' was its own scratch script was told "run 'path' is outside anything
+    you can reach" about a 'data' entry, twice, and the refusal named the one argument that
+    was fine."""
+    return (f"{verb} '{field}' is outside anything you can reach: {str(path)!r}. Absolute paths "
             f"are fine, but only under {reach} — that tree holds the fleet's repos and your "
             f"own worktree, and what you may read INSIDE it is decided by your granted "
             f"scope, not by this message. A path elsewhere on this machine is not something "
@@ -2486,7 +2491,7 @@ def run_names(args: dict, ctx: Optional[dict] = None) -> List[str]:
                         f"prefix at all")
                 continue
             if not _under(os.path.realpath(n), reach):
-                raise ValueError(_reach_refusal("run", n, reach))
+                raise ValueError(_reach_refusal("run", n, reach, field="data"))
     if not path.endswith(".py"):
         raise ValueError(f"run executes a Python file; 'path' must end in .py, got {path!r}")
     seen = set()

@@ -1812,3 +1812,21 @@ def test_a_missing_file_that_was_being_read_keeps_its_own_note(tmp_path, body):
     from sage.gateway.hestia_dispatch import _run_note
     note = _run_note(1, _traceback_of(tmp_path, body), ["t.py"], sources={"t.py": body.encode()})
     assert "not the file" not in note and "says nothing about your disk" in note
+
+
+def test_a_data_file_out_of_reach_is_refused_as_data_not_as_path(tmp_path):
+    """legion-being, 2026-12-28T21:09Z and 12-29T17:07Z: run(path='scratch/x.py', data=[<a file
+    outside its reach>]) was told "run 'path' is outside anything you can reach" about the data
+    entry. The refusal must name the argument that held the path."""
+    from sage.gateway.being_gate_client import run_names
+    home = tmp_path / "inst"; (home / "scratch").mkdir(parents=True)
+    wt = tmp_path / "wt"; wt.mkdir()
+    (home / "scratch" / "x.py").write_text("print(1)\n")
+    away = tmp_path / "elsewhere" / "su.py"; away.parent.mkdir(); away.write_text("x = 1\n")
+    ctx = {"memory_root": str(home), "member": "b", "worktree": str(wt)}
+    with pytest.raises(ValueError) as e:
+        run_names({"path": "scratch/x.py", "data": [str(away)]}, ctx)
+    msg = str(e.value)
+    assert "outside anything you can reach" in msg, msg
+    assert msg.startswith("run 'data' is outside") and str(away) in msg, msg
+    assert "run 'path' is outside" not in msg, msg
