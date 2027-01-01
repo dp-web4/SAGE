@@ -27,6 +27,17 @@ def test_the_composer_reads_any_fleet_pr_and_nothing_else():
             pr_read_command(bad, {})
 
 
+
+def test_a_bare_fleet_repo_name_means_that_dp_web4_repo():
+    """cbp-being sent repo "SAGE" 10 times (2026-12-27..30) and never read #1041. The owner is
+    fixed, so a bare name is completed; anything with a slash that is not dp-web4/ stays refused,
+    and the owner alone is not a repo."""
+    assert " --repo dp-web4/SAGE " in pr_read_command({"number": "1041", "repo": "SAGE"}, {})
+    assert " --repo dp-web4/hestia " in pr_read_command({"number": 1, "repo": " hestia "}, {})
+    for bad in ("SAGE/sage", "dp-web4", "x; true", "../SAGE"):
+        with pytest.raises(ValueError, match="dp-web4/<name>"):
+            pr_read_command({"number": 1, "repo": bad}, {})
+
 def test_every_being_is_offered_it_and_the_law_judges_it():
     assert _REGISTRY["pr_read"]["compose"] is pr_read_command
     assert "pr_read" in _CONSEQUENTIAL, "it runs a seat-side subprocess, judged under mrh.command"
