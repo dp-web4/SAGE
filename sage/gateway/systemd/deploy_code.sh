@@ -10,6 +10,29 @@
 #   sudo bash sage/gateway/systemd/deploy_code.sh --apply <rev>    # deploy a named revision
 #   bash sage/gateway/systemd/deploy_code.sh --verify              # compare `current` with its commit
 #   sudo bash sage/gateway/systemd/deploy_code.sh --rollback       # point `current` at the previous deploy
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune          # lists the copies it would remove
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply --confirm-quiescent   # removes them
+#
+# Every deploy leaves a whole copy behind. --prune removes every copy that neither `current` nor `previous` points
+# at, and any unfinished one; those two are always kept, so --rollback still works after it.
+#
+# WHAT MAKES A REMOVAL SAFE IS THE OPERATOR'S CONFIRMATION, NOT THE SCAN (NOVA on #1055). A process resolves
+# `current` when it starts and keeps the copy that was current then, and nothing this script can read proves that
+# no process does: a Python process that has finished importing holds no file of its copy open, and one that put a
+# copy on its path through its environment names it nowhere this script looks. So --prune --apply removes nothing
+# unless the operator also says --confirm-quiescent: every process that runs SAGE code was started, or restarted
+# through its unit, after `current` last moved. The dry run prints that moment.
+#
+# The scan is supplemental evidence, and it can only stop a prune, never permit one. It reads each process's
+# executable, working directory, root, open and mapped files, and the words of its command line. A process that
+# refers to a copy, `current` or `previous` by one of those and started no later than the switch contradicts the
+# confirmation: it is named, and nothing is removed even when --confirm-quiescent is given. A copy a process is
+# seen in is kept as well. Only the caller's own processes can be read without root, so a prune that removes
+# anything needs root unless it is a trial (SAGE_CODE_ROOT set). Each prune that removes copies appends who
+# confirmed it, when, what it kept and what it removed to $ROOT/.prune.log.
+#
+# --apply, --rollback and --prune --apply take one lock, $ROOT/.deploy.lock, and refuse at once while another
+# holds it: `current` and `previous` cannot move while a prune decides what they keep.
 #
 # What is copied: the tracked files under sage/ at that revision, without any instance's own files
 # (sage/instances/<name>/...): a being's record is not code. The daemon's release binary is copied to bin/
@@ -24,15 +47,153 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=${SAGE_CODE_REPO:-$(cd "$here/../../.." && pwd)}     # this script sits at sage/gateway/systemd/
 mode=dry
 rev=HEAD
+prune=
+quiescent=
 for a in "$@"; do
   case "$a" in
     --apply) mode=apply ;;
     --verify) mode=verify ;;
     --rollback) mode=rollback ;;
+    --prune) prune=1 ;;
+    --confirm-quiescent) quiescent=1 ;;
     -*) echo "unknown option $a" >&2; exit 2 ;;
     *) rev=$a ;;
   esac
 done
+[ -z "$quiescent" ] || { [ -n "$prune" ] && [ "$mode" = apply ]; } || { echo "--confirm-quiescent goes only with --prune --apply" >&2; exit 2; }
+
+# One lock for every act that moves `current` or `previous` or removes a copy; refused at once, never waited on.
+take_lock() {
+  exec 9>>"$ROOT/.deploy.lock"
+  flock -n 9 || { echo "another deploy, rollback or prune holds $ROOT/.deploy.lock: nothing changed, try again when it ends" >&2; exit 1; }
+}
+
+# The copy a path lies in (its name under $ROOT), or nothing. `current` and `previous` count as copies.
+#   Adds it to `refs`; no subshell, since it runs once for every link and mapped file of every process.
+add_ref() {
+  local rest=${1#"$ROOT"/} first
+  [ "$rest" != "$1" ] || return 0
+  first=${rest%%/*}
+  first=${first% (deleted)}
+  if [[ "$first" =~ ^(current|previous|[0-9a-f]{12}(\.partial)?)$ ]]; then refs="$refs $first"; fi
+  return 0
+}
+
+# Walks every process except this script itself, its children and the commands that launched it (sudo, a shell).
+# Sets used[copy]="pid (command)" for each copy a process is seen in, and `stale` to the processes that refer to
+# a copy and started no later than the second `current` last moved.
+ppid_of() {        # sets q to the parent of process $1, or empty once it is gone; builtins only
+  local k v
+  q=
+  [ -r "/proc/$1/status" ] || return 0
+  while read -r k v; do [ "$k" != PPid: ] || { q=$v; return 0; }; done < "/proc/$1/status" 2>/dev/null || true
+}
+scan() {
+  local up=" " q=$$ p pid t start switched refs comm k v btime=0 hz f
+  while [ -n "$q" ] && [ "$q" != 0 ]; do up="$up$q "; ppid_of "$q"; done
+  # In hundredths of a second: whole seconds put a process started just after the switch into the switch's second.
+  while read -r k v; do [ "$k" != btime ] || btime=$v; done < /proc/stat
+  hz=$(getconf CLK_TCK)
+  switched=$(stat -c %.2Y "$ROOT/current")
+  switched=${switched/./}
+  stale=
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    case "$up" in *" $pid "*) continue ;; esac              # this script, or what launched it
+    ppid_of "$pid"
+    [ -n "$q" ] || continue                                 # gone already
+    while [ -n "$q" ] && [ "$q" -gt 1 ]; do                 # a child of this script (its own find, awk ...)
+      [ "$q" != $$ ] || continue 2
+      ppid_of "$q"
+    done
+    refs=
+    # One find per process for its executable, working directory, root and open files, one awk for its mapped files.
+    while IFS= read -r t; do add_ref "$t"; done < <(find "$p/exe" "$p/cwd" "$p/root" "$p/fd" -maxdepth 1 -type l -printf '%l\n' 2>/dev/null)
+    while IFS= read -r t; do add_ref "$t"; done < <(awk '$6 ~ /^\// {print $6}' "$p/maps" 2>/dev/null | sort -u)
+    if [ -r "$p/cmdline" ]; then
+      while IFS= read -r -d '' t; do add_ref "$t"; done < "$p/cmdline" || true
+    fi
+    [ -n "$refs" ] || continue
+    comm=$(cat "$p/comm" 2>/dev/null) || continue
+    for c in $refs; do
+      case "$c" in current|previous) c=$(basename "$(readlink -f "$ROOT/$c")") ;; esac
+      [ -n "${used[$c]:-}" ] || used[$c]="$pid ($comm)"
+    done
+    # Field 22 of stat is the start, in ticks since boot; the fields are read after the command's closing paren,
+    # since a command name may hold spaces. A process that is gone by now is skipped.
+    t=$(cat "$p/stat" 2>/dev/null) || continue
+    read -ra f <<< "${t##*) }"
+    start=$(( btime * 100 + f[19] * 100 / hz ))
+    [ "$start" -gt "$switched" ] || stale="$stale  pid $pid ($comm), started $(date -d "@$(( start / 100 ))" '+%F %T')"$'\n'
+  done
+}
+
+if [ -n "$prune" ]; then
+  [ "$mode" = dry ] || [ "$mode" = apply ] || { echo "--prune goes alone, or with --apply" >&2; exit 2; }
+  # Without `current` there is no telling which copy is in use, so nothing is offered for removal.
+  [ -L "$ROOT/current" ] && [ -d "$ROOT/current/" ] || { echo "no current deploy at $ROOT: nothing is pruned without one" >&2; exit 1; }
+  switched_at=$(date -d "@$(stat -c %Y "$ROOT/current")" '+%F %T')
+  if [ "$mode" = apply ]; then
+    [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
+    if [ -z "$quiescent" ]; then
+      echo "a prune removes copies only on the operator's word that every process running SAGE code was started or" >&2
+      echo "restarted after current last moved ($switched_at). Not seeing a process use a copy does not prove that" >&2
+      echo "none does. Restart them through their units, then add --confirm-quiescent. Nothing removed." >&2
+      exit 1
+    fi
+    take_lock
+  fi
+  [ "$(id -u)" = 0 ] || echo "not root: only $(id -un)'s own processes can be read, so another user's use of a copy is not seen"
+  # By where each link ends up, not by how it is written: a link somebody rewrote as a full path still keeps its copy.
+  # Read after the lock is held, so neither link can move between this and the last removal.
+  cur=$(basename "$(readlink -f "$ROOT/current")")
+  prev=
+  [ ! -L "$ROOT/previous" ] || prev=$(basename "$(readlink -f "$ROOT/previous")")
+  keep=" $cur $prev "
+  declare -A used=()
+  scan
+  if [ -n "$stale" ]; then
+    echo "started before current last moved ($switched_at), and refers to a copy:"
+    printf '%s' "$stale"
+    echo "such a process may run code from whichever copy was current when it started. Restart it onto current, then prune."
+    if [ "$mode" = apply ]; then echo "nothing removed: the scan contradicts --confirm-quiescent" >&2; exit 1; fi
+    echo "(--apply would refuse while it runs)"
+  fi
+  n=0
+  for d in "$ROOT"/*; do
+    name=${d##*/}
+    # Only what a deploy makes: a directory (never a link) named by twelve hex digits, or its unfinished form.
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [[ "$name" =~ ^[0-9a-f]{12}(\.partial)?$ ]] || continue
+    case "$keep" in *" $name "*) continue ;; esac
+    if [ -n "${used[$name]:-}" ]; then echo "in use    $name, by pid ${used[$name]}: kept"; keep="$keep$name "; continue; fi
+    # Under the lock nothing moves the links, but the copy they name is checked again just before each removal.
+    case " $(basename "$(readlink -f "$ROOT/current")") $(basename "$(readlink -f "$ROOT/previous" 2>/dev/null)" 2>/dev/null) " in
+      *" $name "*) echo "now named by current or previous: $name kept"; continue ;;
+    esac
+    n=$((n+1))
+    size=$(du -sh "$d" | cut -f1)
+    if [ "$mode" = apply ]; then
+      rm -rf -- "$d"
+      echo "removed   $name ($size)"
+      removed="${removed:-} $name"
+    else
+      echo "would remove  $name ($size)"
+    fi
+  done
+  echo "kept     $keep"
+  if [ -n "${removed:-}" ]; then
+    printf '%s confirmed-quiescent-by=%s current-moved=%s kept=%s removed=%s\n' "$(date '+%F %T %z')" \
+      "${SUDO_USER:-$(id -un)}" "$switched_at" "$(echo $keep)" "$(echo $removed)" >> "$ROOT/.prune.log"
+  fi
+  if [ "$n" = 0 ]; then echo "nothing to prune"
+  elif [ "$mode" = dry ]; then
+    echo
+    echo "dry run: nothing changed. current last moved at $switched_at. Once every process that runs SAGE code was"
+    echo "started or restarted after that, add --apply --confirm-quiescent (as root)."
+  fi
+  exit 0
+fi
 
 # GIT NEVER RUNS AS ROOT HERE (nomad on #878). The checkout's own config belongs to the operator's uid, and
 # `git archive` applies attribute filters: a filter command in that config, selected by a .gitattributes line in
@@ -67,6 +228,7 @@ fi
 if [ "$mode" = rollback ]; then
   [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
   [ -L "$ROOT/previous" ] || { echo "no previous deploy to go back to" >&2; exit 1; }
+  take_lock
   prev=$(readlink "$ROOT/previous")
   was=$(readlink "$ROOT/current")
   ln -sfn "$prev" "$ROOT/current.new" && mv -T "$ROOT/current.new" "$ROOT/current"
@@ -89,6 +251,8 @@ if [ "$(id -u)" != 0 ]; then
   [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo: the deploy is root's, so no entity can change the code it runs"; exit 1; }
   echo "not root: a trial deploy under $ROOT, owned by $(id -un). Not a deploy an entity should run from."
 fi
+mkdir -p "$ROOT"
+take_lock
 if [ ! -d "$dest" ]; then
   rm -rf "$dest.partial"               # what an interrupted deploy left is not built on
   mkdir -p "$dest.partial"
