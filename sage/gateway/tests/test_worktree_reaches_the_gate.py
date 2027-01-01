@@ -258,6 +258,23 @@ def test_no_worktree_refusals_say_what_the_verb_is_for():
         _assert_refusal_says_what_the_verb_is_for(eff, B.NO_WORKTREE_REFUSAL[eff])
 
 
+
+def test_the_pr_verb_refusals_say_no_tool_merges_and_name_pr_review():
+    """cbp-being sent pr_sync/pr_amend/pr_open with "Merge PR #..." 11 times (2026-12-27..31) to
+    merge someone else's PR into main, heard only "this seat has none", and appealed for a
+    worktree (hestia appeal 2fd94dd1). A worktree would not have merged anything. Each PR-verb
+    refusal now says no tool merges into a base branch and names the call that can ask for one,
+    with parameters pr_review really takes."""
+    schema_params = B._TOOL_SCHEMAS["pr_review"][1]
+    for eff in ("pr_open", "pr_amend", "pr_sync"):
+        text = B.NO_WORKTREE_REFUSAL[eff]
+        check(f"{eff}: says no tool merges", "no tool here does that" in text)
+        check(f"{eff}: names pr_review", "pr_review" in text)
+        for p in ("repo", "number", "body"):
+            check(f"{eff}: pr_review takes {p}", p in text and p in schema_params)
+    check("pr_sync: says which way it merges",
+          "the base into the pull request's own branch" in B.NO_WORKTREE_REFUSAL["pr_sync"])
+
 _FIND_WORDS = ("find", "search", "grep", "locate", "look up", "look for")
 # The home tools that address a file by path and line. request_run is not here: check's refusal
 # says "To find out what one of your own files does when it runs, use request_run", and running a
@@ -458,6 +475,7 @@ def main():
                test_without_a_worktree_the_verbs_still_fail_closed,
                test_every_worktree_verb_has_a_refusal_and_a_check,
                test_no_worktree_refusals_say_what_the_verb_is_for,
+               test_the_pr_verb_refusals_say_no_tool_merges_and_name_pr_review,
                test_the_composers_and_the_dispatcher_say_the_same_refusal,
                test_the_construction_sites_give_both_halves_the_same_tree,
                test_no_other_call_site_builds_a_gate_without_a_worktree):
