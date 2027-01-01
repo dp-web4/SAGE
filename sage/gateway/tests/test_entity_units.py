@@ -239,10 +239,9 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
 
 
 def _switch(root):
-    """The confirmation of the last switch, as the dry run prints it: <copy>@<when current moved>."""
-    moved = subprocess.run(["stat", "-c", "%.2Y", str(root / "current")], capture_output=True, text=True,
-                           check=True).stdout.strip()
-    return f"--confirm-quiescent={os.readlink(root / 'current')}@{moved}"
+    """The confirmation of the last switch, as the dry run prints it: <copy>#<generation>-<nonce>."""
+    gen, copy, nonce, _ns = (root / ".switch").read_text().split()
+    return f"--confirm-quiescent={copy}#{gen}-{nonce}"
 
 
 def _three_deploys(tmp_path, between=None):
@@ -331,22 +330,49 @@ def test_a_prune_removes_only_on_the_operators_word_because_the_scan_cannot_see_
 def test_a_confirmation_holds_only_for_the_switch_it_names_even_when_current_comes_back_to_the_same_copy(tmp_path):
     # NOVA on #1055 r3: bind the operator's word to the switch. Processes started after one switch may predate the
     # next, so a word given before `current` moved again is refused, even when it moved back to the same copy.
+    # NOVA on #1062: a time is a bucket, not an identity. Here two switches follow at once, with no sleep, so they
+    # may share any clock reading; the generation and nonce still tell them apart.
     repo, root, (oldest, previous, current) = _three_deploys(tmp_path)
     said = _switch(root)
-    time.sleep(1.1)
-    assert _deploy(repo, root, "--rollback").returncode == 0 and os.readlink(root / "current") == previous
+    for _ in range(2):                                                     # away and straight back, same instant
+        assert _deploy(repo, root, "--rollback").returncode == 0
+    assert os.readlink(root / "current") == current and _switch(root) != said
+    assert _switch(root).split("#")[0] == said.split("#")[0]              # same copy, a later switch
     r = _deploy(repo, root, "--prune", "--apply", said)
     assert r.returncode == 1 and "is not the last switch" in r.stderr and "Nothing removed" in r.stderr
-    time.sleep(1.1)
     assert _deploy(repo, root, "--apply").returncode == 0 and os.readlink(root / "current") == current
-    assert _switch(root).split("@")[0] == said.split("@")[0] and _switch(root) != said   # same copy, a later switch
-    r = _deploy(repo, root, "--prune", "--apply", said)
+    r = _deploy(repo, root, "--prune", "--apply", said)                    # a redeploy of the same copy, too
     assert r.returncode == 1 and "is not the last switch" in r.stderr
     assert (root / oldest).is_dir() and not (root / ".prune.log").exists()
     r = _deploy(repo, root, "--prune", "--apply", _switch(root))
     assert r.returncode == 0 and f"removed   {oldest}" in r.stdout
     log = (root / ".prune.log").read_text()
     assert f"switch={_switch(root).split('=', 1)[1]} " in log
+
+
+def test_no_confirmation_is_taken_while_the_switch_record_is_missing_unfinished_wrong_or_not_a_record(tmp_path):
+    repo, root, (oldest, previous, current) = _three_deploys(tmp_path)
+    rec = root / ".switch"
+    good, said = rec.read_text(), _switch(root)
+    gen, copy, nonce, ns = good.split()
+    for text, why in (
+        (None, "no switch record"),                                        # a tree switched before records
+        (f"pending {int(gen) + 1} {previous} deadbeef\n", "did not finish"),  # a switch that stopped midway
+        (f"{gen} {previous} {nonce} {ns}\n", f"names {previous}, but current is {current}"),
+        ("not a record\n", "is not a switch record"),
+    ):
+        if text is None:
+            rec.unlink()
+        else:
+            rec.write_text(text)
+        for args in (("--prune",), ("--prune", "--apply", said)):
+            r = _deploy(repo, root, *args)
+            assert r.returncode == 1 and why in r.stderr and "nothing is removed" in r.stderr, (text, args)
+        assert (root / oldest).is_dir()
+    rec.write_text(good)
+    assert _deploy(repo, root, "--apply").returncode == 0                  # a switch writes a fresh record
+    assert int(_switch(root).split("#")[1].split("-")[0]) == int(gen) + 1
+    assert _deploy(repo, root, "--prune", "--apply", _switch(root)).returncode == 0 and not (root / oldest).exists()
 
 
 def test_deploy_rollback_and_prune_share_one_lock_and_refuse_while_it_is_held(tmp_path):
