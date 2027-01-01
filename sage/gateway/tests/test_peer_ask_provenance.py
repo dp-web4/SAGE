@@ -66,10 +66,19 @@ def test_an_ask_to_run_its_own_file_carries_where_it_is_and_that_its_seat_declin
     assert "[seat note, attached by sprout-being's seat, not written by sprout-being;" in sent
     assert "not an authorization or an execution receipt" in sent
     assert "scratch/test-os-open.py (sha " in sent and "a path in sprout-being's home" in sent
-    assert 'says "I did not run it"' in sent and "path-only" in sent
+    assert 'says "I did not run scratch/test-os-open.py"' in sent and "path-only" in sent
     assert "It asks for a run." in sent and "request_run" in sent and "`run`" in sent
     assert "has no execution of its own" not in sent
     assert env.result["seat_note_attached"].startswith("[seat note")
+
+
+def test_the_note_quotes_a_the_seat_decline_in_its_own_words():
+    d, home, published = _setup(["[request_run] The seat did not run scratch/test-os-open.py. It opens a device."])
+    env = d(BeingIntent("peer_ask", {"to": "cbp", "body": "Can you run scratch/test-os-open.py for me?"}), _ALLOW)
+    assert env.ok, env
+    sent = published[-1]
+    assert 'says "The seat did not run scratch/test-os-open.py"' in sent
+    assert '"I did not run' not in sent
 
 
 def test_the_note_names_no_host_and_does_not_say_the_recipient_lacks_the_file():
@@ -120,7 +129,7 @@ def test_a_receipt_for_a_file_since_changed_is_path_only_beside_the_current_dige
     sent = published[-1]
     assert env.ok
     assert "sha " + hashlib.sha256(f.read_bytes()).hexdigest()[:12] in sent
-    assert 'says "I ran it"' in sent
+    assert 'says "I ran scratch/test-os-open.py"' in sent
     assert "historical, path-only record that does not say which bytes ran" in sent
 
 
@@ -130,7 +139,7 @@ def test_a_receipt_outside_the_searched_window_is_not_found_and_says_only_that()
     d, home, published = _setup(old + filler)
     env = d(BeingIntent("peer_ask", {"to": "legion", "body": "scratch/test-os-open.py ran fine"}), _ALLOW)
     sent = published[-1]
-    assert env.ok and 'says "I ran it"' not in sent
+    assert env.ok and 'says "I ran scratch/test-os-open.py"' not in sent
     assert "no seat run receipt names it in the last 400 turns" in sent
     assert "older turns were not checked" in sent and "never ran" not in sent
 
@@ -158,7 +167,7 @@ def test_in_the_seat_conversation_only_the_seats_own_turns_are_receipts(tmp_path
     assert "the seat's latest receipt" not in d._seat_run_receipt("scratch/check.py")
     conv.append(tmp_path, "the-seat", speaker="the-seat",
                 text="[request_run] I ran scratch/check.py.", enforce_write=False)
-    assert 'says "I ran it"' in d._seat_run_receipt("scratch/check.py")
+    assert 'says "I ran scratch/check.py"' in d._seat_run_receipt("scratch/check.py")
 
 
 def test_two_seat_shaped_conversations_and_no_configured_name_is_ambiguous(tmp_path, monkeypatch):

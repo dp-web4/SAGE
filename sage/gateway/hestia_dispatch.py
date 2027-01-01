@@ -1844,11 +1844,15 @@ class HestiaF1aDispatcher:
                     continue          # only the seat's own turns are the seat's receipts
                 m = _SEAT_RUN_LINE.match(str(t.get("text", "")).split("\n", 1)[0])
                 if m and m.group(2).rstrip(".") == rel:
-                    last = (t.get("seq"), m.group(1))
+                    # QUOTE THE RECEIPT'S OWN WORDS (2027-01-01): this rendered every match as
+                    # "I <verb> it", so a "The seat did not run X" decline (SAGE #856's head) went
+                    # to a peer, and back to the being in its peer_ask result, as a first-person
+                    # quote the seat never wrote. The quoted span is now the matched text itself.
+                    last = (t.get("seq"), m.group(0)[len("[request_run] "):].rstrip("."))
             if last is None:
                 return (f"no seat run receipt names it in the last {self._ASK_RECEIPT_WINDOW} turns "
                         f"of the seat conversation (older turns were not checked)")
-            return (f"the seat's latest receipt naming this path (seq {last[0]}) says \"I {last[1]} it\": "
+            return (f"the seat's latest receipt naming this path (seq {last[0]}) says \"{last[1]}\": "
                     f"a historical, path-only record that does not say which bytes ran, so it is not "
                     f"evidence about the bytes above")
         except Exception:
