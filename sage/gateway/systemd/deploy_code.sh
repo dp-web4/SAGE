@@ -11,7 +11,7 @@
 #   bash sage/gateway/systemd/deploy_code.sh --verify              # compare `current` with its commit
 #   sudo bash sage/gateway/systemd/deploy_code.sh --rollback       # point `current` at the previous deploy
 #   sudo bash sage/gateway/systemd/deploy_code.sh --prune          # lists the copies it would remove
-#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply --confirm-quiescent   # removes them
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply --confirm-quiescent=<what the dry run printed>
 #
 # Every deploy leaves a whole copy behind. --prune removes every copy that neither `current` nor `previous` points
 # at, and any unfinished one; those two are always kept, so --rollback still works after it.
@@ -21,7 +21,13 @@
 # no process does: a Python process that has finished importing holds no file of its copy open, and one that put a
 # copy on its path through its environment names it nowhere this script looks. So --prune --apply removes nothing
 # unless the operator also says --confirm-quiescent: every process that runs SAGE code was started, or restarted
-# through its unit, after `current` last moved. The dry run prints that moment.
+# through its unit, after `current` last moved, and no copy but `current` and `previous` is still wanted (to go
+# back to, or for any other use). The dry run prints that moment.
+#
+# The confirmation names the switch it is about (NOVA on #1055, revision 3): the dry run prints it as
+# <copy>@<time current moved, to the hundredth of a second>, and --confirm-quiescent=<that> is checked against
+# `current` after the lock is held. Once `current` moves, even back to the same copy, the old confirmation is
+# refused, since it spoke of processes started before a switch that is no longer the last one.
 #
 # The scan is supplemental evidence, and it can only stop a prune, never permit one. It reads each process's
 # executable, working directory, root, open and mapped files, and the words of its command line. A process that
@@ -55,7 +61,10 @@ for a in "$@"; do
     --verify) mode=verify ;;
     --rollback) mode=rollback ;;
     --prune) prune=1 ;;
-    --confirm-quiescent) quiescent=1 ;;
+    --confirm-quiescent=?*) quiescent=${a#--confirm-quiescent=} ;;
+    --confirm-quiescent|--confirm-quiescent=)
+      echo "--confirm-quiescent names the switch it confirms: run --prune and pass the --confirm-quiescent=... it prints" >&2
+      exit 2 ;;
     -*) echo "unknown option $a" >&2; exit 2 ;;
     *) rev=$a ;;
   esac
@@ -94,8 +103,7 @@ scan() {
   # In hundredths of a second: whole seconds put a process started just after the switch into the switch's second.
   while read -r k v; do [ "$k" != btime ] || btime=$v; done < /proc/stat
   hz=$(getconf CLK_TCK)
-  switched=$(stat -c %.2Y "$ROOT/current")
-  switched=${switched/./}
+  switched=${moved/./}                                      # the one reading, taken under the lock
   stale=
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
@@ -132,21 +140,30 @@ if [ -n "$prune" ]; then
   [ "$mode" = dry ] || [ "$mode" = apply ] || { echo "--prune goes alone, or with --apply" >&2; exit 2; }
   # Without `current` there is no telling which copy is in use, so nothing is offered for removal.
   [ -L "$ROOT/current" ] && [ -d "$ROOT/current/" ] || { echo "no current deploy at $ROOT: nothing is pruned without one" >&2; exit 1; }
-  switched_at=$(date -d "@$(stat -c %Y "$ROOT/current")" '+%F %T')
   if [ "$mode" = apply ]; then
     [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
     if [ -z "$quiescent" ]; then
       echo "a prune removes copies only on the operator's word that every process running SAGE code was started or" >&2
-      echo "restarted after current last moved ($switched_at). Not seeing a process use a copy does not prove that" >&2
-      echo "none does. Restart them through their units, then add --confirm-quiescent. Nothing removed." >&2
+      echo "restarted after current last moved, and that no copy but current and previous is wanted. Not seeing a" >&2
+      echo "process use a copy does not prove that none does. Restart them through their units, run --prune, and add" >&2
+      echo "the --confirm-quiescent=... it prints. Nothing removed." >&2
       exit 1
     fi
     take_lock
   fi
   [ "$(id -u)" = 0 ] || echo "not root: only $(id -un)'s own processes can be read, so another user's use of a copy is not seen"
   # By where each link ends up, not by how it is written: a link somebody rewrote as a full path still keeps its copy.
-  # Read after the lock is held, so neither link can move between this and the last removal.
+  # Read after the lock is held, so neither link can move between this and the last removal; the switch the
+  # operator confirmed is checked here too.
   cur=$(basename "$(readlink -f "$ROOT/current")")
+  moved=$(stat -c %.2Y "$ROOT/current")
+  switched_at=$(date -d "@${moved%.*}" '+%F %T')
+  switch="$cur@$moved"
+  if [ "$mode" = apply ] && [ "$quiescent" != "$switch" ]; then
+    echo "--confirm-quiescent=$quiescent is not the last switch: current is $switch (moved $switched_at)." >&2
+    echo "The confirmation speaks of processes started before the switch it names. Confirm this one. Nothing removed." >&2
+    exit 1
+  fi
   prev=
   [ ! -L "$ROOT/previous" ] || prev=$(basename "$(readlink -f "$ROOT/previous")")
   keep=" $cur $prev "
@@ -183,14 +200,15 @@ if [ -n "$prune" ]; then
   done
   echo "kept     $keep"
   if [ -n "${removed:-}" ]; then
-    printf '%s confirmed-quiescent-by=%s current-moved=%s kept=%s removed=%s\n' "$(date '+%F %T %z')" \
-      "${SUDO_USER:-$(id -un)}" "$switched_at" "$(echo $keep)" "$(echo $removed)" >> "$ROOT/.prune.log"
+    printf '%s confirmed-quiescent-by=%s switch=%s current-moved=%s kept=%s removed=%s\n' "$(date '+%F %T %z')" \
+      "${SUDO_USER:-$(id -un)}" "$switch" "$switched_at" "$(echo $keep)" "$(echo $removed)" >> "$ROOT/.prune.log"
   fi
   if [ "$n" = 0 ]; then echo "nothing to prune"
   elif [ "$mode" = dry ]; then
     echo
     echo "dry run: nothing changed. current last moved at $switched_at. Once every process that runs SAGE code was"
-    echo "started or restarted after that, add --apply --confirm-quiescent (as root)."
+    echo "started or restarted after that, and no copy above is still wanted, add (as root):"
+    echo "  --apply --confirm-quiescent=$switch"
   fi
   exit 0
 fi
