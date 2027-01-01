@@ -136,6 +136,43 @@ run
 if [ "$(cat "$T/rc")" -eq 0 ] && grep -q "HEALTH: ALARM: 3 stuck" "$T/out" && ! grep -q "systemctl restart" "$T/calls.log"
 then pass "a stuck alarm is shown, exit 0, no restart"
 else fail "stuck shown" "rc=$(cat "$T/rc") $(cat "$T/out")"; fi
+
+# COMPOSED (Sprout/Nova HOLD on #1059): the two cases above feed the watchdog a preselected ALARM line. Here the
+# REAL beat_health reads a real record. In the common gate outage every beat tries 3+ acts and the gate refuses
+# them all, so each beat is CLASS stuck and FLAG gate_down. Until the producer's precedence fix, that read as
+# "ALARM: 3 stuck", and the watchdog printed HEALTH and exited 0 through the whole outage.
+REAL_REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+beats_refused() {  # $1 = the rule every act was refused under
+    for i in 0 1 2; do
+        printf '{"ts":"2026-12-31T0%s:00:00Z","explore":{"reply":"","trace":[' "$i"
+        for j in 0 1 2; do
+            [ "$j" -gt 0 ] && printf ','
+            printf '{"effector":"memory_write","args":{},"ok":false,"refused":true,"error":"x","rule":"%s"}' "$1"
+        done
+        printf ']},"reflect":null,"answer":null}\n'
+    done
+}
+real_run() { SAGE_PY=python3 SAGE_REPO="$REAL_REPO" bash "$WATCHDOG" > "$T/out" 2>&1; echo $? > "$T/rc"; }
+
+echo "== composed: a gate outage whose beats are all stuck is said as GATE by the real producer"
+beats_refused gate.unreachable > "$T/inst/heartbeats.jsonl"
+: > "$T/calls.log"
+real_run
+if [ "$(cat "$T/rc")" -eq 3 ] && grep -q "GATE: ALARM: 3 gate_down" "$T/out" && ! grep -q "HEALTH:" "$T/out"
+then pass "three gate-refused stuck beats: GATE line, exit 3"
+else fail "composed gate down" "rc=$(cat "$T/rc") $(cat "$T/out")"; fi
+if grep -qE "systemctl restart|curl -m" "$T/calls.log"
+then fail "composed gate down" "probed or restarted the model: $(cat "$T/calls.log")"
+else pass "and the model is neither probed nor restarted"; fi
+
+echo "== composed control: the same beats refused by LAW are still stuck, shown, exit 0"
+beats_refused mrh.path > "$T/inst/heartbeats.jsonl"
+: > "$T/calls.log"
+real_run
+if [ "$(cat "$T/rc")" -eq 0 ] && grep -q "HEALTH: ALARM: 3 stuck" "$T/out" && ! grep -q "GATE:" "$T/out"
+then pass "three law-refused stuck beats: HEALTH line, exit 0"
+else fail "composed stuck" "rc=$(cat "$T/rc") $(cat "$T/out")"; fi
+echo '{}' > "$T/inst/heartbeats.jsonl"
 printf '0\n' > "$T/health"
 
 echo "== the deadline (Nova, HOLD on #962): a model that never answers still gets its restart"

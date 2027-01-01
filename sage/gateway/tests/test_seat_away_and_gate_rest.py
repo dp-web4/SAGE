@@ -312,6 +312,33 @@ def test_a_mute_alarm_still_wins():
     assert s["alarm"].startswith("1 mute"), "the watchdog's mute probe keys on this line"
 
 
+def _stuck_beat(ts, rule="gate.unreachable"):
+    t = {"effector": "memory_write", "args": {}, "ok": False, "refused": True, "error": "x", "rule": rule}
+    return {"ts": ts, "explore": {"reply": "", "trace": [dict(t), dict(t), dict(t)]}, "reflect": None,
+            "answer": None}
+
+
+def test_a_gate_outage_that_reads_as_stuck_alarms_as_gate_down():
+    # The common outage shape (PR #1059 review): every beat tries 3+ acts, the gate refuses them all, so each
+    # beat is CLASS stuck and FLAG gate_down. The watchdog acts on which alarm is named, so gate_down must win.
+    beats = [_stuck_beat(f"2026-12-31T0{i}:00:00Z") for i in range(3)]
+    r = bh.classify(beats[0])
+    assert r["cls"] == "stuck" and "gate_down" in r["flags"]
+    assert bh.summary(beats)["alarm"] == "3 gate_down beat(s) in a row, newest 2026-12-31T02:00:00Z"
+
+
+def test_a_stuck_streak_under_law_still_alarms_as_stuck():
+    beats = [_stuck_beat(f"2026-12-31T0{i}:00:00Z", rule="mrh.path") for i in range(3)]
+    assert bh.summary(beats)["alarm"] == "3 stuck beat(s) in a row, newest 2026-12-31T02:00:00Z"
+
+
+def test_a_short_gate_streak_does_not_hide_a_longer_stuck_one():
+    # Gate down for 1 beat (below its threshold of 3) on top of a stuck streak of 4: the stuck alarm stands.
+    beats = [_stuck_beat(f"2026-12-31T0{i}:00:00Z", rule="mrh.path") for i in range(3)]
+    beats.append(_stuck_beat("2026-12-31T03:00:00Z"))
+    assert bh.summary(beats)["alarm"] == "4 stuck beat(s) in a row, newest 2026-12-31T03:00:00Z"
+
+
 def test_check_exits_3_on_a_gate_down_streak(tmp_path, capsys):
     (tmp_path / "heartbeats.jsonl").write_text(
         "\n".join(json.dumps(_beat(f"2026-12-06T0{i}:00:00Z")) for i in range(3)) + "\n")
