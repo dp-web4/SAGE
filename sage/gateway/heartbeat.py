@@ -6698,11 +6698,19 @@ def main(argv=None) -> int:
         (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
     # NOR MUST REPLIES THAT WAIT (SAGE #1064). Undelivered replies are offered again, so if they are what tips the
     # seed over, every later beat would be refused on them too. They wait for a beat with room, and the record says so.
+    # The being is told they wait (nomad on #1071: an answered ask must not look unanswered), unless that line is
+    # itself what does not fit: then it goes too.
     if (isinstance(_seed_iv, dict) and _seed_iv.get("still_refused")
             and (_fr_block := (forum_replies or {}).get("block"))):
-        inbox = inbox.replace("\n\n" + _fr_block, "")
+        _inbox_bare = inbox.removesuffix("\n\n" + _fr_block)
+        _n = len(forum_replies["offered"]) + int(forum_replies.get("waiting") or 0)
         forum_replies = {**forum_replies, "block": "", "offered": [], "withheld_for_room": forum_replies["offered"]}
+        inbox = _inbox_bare + (f"\n\n{_n} replies to your asks are waiting for a beat with room." if _n != 1 else
+                               "\n\n1 reply to your asks is waiting for a beat with room.")
         (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
+        if isinstance(_seed_iv, dict) and _seed_iv.get("still_refused"):
+            inbox = _inbox_bare
+            (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
     if _seed_rung != conv_rung:
         conv_rung, state_block = _seed_rung, _states[_seed_rung]
     _conv_dir_plan = None
