@@ -98,6 +98,68 @@ class IdentityAnchorTests(unittest.TestCase):
         self.assertEqual(attestation['anchor_type'], 'software')
         self.assertEqual(attestation['trust_ceiling'], 0.4)
 
+    def test_recorded_hardware_anchor_is_priced_as_software_on_load(self):
+        """The read-side twin of the downgrade above.
+
+        The seal side refuses to WRITE an anchor it cannot deliver, but a manifest already on
+        disk -- written before that fix, or edited by hand -- used to be believed on READ:
+        the legacy branch priced the recorded anchor_type string, the new-format branch took
+        trust_ceiling straight from the file. Either way "tpm2" loaded at 1.0 for a secret
+        this provider can only unseal by XOR. Mirrors the rust
+        `recorded_hardware_anchor_is_priced_as_software_on_load`."""
+        import contextlib
+        import io
+        import json
+        claims = {
+            'legacy_tpm2': {'identity': {'name': 't', 'lct': 'lct://test'},
+                            'anchor_type': 'tpm2', 'trust_ceiling': 1.0},
+            'new_tpm2': {'name': 't', 'lct_id': 'lct://test',
+                         'anchor_type': 'tpm2', 'trust_ceiling': 1.0},
+            'new_software_inflated': {'name': 't', 'lct_id': 'lct://test',
+                                      'anchor_type': 'software', 'trust_ceiling': 0.85},
+        }
+        for label, claim in claims.items():
+            with self.subTest(claim=label):
+                directory = Path(tempfile.mkdtemp(prefix=f'sage-load-{label}-'))
+                self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+                (directory / 'identity.json').write_text(json.dumps(claim))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    manifest = IdentityProvider(str(directory)).manifest
+                self.assertEqual(manifest.anchor_type, 'software')
+                self.assertEqual(manifest.trust_ceiling, 0.4)
+                self.assertIn('can only unseal a software secret', out.getvalue(),
+                              'the correction must be said, not made silently')
+
+    def test_honest_manifest_loads_without_a_correction(self):
+        """The control: a software manifest at 0.4 is not rewritten or warned about."""
+        import contextlib
+        import io
+        self._init('software')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            manifest = IdentityProvider(str(self.instance_dir)).manifest
+        self.assertEqual((manifest.anchor_type, manifest.trust_ceiling), ('software', 0.4))
+        self.assertNotIn('can only unseal', out.getvalue())
+
+    def test_tampered_manifest_authorizes_and_attests_at_the_software_ceiling(self):
+        """End to end: a real identity whose manifest is then rewritten to claim tpm2 still
+        authorizes (same secret), and the attestation peers read says software, 0.4."""
+        import json
+        self._init('software')
+        path = self.instance_dir / 'identity.json'
+        data = json.loads(path.read_text())
+        data['anchor_type'] = 'tpm2'
+        data['trust_ceiling'] = 1.0
+        path.write_text(json.dumps(data))
+        reloaded = IdentityProvider(str(self.instance_dir))
+        ctx = reloaded.authorize()
+        self.assertIsNotNone(ctx)
+        self.assertEqual(ctx.anchor_type, 'software')
+        attestation = reloaded.get_attestation()
+        self.assertEqual(attestation['anchor_type'], 'software')
+        self.assertEqual(attestation['trust_ceiling'], 0.4)
+
     def _copy_identity(self, dst):
         for name in ('identity.json', 'identity.sealed', 'identity.attest.json'):
             shutil.copy(self.instance_dir / name, dst / name)

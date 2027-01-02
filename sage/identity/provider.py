@@ -39,6 +39,11 @@ except ImportError:
     }
 
 
+# The only anchor this provider can actually unseal with (see `_unseal_secret`). When a
+# hardware path lands, this becomes the set of anchors `_unseal_secret` really implements.
+UNSEAL_ANCHOR = 'software'
+
+
 @dataclass
 class IdentityManifest:
     """Layer A: public identity information. Readable by anyone."""
@@ -299,8 +304,30 @@ class IdentityProvider:
                     k: v for k, v in data.items()
                     if k in IdentityManifest.__dataclass_fields__
                 })
-        except (json.JSONDecodeError, IOError, KeyError):
+        except (json.JSONDecodeError, IOError, KeyError, TypeError):
             self._manifest = None
+        if self._manifest is not None:
+            self._price_on_load(self._manifest)
+
+    @staticmethod
+    def _price_on_load(manifest: 'IdentityManifest'):
+        """Price a manifest read from disk by how its secret is actually held.
+
+        `_seal_secret` already refuses to WRITE an anchor it cannot deliver; this is the
+        same rule on READ. `_unseal_secret` only knows the software XOR paths, so whatever
+        the file records, a secret this provider can open is a software-held secret. Without
+        this, a manifest written before the seal-side fix, or edited by hand, that says
+        "tpm2" (legacy branch) or "trust_ceiling": 1.0 (new-format branch) loads at 1.0.
+        Mirrors `price_on_load` in the Rust provider.
+        """
+        priced = TRUST_CEILINGS.get(UNSEAL_ANCHOR, 0.4)
+        if manifest.anchor_type != UNSEAL_ANCHOR or manifest.trust_ceiling != priced:
+            print(f"[Identity] manifest records anchor '{manifest.anchor_type}' "
+                  f"(ceiling {manifest.trust_ceiling}), but this provider can only unseal a "
+                  f"{UNSEAL_ANCHOR} secret; loading it as anchor '{UNSEAL_ANCHOR}', "
+                  f"ceiling {priced}")
+            manifest.anchor_type = UNSEAL_ANCHOR
+            manifest.trust_ceiling = priced
 
     def _save_manifest(self):
         """Save the public manifest.

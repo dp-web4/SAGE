@@ -20,6 +20,30 @@ fn trust_ceiling_for(anchor_type: &str) -> f64 {
         .unwrap_or(0.4)
 }
 
+/// The only anchor this provider can actually unseal with. `unseal_secret` XORs against
+/// `derive_machine_key_v2` and nothing else, so whatever a manifest on disk SAYS, a secret
+/// this provider can open is a software-held secret. When a hardware path lands, this
+/// becomes the set of anchors `unseal_secret` really implements.
+const UNSEAL_ANCHOR: &str = "software";
+
+/// Price a manifest read from disk by how its secret is actually held, not by what the file
+/// records. `seal_secret` already refuses to WRITE an anchor it cannot deliver; this is the
+/// same rule on READ. Without it, a manifest written before that fix, or edited by hand,
+/// that says `"tpm2"` (legacy branch) or `"trust_ceiling": 1.0` (new-format branch) would
+/// load at 1.0 for a secret that is XORed against a machine key.
+fn price_on_load(manifest: &mut IdentityManifest) {
+    let priced = trust_ceiling_for(UNSEAL_ANCHOR);
+    if manifest.anchor_type != UNSEAL_ANCHOR || manifest.trust_ceiling != priced {
+        eprintln!(
+            "[identity] manifest records anchor '{}' (ceiling {}), but this provider can only \
+             unseal a {} secret; loading it as anchor '{}', ceiling {}",
+            manifest.anchor_type, manifest.trust_ceiling, UNSEAL_ANCHOR, UNSEAL_ANCHOR, priced
+        );
+        manifest.anchor_type = UNSEAL_ANCHOR.to_string();
+        manifest.trust_ceiling = priced;
+    }
+}
+
 fn now_epoch() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -240,6 +264,9 @@ impl IdentityProvider {
             });
         } else {
             self.manifest = serde_json::from_value(json).ok();
+        }
+        if let Some(m) = self.manifest.as_mut() {
+            price_on_load(m);
         }
     }
 
@@ -688,6 +715,52 @@ mod tests {
         assert!(provider.authorize().is_some());
         assert_eq!(provider.manifest().unwrap().anchor_type, "software");
 
+        cleanup(&dir);
+    }
+
+    /// The read-side twin of the test above: a manifest already on disk that CLAIMS a
+    /// hardware anchor (written before the seal-side fix, or edited by hand) must load at the
+    /// software ceiling, in both manifest formats, and the attestation must say so too.
+    #[test]
+    fn recorded_hardware_anchor_is_priced_as_software_on_load() {
+        for (name, claim) in [
+            ("load_legacy_tpm2", serde_json::json!({
+                "identity": {"name": "t", "lct": "lct://test", "public_key_fingerprint": ""},
+                "anchor_type": "tpm2", "trust_ceiling": 1.0
+            })),
+            ("load_new_tpm2", serde_json::json!({
+                "name": "t", "lct_id": "lct://test", "anchor_type": "tpm2", "trust_ceiling": 1.0
+            })),
+            ("load_new_software_inflated", serde_json::json!({
+                "name": "t", "lct_id": "lct://test", "anchor_type": "software", "trust_ceiling": 0.85
+            })),
+        ] {
+            let dir = temp_dir(name);
+            fs::write(dir.join("identity.json"), claim.to_string()).unwrap();
+            let mut provider = IdentityProvider::new(&dir);
+            let m = provider.manifest().unwrap();
+            assert_eq!(m.anchor_type, "software", "{name}");
+            assert_eq!(m.trust_ceiling, 0.4, "{name}");
+            cleanup(&dir);
+        }
+
+        // End to end: a real identity whose manifest is then rewritten to claim tpm2.
+        let dir = temp_dir("load_tampered_then_authorize");
+        let mut provider = IdentityProvider::new(&dir);
+        provider.initialize("test", "lct://test", "m", "model:1b", "software");
+        let path = dir.join("identity.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        json["anchor_type"] = "tpm2".into();
+        json["trust_ceiling"] = 1.0.into();
+        fs::write(&path, json.to_string()).unwrap();
+
+        let mut reloaded = IdentityProvider::new(&dir);
+        assert!(reloaded.authorize().is_some());
+        assert_eq!(reloaded.manifest().unwrap().trust_ceiling, 0.4);
+        let attest = reloaded.get_attestation().unwrap();
+        assert_eq!(attest["anchor_type"], "software");
+        assert_eq!(attest["trust_ceiling"], 0.4);
         cleanup(&dir);
     }
 

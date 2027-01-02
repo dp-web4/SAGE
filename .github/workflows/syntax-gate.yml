@@ -65,6 +65,23 @@ jobs:
           python -m pytest -q
           sage/gateway/tests/test_preflight_cpt_per_model.py
 
+  identity-anchor:
+    # A being's trust ceiling is priced by how its key is actually held, on write AND on
+    # read, and nothing that merely detects a TPM/TrustZone device claims Level 5.
+    # stdlib unittest, no dependencies. The Rust mirror lives in
+    # sage-rs/sage-lib/src/identity/provider.rs and is not run here (no cargo job yet).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check anchor pricing and capability levels
+        run: >-
+          python -m unittest -v
+          sage.tests.test_identity_provider_anchor
+          sage.tests.test_canonical_lct_levels
+
   search-verb:
     # The being's `search` verb: what it composes, what the law is shown, where the dispatcher
     # confines it, and what the being is told. Hermetic (real git/grep/find on temp dirs, a fake
