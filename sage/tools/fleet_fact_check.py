@@ -539,8 +539,84 @@ def check_daemon_build(rep: Report, machine: str, fleet: dict, fetch: bool = Tru
     rep.add(status, name, detail)
 
 
+# ── entry-point status date (SAGE #1044) ─────────────────────────────────────
+# A cold reader enters through one of five files, and each states "the status is
+# as of <date>". #1044's failure is one of them naming an older date than the rest,
+# so the reader who happened to land there reads an old status as current. This
+# compares the DATE only: none of the five names a source revision yet (cbp seat,
+# 2027-01-01), and a revision check over a field that does not exist would be
+# UNDETERMINED forever, a finding nobody can clear.
+#
+# Each pattern is anchored to the one line that carries the status date. A file
+# can hold other dates (README has the 2026-09-08 census and the 10-28 delta), and
+# a loose "first date in the file" would compare the wrong fact and agree.
+
+_ISO = r"(\d{4}-\d{2}-\d{2})"
+_LONG = r"([A-Z][a-z]+ \d{1,2}, \d{4})"
+
+ENTRY_POINTS: list[tuple[str, str]] = [
+    ("AGENTS.md", r"\*\*Current framing refreshed:\*\*\s*" + _ISO),
+    ("repo-index.yaml", r'^\s*last_updated:\s*"?' + _ISO + r'"?\s*$'),
+    ("sage/docs/LATEST_STATUS.md", r"^# SAGE public status · " + _ISO),
+    ("README.md", r"^\*\*" + _LONG + r"\*\* · \[Public status\]"),
+    ("llms.txt", r"\[Start with dated status\]\([^)]*\):\s*" + _LONG),
+]
+
+
+def parse_status_date(s: str) -> date | None:
+    """ISO or 'December 27, 2026'. Anything else is None, never a guess."""
+    for fmt in ("%Y-%m-%d", "%B %d, %Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def entry_point_dates(root: Path = REPO, points=ENTRY_POINTS) -> list[tuple[str, date | None, str]]:
+    """(file, date or None, why-None). A marker must match EXACTLY once: zero means the
+    line moved or was reworded, two means the check cannot know which one a reader sees."""
+    out = []
+    for rel, pat in points:
+        p = root / rel
+        try:
+            text = p.read_text(encoding="utf-8")
+        except Exception as e:
+            out.append((rel, None, f"unreadable ({type(e).__name__})"))
+            continue
+        hits = re.findall(pat, text, re.M)
+        if len(hits) != 1:
+            out.append((rel, None, f"status-date marker matched {len(hits)} times, expected 1"))
+            continue
+        d = parse_status_date(hits[0])
+        out.append((rel, d, "" if d else f"unparseable date {hits[0]!r}"))
+    return out
+
+
+def check_entry_point_dates(rep: Report, root: Path = REPO, points=ENTRY_POINTS) -> None:
+    rows = entry_point_dates(root, points)
+    name = "entry points name one status date"
+    unread = [f"{f}: {why}" for f, d, why in rows if d is None]
+    if unread:
+        # Not ok: a file the check could not read is a file it did not compare.
+        rep.add(UNDETERMINED, name, "; ".join(unread))
+    dated = [(f, d) for f, d, _ in rows if d is not None]
+    if not dated:
+        return
+    newest = max(d for _, d in dated)
+    behind = [f"{f} says {d.isoformat()}" for f, d in dated if d != newest]
+    if behind:
+        rep.add(DIVERGE, name,
+                f"newest is {newest.isoformat()}, but " + "; ".join(behind)
+                + " — a reader who enters there reads an older status as current (#1044)")
+    elif not unread:
+        rep.add(OK, name, f"all {len(dated)} say {newest.isoformat()}: " + ", ".join(f for f, _ in dated))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Compare published fleet facts against their sources.")
+    ap.add_argument("--entry-points", action="store_true",
+                    help="run ONLY the offline entry-point status-date check (the CI gate)")
     ap.add_argument("--machine", default=os.getenv("SAGE_MACHINE", ""),
                     help="machine to check locally (default $SAGE_MACHINE)")
     ap.add_argument("--site", default=SITE_URL, help="published site URL")
@@ -549,6 +625,15 @@ def main() -> int:
                     help="how stale a dated census row may be before it is a finding")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     args = ap.parse_args()
+
+    if args.entry_points:
+        # Kept apart from the default run on purpose: that run needs a fleet.json row for
+        # this host and reports --no-site as UNDETERMINED, so it can never exit 0 on a CI
+        # runner. This mode reads five tracked files and nothing else.
+        rep = Report()
+        check_entry_point_dates(rep)
+        print(rep.render(args.json))
+        return 0 if rep.bad == 0 else 3
 
     rep = Report()
     fleet, legacy = load_json(FLEET_JSON), load_json(LEGACY_JSON)
@@ -570,6 +655,7 @@ def main() -> int:
                 f"cannot read the legacy manifest: {legacy['__error__']}")
     else:
         check_manifest_pair(rep, fleet, legacy)
+    check_entry_point_dates(rep)
 
     if args.no_site:
         rep.add(UNDETERMINED, "published site checks", "skipped by --no-site")
