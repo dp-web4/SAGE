@@ -146,10 +146,15 @@ EVID="$PRIVATE/supervisor/log_mcnugget.md"
 TODAY=$(date +'%Y-%m-%d')
 ENTRY="- $(date -u +'%H:%M UTC') — ${REPO_LINE}; ${RECENT_FORUM:-0} forum posts/24h; inbox: ${INBOX_N:-0}${GOV_LINE}"
 mkdir -p "$(dirname "$EVID")"
-EVID="$EVID" TODAY="$TODAY" ENTRY="$ENTRY" python3 - <<'PY'
+# The new log is written beside the old one and moved over it only once complete. A plain
+# open(p, "w") empties the file first, so a failed write lost the whole log: ENTRY can end in half a
+# character (supervisor_steps.sh cuts by bytes in the C locale), which Python refuses to encode. Found
+# by HUB, 2026-12-17. Bad bytes in ENTRY are now written as U+FFFD.
+if EVID="$EVID" TODAY="$TODAY" ENTRY="$ENTRY" python3 - <<'PY'
 import os, re
-p, today, entry = os.environ["EVID"], os.environ["TODAY"], os.environ["ENTRY"]
-lines = open(p).read().splitlines(True) if os.path.exists(p) else []
+p, today = os.environ["EVID"], os.environ["TODAY"]
+entry = os.environb[b"ENTRY"].decode("utf-8", "replace")
+lines = open(p, encoding="utf-8", errors="replace").read().splitlines(True) if os.path.exists(p) else []
 # Preserve any leading title/preamble (everything before the first "## YYYY-MM-DD"), then
 # insert today's entry as the newest dated section — newest-at-top, title stays on top.
 hdr = re.compile(r"^## \d{4}-\d{2}-\d{2}\s*$")
@@ -164,9 +169,20 @@ if rest and rest[0].strip() == f"## {today}":
     rest.insert(1, entry + "\n")                 # same day -> append under existing header
 else:
     rest = [f"## {today}\n", entry + "\n", "\n"] + rest
-open(p, "w").write("".join(pre + rest))
+tmp = p + ".tmp"
+try:
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("".join(pre + rest))
+    os.replace(tmp, p)
+finally:
+    if os.path.isfile(tmp):
+        os.unlink(tmp)
 PY
-echo "[McNugget-Supervisor] evidence emitted -> supervisor/log_mcnugget.md"
+then
+    echo "[McNugget-Supervisor] evidence emitted -> supervisor/log_mcnugget.md"
+else
+    echo "[McNugget-Supervisor] *** evidence NOT emitted; supervisor/log_mcnugget.md left as it was ***" >&2
+fi
 
 # === 3c. FLEET-FACT DIVERGENCE CHECK ===
 # Compare the published facts against their sources and report, loudly, when two
