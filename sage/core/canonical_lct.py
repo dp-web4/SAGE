@@ -11,14 +11,19 @@ Implements Web4 canonical LCT specification with hardware binding support.
 
 **Implements**: Web4 canonical format `lct:web4:{entity_type}:{hash}`
 
-**Hardware Binding**: Multi-platform support
-- TrustZone (Thor/AGX platforms)
-- TPM2 (Sprout/Orin/Legion platforms)
-- Software fallback (any platform)
+**Hardware Binding**: NOT IMPLEMENTED. Every provider this module can load binds in
+software. The TrustZone and TPM2 providers below only notice that the platform HAS such a
+device; no key is created in it. (The real `sage.core.lct_binding` package this module
+tries to import first does not exist in SAGE, so the fallbacks are what always runs.)
+- TrustZone detected (Thor/AGX): binding simulated, recorded as `trustzone_simulated`
+- TPM2 detected (Sprout/Orin/Legion): binding simulated, recorded as `tpm2_simulated`
+- Software (any platform)
 
 **Capability Levels**:
-- Level 3: Software binding (file-based keys)
-- Level 5: Hardware binding (TrustZone/TPM2)
+- Level 3: Software binding (file-based keys) -- every provider here, today
+- Level 5: Hardware binding -- reserved for a key that actually lives in TPM2/TrustZone.
+  Session 161 reported "TPM2, Level 5" on Sprout; that meant /dev/tpm0 existed, not that a
+  key was sealed in it.
 
 Created: Session 161 (2026-01-04)
 Author: Thor (autonomous SAGE research)
@@ -111,7 +116,9 @@ except ImportError as e:
         created_at: str = ""
 
         def is_hardware_bound(self) -> bool:
-            return self.hardware_type not in ("none", "software")
+            # A simulated binding is not a hardware binding, whatever device it noticed.
+            return (self.hardware_type not in ("none", "software")
+                    and not self.hardware_type.endswith("_simulated"))
 
     @dataclass
     class MRH:
@@ -207,10 +214,11 @@ except ImportError as e:
                 hardware_anchor=hashlib.sha256(self.platform_name.encode()).hexdigest()[:16],
                 created_at=datetime.now(timezone.utc).isoformat()
             )
+            # Level 3, not 5: no key is created in TrustZone; this is software binding.
             return LCT(
                 lct_id=lct_id,
                 entity_type=entity_type,
-                capability_level=5,
+                capability_level=3,
                 binding=binding,
                 mrh=MRH(),
                 t3=T3Tensor(),
@@ -231,10 +239,11 @@ except ImportError as e:
                 hardware_anchor=hashlib.sha256(self.platform_name.encode()).hexdigest()[:16],
                 created_at=datetime.now(timezone.utc).isoformat()
             )
+            # Level 3, not 5: /dev/tpm0 exists, but no key is created in the TPM.
             return LCT(
                 lct_id=lct_id,
                 entity_type=entity_type,
-                capability_level=5,
+                capability_level=3,
                 binding=binding,
                 mrh=MRH(),
                 t3=T3Tensor(),
@@ -297,8 +306,8 @@ class CanonicalLCTManager:
     Features:
     - Platform-aware provider selection (TrustZone/TPM2/Software)
     - Web4 canonical format: lct:web4:{entity_type}:{hash}
-    - Hardware binding when available (Level 5)
-    - Software binding fallback (Level 3)
+    - Software binding (Level 3) on every platform today; TrustZone/TPM2 are
+      detected but simulated, so they are Level 3 too (see the module docstring)
     - Preserves platform detection from lct_identity_integration
     - Preserves role/capability from lct_identity
     - Preserves hardware binding from simulated_lct_identity
@@ -390,16 +399,16 @@ class CanonicalLCTManager:
         """
         Select appropriate hardware binding provider for platform.
 
-        Multi-platform support:
-        - Thor/AGX: TrustZone (Level 5)
-        - Sprout/Orin: TPM2 (Level 5)
-        - Other: Software (Level 3)
+        Multi-platform support (all Level 3 today -- no hardware binding is implemented):
+        - Thor/AGX: TrustZone detected, binding simulated
+        - Sprout/Orin: TPM2 detected, binding simulated
+        - Other: Software
         """
         # Check for TrustZone (Thor/AGX platforms)
         if self.platform_info.has_trustzone:
             try:
                 provider = TrustZoneProvider()
-                print(f"✅ TrustZone provider selected (Level 5)")
+                print(f"ℹ️  TrustZone detected; binding simulated, no key in TrustZone (Level 3)")
                 print(f"   Platform: {self.platform_info.name}")
                 print(f"   Hardware: {self.platform_info.hardware_type}")
                 return provider
@@ -410,7 +419,7 @@ class CanonicalLCTManager:
         if self.platform_info.has_tpm2:
             try:
                 provider = TPM2Provider()
-                print(f"✅ TPM2 provider selected (Level 5)")
+                print(f"ℹ️  TPM device detected; binding simulated, no key in TPM (Level 3)")
                 print(f"   Platform: {self.platform_info.name}")
                 print(f"   Hardware: {self.platform_info.hardware_type}")
                 return provider
