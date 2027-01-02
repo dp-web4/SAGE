@@ -296,6 +296,181 @@ def test_other_dates_in_a_file_are_not_read_as_the_status_date():
     assert [s for s, _, _ in _run(root)] == [F.OK], _run(root)
 
 
+# ── part B: live sites, offline. A fake host table stands in for the network. ──
+# Each fixture is a way a host was seen to lie on 2027-01-01, or a way this check
+# could pass while a host is wrong.
+
+_P = "https://primary.example"
+_SITE = [{"name": "t", "primary": _P, "root_files": True,
+          "mirrors": [{"url": "https://old.example/", "expect": "redirect"},
+                      {"url": "https://mirror.example/", "expect": "canonical"}]}]
+
+
+def _r(status=200, ctype="text/html", body="", location=""):
+    return {"status": status, "ctype": ctype, "body": body, "location": location, "error": ""}
+
+
+def _page(url):
+    return _r(body=f'<html><head><link href="{url}" rel="canonical"></head></html>')
+
+
+def _good_host():
+    h = {
+        _P + "/robots.txt": _r(ctype="text/plain", body=f"User-agent: *\nAllow: /\n\nSitemap: {_P}/sitemap.xml\n"),
+        _P + "/sitemap.xml": _r(ctype="application/xml",
+                                body=f"<urlset><url><loc>{_P}/</loc></url><url><loc>{_P}/a.html</loc></url></urlset>"),
+        _P + "/llms.txt": _r(ctype="text/plain; charset=utf-8", body="# T\n\n> x\n"),
+        _P + F.PROBE_404: _r(404),
+        _P + "/": _page(_P + "/"),
+        _P + "/a.html": _page(_P + "/a.html"),
+        "https://old.example/": _r(308, location=_P),
+        "https://old.example/a.html": _r(308, location=_P + "/a.html"),
+        "https://mirror.example/": _page(_P + "/"),
+    }
+    return h
+
+
+def _live(host):
+    rep = F.Report()
+    F.check_live_sites(rep, sites=_SITE, fetch=lambda u: host.get(u, {**_r(None), "error": "unreachable"}))
+    return rep
+
+
+def _bad_checks(rep):
+    return [(s, c) for s, c, _ in rep.rows if s != F.OK]
+
+
+def test_a_host_that_is_right_passes_every_live_check():
+    rep = _live(_good_host())
+    assert rep.bad == 0, rep.render(False)
+    assert len(rep.rows) == 9, len(rep.rows)  # 3 files, 404, 2 canonicals, 2 redirects, 1 mirror
+
+
+def test_a_single_page_fallback_fails_every_file_and_the_404_probe():
+    # sage-site.vercel.app (not ours), 2027-01-01: the index page for every URL.
+    h = _good_host()
+    spa = _r(body="<html><title>Sage - Finance</title></html>")
+    for k in [_P + "/robots.txt", _P + "/sitemap.xml", _P + "/llms.txt", _P + F.PROBE_404]:
+        h[k] = spa
+    bad = [c for s, c in _bad_checks(_live(h)) if s == F.DIVERGE]
+    for want in ["/robots.txt", "/sitemap.xml", "/llms.txt", "made-up path"]:
+        assert any(want in c for c in bad), (want, bad)
+
+
+def test_right_content_type_but_wrong_body_is_a_divergence():
+    h = _good_host()
+    h[_P + "/robots.txt"] = _r(ctype="text/plain", body="User-agent: *\nAllow: /\n")  # no Sitemap line
+    h[_P + "/llms.txt"] = _r(ctype="text/plain", body="<!doctype html>")
+    bad = [c for _, c in _bad_checks(_live(h))]
+    assert any("/robots.txt" in c for c in bad) and any("/llms.txt" in c for c in bad), bad
+
+
+def test_the_right_body_served_as_html_is_a_divergence():
+    # Alone, so the content-type check is not masked by the body check beside it.
+    h = _good_host()
+    h[_P + "/llms.txt"] = _r(ctype="text/html", body="# T\n\n> x\n")
+    assert [c for _, c in _bad_checks(_live(h))] == ["t: /llms.txt on the primary host"]
+
+
+def test_a_robots_sitemap_line_naming_another_host_is_a_divergence():
+    h = _good_host()
+    h[_P + "/robots.txt"] = _r(ctype="text/plain", body="User-agent: *\nSitemap: https://old.example/sitemap.xml\n")
+    assert any("/robots.txt" in c for _, c in _bad_checks(_live(h)))
+
+
+def test_a_temporary_redirect_is_not_the_fix():
+    # 302/307 tell an index to keep the old address, which is the fault being fixed.
+    for code in (302, 307):
+        h = _good_host()
+        h["https://old.example/"] = _r(code, location=_P)
+        assert any("redirects to the primary" in c for _, c in _bad_checks(_live(h))), code
+    h = _good_host()
+    h["https://old.example/"] = _r(301, location=_P + "/")
+    assert _live(h).bad == 0
+
+
+def test_a_redirect_that_drops_the_path_is_a_divergence():
+    h = _good_host()
+    h["https://old.example/a.html"] = _r(308, location=_P + "/")
+    assert [c for _, c in _bad_checks(_live(h))] == ["t: https://old.example/a.html keeps its path"]
+
+
+def test_a_redirect_to_a_lookalike_host_is_a_divergence():
+    h = _good_host()
+    h["https://old.example/"] = _r(308, location=_P + ".evil.example/")
+    assert any("redirects to the primary" in c for _, c in _bad_checks(_live(h)))
+
+
+def test_canonical_missing_doubled_or_naming_the_mirror_is_a_divergence():
+    for body in ["<html></html>",
+                 f'<link rel="canonical" href="{_P}/"><link rel="canonical" href="{_P}/x">',
+                 '<link rel="canonical" href="https://mirror.example/">']:
+        h = _good_host()
+        h["https://mirror.example/"] = _r(body=body)
+        assert any("names the primary" in c for _, c in _bad_checks(_live(h))), body
+
+
+def test_a_sitemap_page_that_redirects_or_names_another_url_is_a_divergence():
+    h = _good_host()
+    h[_P + "/a.html"] = _r(308, location=_P + "/a")
+    assert any("canonical of /a.html" in c for _, c in _bad_checks(_live(h)))
+    h = _good_host()
+    h[_P + "/a.html"] = _page(_P + "/")
+    assert any("canonical of /a.html" in c for _, c in _bad_checks(_live(h)))
+
+
+def test_a_sitemap_listing_another_host_is_a_divergence():
+    h = _good_host()
+    h[_P + "/sitemap.xml"] = _r(ctype="text/xml", body="<urlset><url><loc>https://old.example/</loc></url></urlset>")
+    assert any("lists only the primary host" in c for _, c in _bad_checks(_live(h)))
+
+
+def test_an_unreachable_host_is_undetermined_never_ok():
+    rep = _live({})
+    assert rep.rows and all(s == F.UNDETERMINED for s, _, _ in rep.rows), rep.render(False)
+
+
+def test_probe_reports_a_redirect_instead_of_following_it():
+    # If probe followed redirects, the old host would answer 200 with the new host's
+    # page, and the redirect check could only ever see the destination.
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/old":
+                self.send_response(308); self.send_header("Location", "/new"); self.end_headers()
+            elif self.path == "/new":
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers()
+                self.wfile.write(b"# new\n")
+            else:
+                self.send_response(404); self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        r = F.probe(base + "/old")
+        assert (r["status"], r["location"]) == (308, "/new"), r
+        assert F.probe(base + "/new")["body"] == "# new\n"
+        assert F.probe(base + "/missing")["status"] == 404
+    finally:
+        srv.shutdown()
+
+
+def test_the_table_names_dps_chosen_hosts():
+    # dp, 2027-01-01. A change here is a change of decision, not of code.
+    by = {s["name"]: s for s in F.LIVE_SITES}
+    assert by["4-lab"]["primary"] == "https://4-lab.io"
+    assert [(m["url"], m["expect"]) for m in by["4-lab"]["mirrors"]] == [("https://4-lab.vercel.app/", "redirect")]
+    assert by["SAGE site"]["primary"] == "https://sage-site-murex.vercel.app"
+    assert [(m["url"], m["expect"]) for m in by["SAGE site"]["mirrors"]] == [
+        ("https://dp-web4.github.io/SAGE-site/", "canonical")]
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

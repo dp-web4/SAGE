@@ -1,0 +1,28 @@
+name: live-sites
+
+# SAGE #1044, part B: the hosts dp chose on 2027-01-01 answer as those hosts.
+# 4-lab.io serves robots/sitemap/llms, a made-up path is 404, every sitemap page
+# names itself as canonical, and 4-lab.vercel.app redirects permanently with its
+# path. The SAGE site does the same on sage-site-murex.vercel.app, and its
+# github.io copy names that host as canonical. Network, so never a PR gate: the
+# offline tests for this check run in syntax-gate.yml's entry-point-facts job.
+# Red here means a live host regressed (or has not caught up), not that a PR is bad.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-sites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: The chosen hosts answer as the chosen hosts
+        run: python sage/tools/fleet_fact_check.py --live-sites

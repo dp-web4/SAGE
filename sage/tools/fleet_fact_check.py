@@ -44,6 +44,11 @@ produced by a check that silently skipped is worse than no board, because it is
 believed. Same discipline as the gate's fail-closed and the deploy's "a failed
 look is reported as a failed look".
 
+MODES
+  (default)       everything below, for one machine, with the network
+  --entry-points  offline: the five entry points name one status date (PR gate, #1044)
+  --live-sites    network: the chosen site hosts answer as those hosts (weekly, #1044 part B)
+
 Exit: 0 all clear, 3 divergence or undetermined, 2 the checker itself broke.
 """
 
@@ -54,6 +59,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -613,10 +619,189 @@ def check_entry_point_dates(rep: Report, root: Path = REPO, points=ENTRY_POINTS)
         rep.add(OK, name, f"all {len(dated)} say {newest.isoformat()}: " + ", ".join(f for f, _ in dated))
 
 
+# ── live sites: the chosen hosts answer as the chosen hosts (SAGE #1044, part B) ──
+# dp chose on 2027-01-01: 4-lab.io is 4-lab's one address and 4-lab.vercel.app
+# redirects to it; the SAGE explainer stays on sage-site-murex.vercel.app. The
+# github.io copy of the SAGE site cannot redirect, so it must name the primary in
+# its canonical tag instead. robots.txt is read only at a host root, so it is
+# expected only on the two hosts we control at the root.
+#
+# A status code alone is not evidence. sage-site.vercel.app (not ours) answers
+# 200 text/html for robots.txt, llms.txt and any made-up path, because a
+# single-page app serves its index for every URL. So each file must match its
+# content type AND its opening text, and a made-up path must answer 404.
+#
+# Network only, never in the PR gate. Run weekly by .github/workflows/live-sites.yml.
+
+PROBE_404 = "/fleet-fact-check-no-such-page-1044"
+
+LIVE_SITES: list[dict] = [
+    {"name": "SAGE site", "primary": "https://sage-site-murex.vercel.app",
+     "root_files": True,
+     "mirrors": [{"url": "https://dp-web4.github.io/SAGE-site/", "expect": "canonical"}]},
+    {"name": "4-lab", "primary": "https://4-lab.io",
+     "root_files": True,
+     "mirrors": [{"url": "https://4-lab.vercel.app/", "expect": "redirect"}]},
+]
+
+# file -> (content-type prefix, test on the first bytes, what the test means)
+ROOT_FILES = {
+    "/robots.txt": ("text/plain", lambda t, p: bool(re.search(r"(?im)^\s*user-agent:", t))
+                    and f"sitemap: {p}/sitemap.xml" in t.lower(),
+                    "a User-agent line and a Sitemap line naming this host"),
+    "/sitemap.xml": (("application/xml", "text/xml"), lambda t, p: "<urlset" in t,
+                     "an XML <urlset>"),
+    "/llms.txt": ("text/plain", lambda t, p: t.lstrip().startswith("# "),
+                  "a markdown '# ' title on its first line"),
+}
+
+
+class _NoFollow(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # surface the 3xx itself; a followed redirect hides which host answered
+
+
+def probe(url: str, timeout: float = 15) -> dict:
+    """One GET, redirects NOT followed. Keys: status, ctype, body, location, error."""
+    opener = urllib.request.build_opener(_NoFollow)
+    req = urllib.request.Request(url, headers={"User-Agent": "fleet-fact-check"})
+    try:
+        r = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:  # 3xx/4xx/5xx land here once following is off
+        r = e
+    except Exception as e:
+        return {"status": None, "ctype": "", "body": "", "location": "",
+                "error": f"{type(e).__name__}: {e}"}
+    try:
+        body = r.read(200_000).decode("utf-8", "replace")
+    except Exception:
+        body = ""
+    return {"status": r.status if hasattr(r, "status") else r.code,
+            "ctype": (r.headers.get("Content-Type") or "").lower(),
+            "body": body, "location": r.headers.get("Location") or "", "error": ""}
+
+
+def _norm(u: str) -> str:
+    return u.rstrip("/")
+
+
+def canonical_of(html: str) -> list[str]:
+    """Every rel=canonical href, attribute order free. Two is a finding, not a choice."""
+    out = []
+    for tag in re.findall(r"<link\b[^>]*>", html, re.I):
+        if re.search(r"""\brel\s*=\s*["']?canonical\b""", tag, re.I):
+            m = re.search(r"""\bhref\s*=\s*["']([^"']+)["']""", tag, re.I)
+            if m:
+                out.append(m.group(1))
+    return out
+
+
+def sitemap_locs(xml: str) -> list[str]:
+    return [u.strip() for u in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", xml, re.I)]
+
+
+def verdict_root_file(path: str, primary: str, p: dict) -> tuple[str, str]:
+    ctype_want, test, meaning = ROOT_FILES[path]
+    where = f"{primary}{path}"
+    if p["error"]:
+        return UNDETERMINED, f"{where}: could not fetch ({p['error']})"
+    if p["status"] != 200:
+        return DIVERGE, f"{where}: HTTP {p['status']}, want 200"
+    wants = (ctype_want,) if isinstance(ctype_want, str) else ctype_want
+    if not p["ctype"].startswith(wants):
+        return DIVERGE, (f"{where}: served as {p['ctype'] or 'no content type'}, want "
+                         f"{' or '.join(wants)} (an HTML 200 here is a page fallback, not the file)")
+    if not test(p["body"][:4000], primary.lower()):
+        return DIVERGE, f"{where}: 200 {p['ctype']} but the body lacks {meaning}"
+    return OK, f"{where}: 200 {p['ctype']}, {meaning}"
+
+
+def verdict_404(primary: str, p: dict) -> tuple[str, str]:
+    where = f"{primary}{PROBE_404}"
+    if p["error"]:
+        return UNDETERMINED, f"{where}: could not fetch ({p['error']})"
+    if p["status"] == 404:
+        return OK, f"{where}: 404, so a 200 elsewhere on this host means a real page"
+    return DIVERGE, (f"{where}: HTTP {p['status']} for a made-up path, want 404; every "
+                     "200 on this host is now unproven (single-page fallback)")
+
+
+def verdict_canonical(page: str, want: str, p: dict) -> tuple[str, str]:
+    if p["error"]:
+        return UNDETERMINED, f"{page}: could not fetch ({p['error']})"
+    if p["status"] != 200:
+        return DIVERGE, f"{page}: HTTP {p['status']}, want 200 (a sitemap/canonical URL must not redirect)"
+    found = canonical_of(p["body"])
+    if not found:
+        return DIVERGE, f"{page}: no canonical tag, want {want}"
+    if len(found) > 1:
+        return DIVERGE, f"{page}: {len(found)} canonical tags {found}, want exactly one"
+    if _norm(found[0]) != _norm(want):
+        return DIVERGE, f"{page}: canonical names {found[0]}, want {want}"
+    return OK, f"{page}: canonical {found[0]}"
+
+
+def verdict_redirect(mirror: str, primary: str, p: dict) -> tuple[str, str]:
+    if p["error"]:
+        return UNDETERMINED, f"{mirror}: could not fetch ({p['error']})"
+    # 301 and 308 are both permanent; Next.js `permanent: true` sends 308. 302/307 are
+    # temporary and tell an index to keep the old address, which is the fault itself.
+    if p["status"] not in (301, 308):
+        return DIVERGE, f"{mirror}: HTTP {p['status']}, want a permanent redirect (301/308) to {primary}"
+    loc = p["location"]
+    if not (_norm(loc) == _norm(primary) or loc.startswith(primary.rstrip("/") + "/")):
+        return DIVERGE, f"{mirror}: {p['status']} to {loc or 'no Location'}, want {primary}"
+    return OK, f"{mirror}: {p['status']} to {loc}"
+
+
+def check_live_sites(rep: Report, sites=LIVE_SITES, fetch=probe) -> None:
+    for s in sites:
+        name, primary = s["name"], s["primary"].rstrip("/")
+        if s.get("root_files"):
+            for path in ROOT_FILES:
+                rep.add(*_named(f"{name}: {path} on the primary host",
+                                verdict_root_file(path, primary, fetch(primary + path))))
+        rep.add(*_named(f"{name}: a made-up path is 404", verdict_404(primary, fetch(primary + PROBE_404))))
+
+        # Every URL the sitemap lists must be a 200 page naming itself as canonical.
+        # The root is checked even if the sitemap is missing, so one red never hides another.
+        sm = fetch(primary + "/sitemap.xml")
+        locs = sitemap_locs(sm["body"]) if sm["status"] == 200 and not sm["error"] else []
+        off_host = [u for u in locs if not (u == primary or u.startswith(primary + "/"))]
+        if off_host:
+            rep.add(DIVERGE, f"{name}: sitemap lists only the primary host",
+                    f"{len(off_host)} of {len(locs)} URLs are elsewhere: {off_host[:3]}")
+        pages = [u for u in locs if u not in off_host] or [primary + "/"]
+        for u in pages:
+            rep.add(*_named(f"{name}: canonical of {u[len(primary):] or '/'}",
+                            verdict_canonical(u, u, fetch(u))))
+
+        for m in s.get("mirrors", []):
+            url = m["url"]
+            if m["expect"] == "redirect":
+                rep.add(*_named(f"{name}: {url} redirects to the primary",
+                                verdict_redirect(url, primary, fetch(url))))
+                # A shared deep link must land on the same page, not on the home page.
+                deep = next((u[len(primary):] for u in pages if u[len(primary):] not in ("", "/")), None)
+                if deep:
+                    src = url.rstrip("/") + deep
+                    rep.add(*_named(f"{name}: {src} keeps its path",
+                                    verdict_redirect(src, primary + deep, fetch(src))))
+            else:
+                rep.add(*_named(f"{name}: {url} names the primary as canonical",
+                                verdict_canonical(url, primary + "/", fetch(url))))
+
+
+def _named(check: str, sv: tuple[str, str]) -> tuple[str, str, str]:
+    return sv[0], check, sv[1]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Compare published fleet facts against their sources.")
     ap.add_argument("--entry-points", action="store_true",
                     help="run ONLY the offline entry-point status-date check (the CI gate)")
+    ap.add_argument("--live-sites", action="store_true",
+                    help="run ONLY the network check of the chosen site hosts (weekly job, not a PR gate)")
     ap.add_argument("--machine", default=os.getenv("SAGE_MACHINE", ""),
                     help="machine to check locally (default $SAGE_MACHINE)")
     ap.add_argument("--site", default=SITE_URL, help="published site URL")
@@ -632,6 +817,12 @@ def main() -> int:
         # runner. This mode reads five tracked files and nothing else.
         rep = Report()
         check_entry_point_dates(rep)
+        print(rep.render(args.json))
+        return 0 if rep.bad == 0 else 3
+
+    if args.live_sites:
+        rep = Report()
+        check_live_sites(rep)
         print(rep.render(args.json))
         return 0 if rep.bad == 0 else 3
 
