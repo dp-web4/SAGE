@@ -10,6 +10,8 @@ caught it:
                       never fetched -- a seat one sage-rs commit behind got `ok` about a
                       stale binary. The check failed OPEN in the direction it exists to close.
 
+Also: the #1044 entry-point status-date check, with a negative control per file.
+
 Run: python3 sage/tools/test_fleet_fact_check.py   (or pytest; plain asserts, both fail alike)
 """
 from __future__ import annotations
@@ -168,6 +170,125 @@ def test_presence_finds_a_binary_and_nothing_in_an_empty_home():
         assert ev == [], ev
         b = home / ".sage-deploy" / "bin"; b.mkdir(parents=True); (b / "sage-daemon").write_text("")
         assert any(e.startswith("binary") for e in F.daemon_presence(repo, home))
+
+
+# ── entry-point status date (SAGE #1044) ─────────────────────────────────────
+# The negative controls are the point. Today all five files agree, so a green run
+# on main proves nothing by itself. Each test below builds a copy of the REAL five
+# files and breaks one thing, and the check must notice. A pattern that matched
+# nothing, or matched the wrong line, would let one of these pass.
+
+import datetime as _dt  # noqa: E402
+import re as _re  # noqa: E402
+
+
+def _real_copy(tmp: Path | None = None) -> Path:
+    tmp = tmp or Path(tempfile.mkdtemp(prefix="sage-entry-"))
+    for rel, _ in F.ENTRY_POINTS:
+        dst = tmp / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text((F.REPO / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    return tmp
+
+
+def _shift_one_day_back(root: Path, rel: str) -> str:
+    """Rewrite only the status-date marker in `rel`, one day earlier, keeping its format."""
+    pat = dict(F.ENTRY_POINTS)[rel]
+    p = root / rel
+    text = p.read_text(encoding="utf-8")
+    m = _re.search(pat, text, _re.M)
+    assert m, f"fixture: marker not found in {rel}"
+    old = m.group(1)
+    d = F.parse_status_date(old) - _dt.timedelta(days=1)
+    new = d.isoformat() if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", old) else f"{d:%B} {d.day}, {d.year}"
+    p.write_text(text[:m.start(1)] + new + text[m.end(1):], encoding="utf-8")
+    return d.isoformat()
+
+
+def _run(root: Path) -> list[tuple[str, str, str]]:
+    rep = F.Report()
+    F.check_entry_point_dates(rep, root)
+    return rep.rows
+
+
+def test_the_real_entry_points_parse_and_agree():
+    rows = _run(_real_copy())
+    assert [s for s, _, _ in rows] == [F.OK], rows
+
+
+def test_one_entry_point_a_day_stale_is_a_divergence_naming_it():
+    # Each of the five mutated out in turn (a guard masked by its sibling is dead).
+    for rel, _ in F.ENTRY_POINTS:
+        root = _real_copy()
+        stale = _shift_one_day_back(root, rel)
+        rows = _run(root)
+        assert [s for s, _, _ in rows] == [F.DIVERGE], (rel, rows)
+        assert f"{rel} says {stale}" in rows[0][2], (rel, rows)
+
+
+def test_a_marker_that_moved_is_undetermined_never_ok():
+    for rel, pat in F.ENTRY_POINTS:
+        root = _real_copy()
+        p = root / rel
+        text = p.read_text(encoding="utf-8")
+        m = _re.search(pat, text, _re.M)
+        p.write_text(text[:m.start()] + "reworded status line" + text[m.end():], encoding="utf-8")
+        rows = _run(root)
+        assert F.OK not in [s for s, _, _ in rows], (rel, rows)
+        assert any(s == F.UNDETERMINED and rel in d and "matched 0 times" in d for s, _, d in rows), (rel, rows)
+
+
+def test_a_marker_matching_twice_is_undetermined():
+    root = _real_copy()
+    p = root / "repo-index.yaml"
+    p.write_text(p.read_text(encoding="utf-8") + '\n  last_updated: "2026-01-01"\n', encoding="utf-8")
+    rows = _run(root)
+    assert any(s == F.UNDETERMINED and "matched 2 times" in d for s, _, d in rows), rows
+
+
+def test_a_missing_file_is_undetermined():
+    root = _real_copy()
+    (root / "llms.txt").unlink()
+    rows = _run(root)
+    assert F.OK not in [s for s, _, _ in rows], rows
+    assert any(s == F.UNDETERMINED and "llms.txt: unreadable" in d for s, _, d in rows), rows
+
+
+def test_both_date_formats_parse_and_nothing_else_does():
+    assert F.parse_status_date("2026-12-27") == _dt.date(2026, 12, 27)
+    assert F.parse_status_date("December 27, 2026") == _dt.date(2026, 12, 27)
+    assert F.parse_status_date("December 7, 2026") == _dt.date(2026, 12, 7)
+    for bad in ("12-27", "Dec 27, 2026", "2026-13-01", "27 December 2026", ""):
+        assert F.parse_status_date(bad) is None, bad
+
+
+def test_the_cli_gate_exits_0_on_main_and_3_when_one_file_is_stale():
+    # The CI step runs the CLI against the checkout; prove it is wired to the check.
+    tool = Path(F.__file__)
+    r = subprocess.run([sys.executable, str(tool), "--entry-points"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    root = _real_copy()
+    (root / "sage" / "tools").mkdir(parents=True, exist_ok=True)
+    (root / "sage" / "tools" / "fleet_fact_check.py").write_text(tool.read_text(encoding="utf-8"), encoding="utf-8")
+    _shift_one_day_back(root, "README.md")
+    r = subprocess.run([sys.executable, str(root / "sage" / "tools" / "fleet_fact_check.py"), "--entry-points"],
+                       capture_output=True, text=True)
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert "README.md says" in r.stdout
+
+
+def test_other_dates_in_a_file_are_not_read_as_the_status_date():
+    # README already carries other dated facts (the 2026-09-08 census, the 10-28 delta).
+    # A pattern loosened to "the first date" agrees today only by luck; this adds the next
+    # dated line someone will write and requires the status line to stay the one compared.
+    root = _real_copy()
+    for rel, extra in (("README.md", "\n**March 3, 2026** · an older dated note\n"),
+                       ("llms.txt", "\n- [Archive](x): March 3, 2026 snapshot\n"),
+                       ("AGENTS.md", "\n**Archived framing:** 2026-03-03\n"),
+                       ("sage/docs/LATEST_STATUS.md", "\n## SAGE public status · 2026-03-03 (archived)\n")):
+        p = root / rel
+        p.write_text(p.read_text(encoding="utf-8") + extra, encoding="utf-8")
+    assert [s for s, _, _ in _run(root)] == [F.OK], _run(root)
 
 
 if __name__ == "__main__":
