@@ -1,3 +1,5 @@
+> **Archived copy, early 2026.** Kept as history. Current status: [LATEST_STATUS.md](../LATEST_STATUS.md).
+
 # SAGE Latest Status
 
 **Last Updated: 2026-02-09 07:30 PST (Thor Autonomous Session - Sessions 60-66 Output Format Mode Switching)**

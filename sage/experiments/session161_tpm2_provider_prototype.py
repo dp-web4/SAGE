@@ -2,6 +2,10 @@
 """
 Session 161 Preparation: TPM2Provider Prototype for Edge Hardware Binding
 
+CORRECTION (2027-01-01): this prototype only checks that a TPM device exists. The binding is
+simulated with a hash and no key is created in the TPM, so its "Level 5" and 1.0 trust ceiling
+are not evidence of hardware-bound identity.
+
 **Context**:
 - Session 160: Thor discovered TrustZone binding, Sprout discovered TPM2 binding
 - Session 161 (planned): Create canonical LCT with multi-platform hardware binding

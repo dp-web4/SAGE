@@ -1,3 +1,5 @@
+> **Archived copy, early 2026.** Kept as history. Current status: [LATEST_STATUS.md](../LATEST_STATUS.md).
+
 # Session 59 Update for LATEST_STATUS.md
 
 **Add after L039 Detailed Findings section**

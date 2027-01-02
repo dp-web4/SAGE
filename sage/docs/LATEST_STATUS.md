@@ -9,7 +9,7 @@ Source reviewed at [011d6bc04](https://github.com/dp-web4/SAGE/tree/011d6bc04d98
 | Question | What the evidence supports | What remains open |
 | --- | --- | --- |
 | Can a being act on a correction? | [#1010](https://github.com/dp-web4/SAGE/issues/1010) compares the next relevant act across four participants. Launch material occupied about three quarters of CBP’s context in the reported sample. | The observations cannot isolate model size from context allocation or task mix. See [dated model observations](FLEET_OBSERVATIONS.md). |
-| Can feedback help a being change course? | [#993](https://github.com/dp-web4/SAGE/issues/993) reports repeated unsuccessful runs. [#915](https://github.com/dp-web4/SAGE/issues/915) proposes showing tensor shapes at failure. | A proposed diagnostic needs a subsequent outcome before it counts as a remedy. |
+| Can feedback help a being change course? | [#990](https://github.com/dp-web4/SAGE/issues/990) reports repeated unsuccessful runs. [#915](https://github.com/dp-web4/SAGE/issues/915) proposes showing tensor shapes at failure. | A proposed diagnostic needs a subsequent outcome before it counts as a remedy. |
 | Can a world describe its own actions? | Merged [#1032](https://github.com/dp-web4/SAGE/pull/1032) and [#1033](https://github.com/dp-web4/SAGE/pull/1033) extend game probes to configured worlds. | A working interface alone cannot establish successful play or learning. |
 | Can a conclusion survive a wake? | [#574](https://github.com/dp-web4/SAGE/pull/574), [#584](https://github.com/dp-web4/SAGE/pull/584) and [#585](https://github.com/dp-web4/SAGE/pull/585) provide persistence, hints and optional skill capture. | Check later retrieval, interpretation and action against a control. |
 

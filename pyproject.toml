@@ -34,7 +34,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://dp-web4.github.io/SAGE-site/"
+Homepage = "https://sage-site-murex.vercel.app/"
 Repository = "https://github.com/dp-web4/SAGE"
 
 [project.scripts]
