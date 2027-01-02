@@ -180,10 +180,14 @@ def test_presence_finds_a_binary_and_nothing_in_an_empty_home():
 
 import datetime as _dt  # noqa: E402
 import re as _re  # noqa: E402
+import atexit as _atexit  # noqa: E402
+import shutil as _shutil  # noqa: E402
 
 
 def _real_copy(tmp: Path | None = None) -> Path:
-    tmp = tmp or Path(tempfile.mkdtemp(prefix="sage-entry-"))
+    if tmp is None:
+        tmp = Path(tempfile.mkdtemp(prefix="sage-entry-"))
+        _atexit.register(_shutil.rmtree, tmp, True)
     for rel, _ in F.ENTRY_POINTS:
         dst = tmp / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +289,8 @@ def test_other_dates_in_a_file_are_not_read_as_the_status_date():
     for rel, extra in (("README.md", "\n**March 3, 2026** · an older dated note\n"),
                        ("llms.txt", "\n- [Archive](x): March 3, 2026 snapshot\n"),
                        ("AGENTS.md", "\n**Archived framing:** 2026-03-03\n"),
-                       ("sage/docs/LATEST_STATUS.md", "\n## SAGE public status · 2026-03-03 (archived)\n")):
+                       ("sage/docs/LATEST_STATUS.md", "\n## SAGE public status · 2026-03-03 (archived)\n"),
+                       ("repo-index.yaml", '\n  archived_at: "2026-03-03"\n')):
         p = root / rel
         p.write_text(p.read_text(encoding="utf-8") + extra, encoding="utf-8")
     assert [s for s, _, _ in _run(root)] == [F.OK], _run(root)
