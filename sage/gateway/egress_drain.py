@@ -19,6 +19,9 @@ Contract (hestia_egress_pending, attributed caller):
     and tells the author). Every `mark_forwarded` names the carrier that signed (`carrier_lct`)
     and what the hub returned (`hub_receipt`). A row with `transport: null` is unbound: the
     being's own identity when it holds one, else the seat, as before, but always reported.
+  * hestia #1857: a machine's operator names its forwarder (`mesh_forwarders`). Until they do,
+    the list carries `forwarder_warning` and the mail still goes; from hestia v0.6.0 the call is
+    refused instead, which arrives here as `_hestia_error`.
 Forwarding uses the fleet's canonical sender, private-context/hub-mesh/hub-notify.sh
 (operational channel key; validates kind/pointer gates) — the same path a human seat uses.
 """
@@ -241,7 +244,11 @@ def _forward(row: Dict[str, Any], sender=None, plugin_id: str = "sprout-being",
 def drain_once(plugin_id: str = "sprout-being", host_agent: str = "sage-egress-drain",
                endpoint: str = _ENDPOINT, mcp=None, sender=None, log=print) -> Dict[str, Any]:
     """One attributed drain pass. Returns {forwarded, failed, unsettled, empty, error,
-    forwarded_rows, transport_faults, drainer_default_identity}.
+    forwarded_rows, transport_faults, drainer_default_identity, forwarder_warning}.
+
+    `forwarder_warning` is hestia's text when no forwarder is designated on this machine, else
+    None. It also goes to stderr, whatever `log` is: both callers pass a silent one, and the
+    warning is for the operator, who has to act before hestia starts refusing this drain.
 
     WHO CARRIED EACH ACT IS A PER-ROW FACT (SAGE #97 review, round 2). The signer is chosen per
     row (the author's identity, a stamped carrier, possibly a relay courier), so a single
@@ -265,12 +272,17 @@ def drain_once(plugin_id: str = "sprout-being", host_agent: str = "sage-egress-d
                                               "host_agent_version": "sage", "requested_role": "citizen"}))
     if "_hestia_error" in conn:
         return {"forwarded": 0, "failed": 0, "empty": False, "error": conn["_hestia_error"],
-                "forwarded_rows": [], "transport_faults": [], "drainer_default_identity": default_identity}
+                "forwarded_rows": [], "transport_faults": [], "drainer_default_identity": default_identity,
+                "forwarder_warning": None}
     sid = conn.get("sessionId")
     q = _unwrap(c.call("hestia_egress_pending", {"session_id": sid}))
     if "_hestia_error" in q:                     # never confuse "refused" with "empty"
         return {"forwarded": 0, "failed": 0, "empty": False, "error": q["_hestia_error"],
-                "forwarded_rows": [], "transport_faults": [], "drainer_default_identity": default_identity}
+                "forwarded_rows": [], "transport_faults": [], "drainer_default_identity": default_identity,
+                "forwarder_warning": None}
+    warning = q.get("forwarder_warning") or None
+    if warning:
+        print(f"[egress] {warning}", file=sys.stderr)
     rows: List[Dict[str, Any]] = q.get("pending") or []
     # Rows the daemon failed before handing them out (a binding changed while they waited):
     # nothing to send, but the beat record says so, beside the rows that were sent.
@@ -279,7 +291,8 @@ def drain_once(plugin_id: str = "sprout-being", host_agent: str = "sage-egress-d
         for r in (q.get("transport_refused") or []) if isinstance(r, dict)]
     if not rows:
         return {"forwarded": 0, "failed": 0, "unsettled": 0, "empty": not faults, "error": None,
-                "forwarded_rows": [], "transport_faults": faults, "drainer_default_identity": default_identity}
+                "forwarded_rows": [], "transport_faults": faults, "drainer_default_identity": default_identity,
+                "forwarder_warning": warning}
     fwd = failed = unsettled = 0
     forwarded_rows: List[Dict[str, Any]] = []
     for row in rows:
@@ -344,7 +357,7 @@ def drain_once(plugin_id: str = "sprout-being", host_agent: str = "sage-egress-d
             log(f"[egress] FAILED {rid}{' and RETIRED' if fault.get('retired') else ''}: {detail[-160:]}")
     return {"forwarded": fwd, "failed": failed, "unsettled": unsettled, "empty": False, "error": None,
             "forwarded_rows": forwarded_rows, "transport_faults": faults,
-            "drainer_default_identity": default_identity}
+            "drainer_default_identity": default_identity, "forwarder_warning": warning}
 
 
 if __name__ == "__main__":
