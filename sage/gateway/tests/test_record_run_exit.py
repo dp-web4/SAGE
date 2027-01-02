@@ -1,4 +1,5 @@
 """A run whose script exits non-zero reaches the reflect turn as FAILED, not "ok"."""
+import pytest
 
 
 class I:
@@ -90,3 +91,94 @@ def test_a_short_clean_run_shows_all_its_stdout_and_its_last_stderr_line():
     assert "not shown" not in line
     empty = _record_line(I("run", {"path": "t.py"}), E(True, {**ok, "stdout": "", "stderr": ""}))
     assert empty.endswith("exit 0. no stdout")
+
+
+# cbp-being 2026-12-11 16:49Z, scratch/test_bceloss.py: pytest.main() without sys.exit, so exit 0 over
+# 6 failures; pytest's short summary cut every message to "RuntimeError: all ..." before the tail kept it.
+def _failure(name, *e_lines):
+    return (f"________________________________ {name} ________________________________\n\n"
+            "    def test():\n>       loss = F.binary_cross_entropy(logits, targets)\n\n"
+            + "".join(f"E       {ln}\n" for ln in e_lines)
+            + "\n/tmp/.local/lib/python3.12/site-packages/torch/nn/functional.py:3569: RuntimeError\n")
+
+
+RANGE = "RuntimeError: all elements of input should be between 0 and 1"
+SIZE = ("ValueError: Using a target size (torch.Size([1, 0])) that is different to the input size "
+        "(torch.Size([0, 1])) is deprecated. Please ensure they have the same size.")
+NAMES = ["1d_targets_accepted", "2d_targets_accepted", "1d_targets_raises_error",
+         "edge_case_empty_batch", "edge_case_all_zeros", "edge_case_all_ones"]
+PYTEST_EXIT0 = {
+    "script": "test_bceloss.py", "files": ["test_bceloss.py"], "exit": 0, "stderr": "",
+    "stdout": ("============================= test session starts ==============================\n"
+               "collecting ... collected 9 items\n\n"
+               + "".join(f"test_bceloss.py::test_bceloss_{n} FAILED\n" for n in NAMES)
+               + "\n=================================== FAILURES ===================================\n"
+               + "".join(_failure(n, SIZE if "empty" in n else RANGE) for n in NAMES)
+               + "=========================== short test summary info ============================\n"
+               + "".join(f"FAILED test_bceloss.py::test_bceloss_{n} - "
+                         + ("ValueError: Usin...\n" if "empty" in n else "RuntimeError: all ...\n") for n in NAMES)
+               + "========================= 6 failed, 3 passed in 0.29s ==========================\n")}
+
+
+def test_an_exit_0_pytest_runs_messages_ride_once_each_and_a_cut_one_says_so():
+    from sage.gateway.heartbeat import _record_line
+    line = _record_line(I("run", {"path": "scratch/test_bceloss.py"}), E(True, PYTEST_EXIT0))
+    assert "6 failed, 3 passed" in line                               # the tail is unchanged
+    assert len(SIZE) > 140 and len(RANGE) < 140
+    assert (f"(pytest's error lines, first line of each failure: {RANGE}; "
+            f"{SIZE[:140]} [… {len(SIZE) - 140} more chars])") in line
+    assert "uncut" not in line
+    assert line.count("all elements of input should be between 0 and 1") == 1
+
+
+def test_pytest_errors_clause_bounds_and_absence():
+    from sage.gateway.heartbeat import _pytest_errors_clause, _record_line
+    # no E lines (a clean pytest run, a plain script): nothing added, the old line is byte-identical
+    assert _pytest_errors_clause("3 passed\n") == ""
+    ok = {**RUN_FAIL, "exit": 0, "stdout": "3 passed\n", "stderr": ""}
+    assert _record_line(I("run", {"path": "t.py"}), E(True, ok)).endswith("exit 0. stdout: 3 passed")
+    # a failure's continuation E lines are not counted as another failure
+    two = "E       ValueError: first line\nE       second line of the same message\nE       KeyError: 'x'\n"
+    assert _pytest_errors_clause(two) == \
+        " (pytest's error lines, first line of each failure: ValueError: first line [… more lines])"
+    # an untyped assert line is skipped; the typed line in the same block is taken
+    assert _pytest_errors_clause("E       assert 0.5 > 1.0\nE       AssertionError: boom\n") == \
+        " (pytest's error lines, first line of each failure: AssertionError: boom)"
+    # more than three distinct messages: three shown, the rest counted
+    many = "".join(f"E   RuntimeError: m{i}\n\nx.py:1: RuntimeError\n" for i in range(5))
+    assert _pytest_errors_clause(many).endswith("RuntimeError: m1; RuntimeError: m2; and 2 other messages)")
+    # stdout the run box cut: the clause says the lines come from the kept part
+    cut = "E   RuntimeError: kept\n[… 21981 more bytes not shown. Print less, or print a summary …]\n"
+    assert _pytest_errors_clause(cut) == (" (pytest's error lines, first line of each failure, from the part of stdout the run kept;"
+                                          " other failures' messages may differ: RuntimeError: kept)")
+
+
+@pytest.mark.parametrize("line", [
+    "Failed: DID NOT RAISE <class 'ValueError'>",
+    "Exception: plain",
+    "_pytest.outcomes.Exit: stopping",
+    "torch.cuda.OutOfMemoryError: no room",
+    "KeyError: 'x'",
+])
+def test_a_typed_error_line_is_read_with_or_without_a_prefix(line):
+    """Nova on #978: the pattern wanted a character before the suffix, so `Failed:` and `Exception:` were
+    silently left in the middle of stdout."""
+    from sage.gateway.heartbeat import _pytest_errors_clause
+    assert _pytest_errors_clause(f"E       {line}\n") == \
+        f" (pytest's error lines, first line of each failure: {line})"
+
+
+def test_a_line_that_names_no_error_type_is_still_not_one():
+    from sage.gateway.heartbeat import _pytest_errors_clause
+    for ln in ("E       assert 1 == 2", "E        +  where 1 = f()", "E       note: Failed", "Exception: x", "E"):
+        assert _pytest_errors_clause(ln + "\n") == "", ln
+
+
+def test_the_budget_marks_a_message_only_when_it_is_over():
+    from sage.gateway.heartbeat import PYTEST_ERROR_CHARS, _pytest_errors_clause
+    at = "ValueError: " + "v" * (PYTEST_ERROR_CHARS - len("ValueError: "))
+    assert _pytest_errors_clause(f"E   {at}\n").endswith(f": {at})")
+    assert _pytest_errors_clause(f"E   {at}v\n").endswith(f": {at} [… 1 more chars])")
+    # two messages alike up to the budget are two messages
+    two = _pytest_errors_clause(f"E   {at}one\n\nE   {at}other\n")
+    assert two.count("more chars]") == 2
