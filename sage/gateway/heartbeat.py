@@ -4716,6 +4716,15 @@ GATE_PARTLY_DOWN = {
 }
 
 
+# What a being is told when the gate did not answer. It used to open with "the gate is down", and a being
+# that read such refusals spent a day trying to find, install and start Hestia (cbp-being, 2027-01-01; the
+# same thing on 2026-12-07, hestia #1826). dp's correction to it is the model here: this happens, it is not
+# yours to fix, delays are part of the world. hestia #1887 says the same in the refusal itself.
+GATE_NOT_YOURS = ("This happens, usually because the machine is busy or restarting, and it usually clears by "
+                  "itself. It is not yours to fix, install or restart, and nothing you did caused it.")
+GATE_IF_IT_PERSISTS = "If it keeps happening over several beats, tell a peer if you can."
+
+
 def gate_down_at_start(client) -> Optional[str]:
     """A reason when the client has no gate it can judge with (neither the single gate nor the law core
     imported): every act would be refused gate.unreachable. None when it has one, or cannot tell."""
@@ -4751,17 +4760,17 @@ class GateRest:
         return getattr(self._client, name)
 
     def note(self) -> str:
-        return (f"The gate that judges your acts is down ({self.reason}), so every act this beat would be "
-                "refused the same way, reads included. The harness has ended this beat's acting so you do not "
-                "spend your steps on refusals that are bound to come. This is the machine's to fix, not yours, "
-                "and nothing you did caused it. It is recorded on this beat, a run of such beats raises an "
-                "alarm for the seat, and your next beat will try the gate again.")
+        return (f"The gate that judges your acts is not answering right now. {GATE_NOT_YOURS} Every act this "
+                "beat would be refused the same way, reads included. The harness has ended this beat's "
+                "acting to save you the steps. Your next beat will try again. It is recorded on this beat, and "
+                f"a run of such beats raises an alarm for the seat. {GATE_IF_IT_PERSISTS} "
+                f"(What the gate said: {self.reason})")
 
     @staticmethod
     def partly_note(rule: str) -> str:
-        return (f"Part of the gate is down ({rule}): {GATE_PARTLY_DOWN[rule]}. This is the machine's to fix, "
-                "not yours, and nothing you did caused it; it is recorded on this beat and the next beat "
-                "will try again.")
+        return (f"Part of the gate is not answering right now ({rule}). {GATE_NOT_YOURS} For now, "
+                f"{GATE_PARTLY_DOWN[rule]}. It is recorded on this beat; try again later or next beat. "
+                f"{GATE_IF_IT_PERSISTS}")
 
     def dispatch(self, intent):
         env = self._client.dispatch(intent)

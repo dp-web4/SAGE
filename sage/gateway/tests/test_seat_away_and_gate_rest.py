@@ -197,9 +197,21 @@ def test_society_down_never_rests_and_says_its_true_scope_once():
         later = g.dispatch(_write())
     assert g.rest_reason() is None, "society down refuses consequential acts only; reads still pass"
     assert "reading, looking and noting still work" in first.error and "every act" not in first.error
-    assert "Part of the gate is down" not in later.error, "the scope note is said once"
+    assert "Part of the gate is not answering" in first.error
+    assert "Part of the gate is not answering" not in later.error, "the scope note is said once"
     assert g.record() == {"rested": False, "reason": None, "at": None,
                           "refusals": {"society.unreachable": 5}, "partly_down": {"society.unreachable": "memory_write"}}
+
+
+def test_an_unanswered_gate_is_never_called_down_and_is_not_the_beings_to_fix():
+    """hestia #1826: a being told "the gate is down" set out to install and restart it."""
+    g = hb.GateRest(_Fake("gate.degraded"))
+    g.dispatch(_write())
+    for note in (g.note(), hb.GateRest.partly_note("society.unreachable")):
+        said = note.split("(What the gate said")[0]
+        assert " down" not in said, said
+        assert "not yours to fix, install or restart" in note[:260], note
+        assert "tell a peer if you can" in note and "next beat" in note
 
 
 def test_with_society_down_a_read_after_a_refused_write_still_dispatches():
