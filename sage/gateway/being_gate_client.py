@@ -4017,7 +4017,9 @@ _TOOL_SCHEMAS = {
                      "old": "the exact text to replace, unique in the file (or use start_line)",
                      "start_line": "the first line to replace, as memory_read numbers it",
                      "end_line": "the last line to replace (same as start_line for one line)",
-                     "new": "what replaces it (empty string deletes)"},
+                     "new": "what replaces it (empty string deletes)",
+                     "confirm": ("optional: the token a refusal gave with a close-match diff; the same "
+                                 "call with it applies exactly that diff, if the file has not changed")},
                     ["path", "new"]),
     "request_run": ("Ask the seat to RUN one of your own files OUTSIDE the sandbox, and tell "
                     "you what happened. Most code you run yourself, with `run`. This is for code "

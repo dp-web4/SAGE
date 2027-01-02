@@ -254,6 +254,7 @@ LEAN_KEEP = frozenset({("run", "data"), ("request_run", "rerun"), ("memory_read"
     # prose, a small model fills EVERY listed parameter. So the prose stays when misfilling would
     # act on existing state, or when the valid values are a closed set written as prose:
     ("memory_edit", "start_line"), ("memory_edit", "end_line"),  # pick which lines get replaced
+    ("memory_edit", "confirm"),    # applies a shown diff: a misfilled token would act on the file
     ("skill", "retire"), ("skill", "distinct"),                  # remove a skill / write beside one
     ("retire_thread", "preview"), ("retire_thread", "confirmation"),  # dry run vs. a real retire
     ("pr_amend", "body"),                                        # overwrites the PR body

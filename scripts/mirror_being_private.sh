@@ -54,7 +54,7 @@ trap 'rm -rf "$CHECK"' EXIT
 # Every file the mirror should hold, under the name it has there (two kinds are published gzipped). The
 # three logs that are split (heartbeats, conversations, the partial) are counted by row instead.
 home_files(){
-  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path './conversations/*.jsonl' ! -path './scratch/elided/*') \
+  (cd "$INSTANCE" && find . -type f ! -name 'identity.sealed*' ! -name heartbeat.log ! -name heartbeats.jsonl ! -path ./heartbeat.partial.jsonl ! -name 'atp_shadow.jsonl*' ! -path '*/__pycache__/*' ! -name '*.tmp' ! -path ./.memory_edit_pending.json ! -path './conversations/*.jsonl' ! -path './scratch/elided/*') \
     | sed -e 's#^\./membot\.log$#&.gz#' -e 's#^\./grafts/[^/]*\.own-index\.jsonl$#&.gz#' -e 's#/experience_buffer\.json$#&.gz#' | LC_ALL=C sort
 }
 # BSD `wc -l` (macOS) pads its count with spaces (McNugget, 2026-09-20), hence the $(( )) at each use.
@@ -75,6 +75,10 @@ home_files > "$CHECK/before"; b0=$(home_beats); b0=$((b0)); c0=$(home_rows); c0=
 # results (COMPACT_SPILL_DIR in being_tool_loop.py). The loop prunes it, so its files can vanish mid-copy and
 # fail the count below. The rest of scratch/ is the being's work and is still copied.
 #
+# .memory_edit_pending.json is not copied (SAGE #1058, Nova's review): memory_edit's record of the close-match
+# diffs it has offered, each with the replacement text the being sent, kept 24 hours at most. It is harness state
+# that lapses, not the being's record: the notes an offer would change are mirrored, and so is the edit once made.
+#
 # scratch/empty-thinking IS copied, on purpose (dp, 2026-12-25; SAGE #1037 excluded it and was reverted). It holds
 # the whole thinking of turns that returned no answer. Thinking is private: it is where consequences are simulated,
 # and that only works while it has none. But the beings are still being raised, and sometimes the only way to see
@@ -91,7 +95,7 @@ rsync -a --delete --delete-excluded --filter="protect heartbeats/" \
   --exclude 'identity.sealed*' --exclude 'heartbeat.log' --exclude 'heartbeats.jsonl' \
   --exclude 'atp_shadow.jsonl*' --exclude '/heartbeat.partial.jsonl' \
   --exclude 'heartbeats/' --exclude '__pycache__/' --exclude '*.tmp' --exclude '.git' \
-  --exclude '/scratch/elided/' \
+  --exclude '/scratch/elided/' --exclude '/.memory_edit_pending.json' \
   "$INSTANCE/" "$DEST/"
 rc=$?
 # 24 = a file in rsync's list was gone before it was copied, and nothing else went wrong. On a live home

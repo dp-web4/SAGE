@@ -1534,6 +1534,232 @@ def _todo_close_door(p: Path) -> str:
             "todo.md; the items still open are carried forward.")
 
 
+# A CLOSE MATCH, OFFERED AND CONFIRMED (fleet vitality diagnostic, 2026-12-30, cause 2). Over December
+# 11,914 memory_edit calls were refused because old did not match the file: 6.2% of every act in the
+# fleet, at least one in 68% of cbp-being's beats and 61% of sprout-being's. The refusals were already
+# detailed; more wording was not going to make a small model reproduce indented lines byte for byte.
+# So the refusal now does the matching: it finds the span old most likely meant (whitespace and case set
+# aside, whole lines preferred, difflib for the rest), shows it as a diff against what new would write,
+# and gives a short token. memory_edit with `confirm` set to that token applies exactly that diff, and
+# only while the file is byte for byte what the diff was computed on. Nothing fuzzy ever lands
+# unconfirmed: the exact-match path is unchanged, and a token is a proposal the being has seen.
+# TWO CONDITIONS ON EVERY TOKEN (Nova's HOLD on #1058 at 327ada33):
+#   1. THE PREVIEW IS THE WHOLE EDIT. A diff that had to be cut to fit (a line past EDIT_SHOWN_CHARS, or
+#      more than its line cap) is marked [CUT] where it was cut and gets no token; the refusal names the
+#      line route instead. "Applies exactly this diff" is only said of a diff that was shown in full.
+#   2. THE TOKEN IS BOUND TO THE FILE'S BYTES. The digest is sha256 of what is on disk, not of the decoded
+#      text: read_text turns \r\n into \n and bad bytes into U+FFFD, so two different files could read
+#      the same. A file whose bytes are not exactly its text (not UTF-8, or \r line endings) gets no token.
+# THE RECORD (EDIT_PENDING) holds each proposal's path, byte digest, span and replacement text: text the
+# being itself sent as new. It lives in the being's home (memory_root), is written only by memory_edit
+# under the home lock (_safe_path refuses it and its .tmp to every write verb), is kept out of the
+# private-context home mirror (scripts/mirror_being_private.sh excludes it), and its records go when
+# used, when their file changes, after EDIT_PENDING_TTL_S, or past the newest EDIT_PENDING_MAX; the
+# file itself is removed once it holds none.
+#: The proposals, in the home beside .home.lock; no being verb may write it (see _safe_path).
+EDIT_PENDING = ".memory_edit_pending.json"
+EDIT_PENDING_TTL_S = 24 * 3600     # a token lasts this long, until used, or until its file changes
+EDIT_PENDING_MAX = 30
+#: A diff line longer than this is cut, and a cut diff is never offered for confirm.
+EDIT_SHOWN_CHARS = 200
+#: The most lines shown per side of a diff; past it the diff is cut, and not offered for confirm.
+EDIT_SHOWN_LINES = 18
+#: How alike old and a span must read (difflib ratio, after whitespace and case are set aside).
+FUZZY_MIN_RATIO = 0.72
+#: Candidates within this of the best are equally good: all are listed, none is picked.
+FUZZY_TIE = 0.02
+FUZZY_MIN_CHARS = 6                # a shorter old matches too much to mean one place
+FUZZY_MAX_LINES = 6000             # past this the scan is skipped (the line route still works)
+FUZZY_SHOWN = 4
+FUZZY_SEEDS = 25                   # lines per end of old that seed the full comparison
+
+
+def _norm_ws(s: str) -> str:
+    return " ".join(s.split()).casefold()
+
+
+def _fuzzy_spans(text: str, old: str) -> list:
+    """[(score, s0, s1)]: the whole-line spans (1-based, inclusive) that read most like `old` once
+    whitespace and case are set aside, best first, non-overlapping, within FUZZY_TIE of the best."""
+    import difflib
+    lines = text.splitlines()
+    want = _norm_ws(old)
+    if len(want) < FUZZY_MIN_CHARS or not lines or len(lines) > FUZZY_MAX_LINES:
+        return []
+    n = max(1, len(old.strip("\n").splitlines()))
+    norm = [_norm_ws(ln) for ln in lines]
+    # ANCHORED BY NAME, AS _where_it_diverged IS: a def/class line by the name it defines, an
+    # assignment by the first name it assigns. difflib weighs a name least and shared arguments most,
+    # and cbp-being twice edited the wrong line that way (create_decoder for main, 10-08;
+    # projected_modified for projected, 10-12). A span whose first line does not carry old's anchor
+    # is never offered.
+    first = next((ln.strip() for ln in old.splitlines() if ln.strip()), "")
+    anchor = _edit_anchor(first)
+    starts = [i for i, ln in enumerate(lines) if ln.strip()]
+    if anchor:
+        ok_first = {i for i in starts if _edit_anchor(lines[i].strip()) == anchor}
+        if not ok_first:
+            return []
+    else:
+        ok_first = None
+    sm = difflib.SequenceMatcher(None, autojunk=False)
+    sm.set_seq2(want)
+    # WHERE TO LOOK: the full ratio is run only on spans that start near a line reading like old's
+    # first line, or end near one reading like its last (bag-of-characters ranking, cheap). Every
+    # span is still checked for containment. Measured on a 5,900-line file with a 5-line old:
+    # 9.2 s scoring every span, under half a second seeded.
+    olines = [_norm_ws(x) for x in old.splitlines() if x.strip()] or [want]
+
+    def top(line: str) -> list:
+        m = difflib.SequenceMatcher(None, autojunk=False)
+        m.set_seq2(line)
+        got = []
+        for i, x in enumerate(norm):
+            if x:
+                m.set_seq1(x)
+                if m.real_quick_ratio() >= 0.5:
+                    got.append((m.quick_ratio(), -i))
+        got.sort(reverse=True)
+        return [-i for _, i in got[:FUZZY_SEEDS]]
+    seeds = {i + d for i in top(olines[0]) for d in (-1, 0, 1)}
+    seeds |= {j - (size - 1) + d for j in top(olines[-1]) for size in (max(1, n - 1), n, n + 1)
+              for d in (-1, 0, 1)}
+    scored = []
+    for size in sorted({max(1, n - 1), n, n + 1}):
+        for i in range(0, len(lines) - size + 1):
+            cand = " ".join(x for x in norm[i:i + size] if x)
+            if not cand:
+                continue
+            if ok_first is not None and next((k for k in range(i, i + size) if norm[k]), -1) not in ok_first:
+                continue
+            if want in cand:
+                # old is inside these lines once spacing is set aside (a cut copy, a lost indent):
+                # strong, and the tighter the span the better
+                score = 0.9 + 0.1 * len(want) / len(cand)
+            elif i not in seeds:
+                continue
+            else:
+                sm.set_seq1(cand)
+                if sm.real_quick_ratio() < FUZZY_MIN_RATIO or sm.quick_ratio() < FUZZY_MIN_RATIO:
+                    continue
+                score = sm.ratio()
+                if score < FUZZY_MIN_RATIO:
+                    continue
+            scored.append((round(score, 4), i + 1, i + size))
+    scored.sort(key=lambda t: (-t[0], t[2] - t[1], t[1]))
+    picked = []
+    for sc, s0, s1 in scored:
+        if picked and sc < picked[0][0] - FUZZY_TIE:
+            break
+        if all(s1 < a or s0 > b for _, a, b in picked):
+            picked.append((sc, s0, s1))
+    return sorted(picked, key=lambda t: t[1]) if len(picked) > 1 else picked
+
+
+_DEF_HEAD = re.compile(r"(?:async\s+)?(def|class)\s+(\w+)")
+_ASSIGN_HEAD = re.compile(r"[\w.]+(?:\s*,\s*[\w.]+)*\s*=(?!=)")
+
+
+def _edit_anchor(line: str) -> str:
+    """'def:NAME' / 'class:NAME' for a definition line, '=:NAME' for an assignment (its first name),
+    else '' (no anchor: the line is matched on its text alone)."""
+    m = _DEF_HEAD.match(line)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = _ASSIGN_HEAD.match(line)
+    if not m:
+        return ""
+    # no backslash inside the f-string expression: that is legal only from 3.12 (PEP 701), and CI is 3.11
+    name = re.findall(r"[\w.]+", m.group(0))[0]
+    return f"=:{name}"
+
+
+def _rebased(new: str, old: str, cand: str) -> str:
+    """new with the indentation old LEFT OUT put back: when old's first line sits at a different indent
+    from the file's lines it stands for, new's lines that start at old's indent move to the file's."""
+    def ind(s: str) -> str:
+        return s[:len(s) - len(s.lstrip(" \t"))]
+    o = next((ln for ln in old.splitlines() if ln.strip()), "")
+    f = next((ln for ln in cand.splitlines() if ln.strip()), "")
+    io, iff = ind(o), ind(f)
+    if io == iff or not new.strip():
+        return new
+    return "".join(iff + ln[len(io):] if ln.strip() and ln.startswith(io) else ln
+                   for ln in new.splitlines(keepends=True))
+
+
+def _span_diff(text: str, start: int, end: int, repl: str, cap: int = EDIT_SHOWN_LINES) -> tuple:
+    """(s0, s1, shown, whole): the file lines a replacement of text[start:end] by repl changes, those
+    lines as they are and as they would be, numbered as memory_read numbers them, and whether `shown`
+    holds every character of both sides. Where it does not, it says [CUT] at each place it was cut.
+
+    Both sides are cut from the real before and after texts, at the same whole-line boundaries: what is
+    outside them is the same whole lines in both, so a line joined to its neighbour is always inside."""
+    done = text[:start] + repl + text[end:]
+    ls = text.rfind("\n", 0, start) + 1       # text[:ls] is whole lines, and the same in both
+    # The lines after the span are untouched only if one starts at `end` in BOTH texts. A replacement that
+    # drops the span's last newline joins the next line to it (Nova on #1058), so that line is shown too.
+    at = start + len(repl)
+    le = end
+    if end == start or text[end - 1] != "\n" or (at and done[at - 1] != "\n"):
+        nl = text.find("\n", end)
+        le = len(text) if nl == -1 else nl + 1
+    old_part, new_part = text[ls:le], done[ls:at + le - end]
+    s0 = text.count("\n", 0, ls) + 1
+
+    def rows_of(part):
+        rows = part.split("\n")
+        return rows[:-1] if rows[-1] == "" else rows
+    before, after = rows_of(old_part), rows_of(new_part)
+    # a part with no newline at its end is at the end of the file: said when the edit adds or drops it
+    bare_old, bare_new = (bool(x) and not x.endswith("\n") for x in (old_part, new_part))
+    no_nl = "(no newline at the end of the file)"
+
+    whole = True
+
+    def show(rows, mark):
+        nonlocal whole
+        out = []
+        for k, r in enumerate(rows[:cap]):
+            if len(r) > EDIT_SHOWN_CHARS:
+                whole = False
+                r = r[:EDIT_SHOWN_CHARS] + f" [CUT: {len(r) - EDIT_SHOWN_CHARS} more characters not shown]"
+            out.append(f"  {mark} {s0 + k}| {r}")
+        if len(rows) > cap:
+            whole = False
+            out.append(f"  {mark} [CUT: {len(rows) - cap} more lines not shown]")
+        return out
+    body = show(before, "-")
+    if bare_old and not bare_new:
+        body.append(f"  - {no_nl}")
+    body += show(after, "+") if after else ["  + (the lines are deleted)"]
+    if bare_new and not bare_old:
+        body.append(f"  + {no_nl}")
+    return s0, max(s0, s0 + len(before) - 1), "\n".join(body), whole
+
+
+def _line_route(s0: int, s1: int) -> str:
+    """The bounded route a refusal names when it gives no token: the lines, by number."""
+    where = f"line {s0}" if s0 == s1 else f"lines {s0}-{s1}"
+    return (f"To make this edit, replace {where} by number: start_line {s0}, end_line {s1}, and new "
+            f"holding {'that whole line as you want it' if s0 == s1 else 'those whole lines as you want them'} "
+            f"(memory_read start_line={s0} shows {'it' if s0 == s1 else 'them'} in full).")
+
+
+def _offer_token(path: str, sha: str, start: int, end: int, repl: str) -> str:
+    return hashlib.sha256(f"{path}|{sha}|{start}|{end}|{repl}".encode()).hexdigest()[:6]
+
+
+def _no_token(cut: bool, why_bytes: str, s0: int, s1: int) -> str:
+    """Why a shown diff carries no confirm token, and the line route to make it anyway."""
+    if cut:
+        why = ("This preview is cut where it says [CUT], so it is not the whole edit, and no confirm "
+               "token is given for it.")
+    else:
+        why = why_bytes or "No confirm token could be kept for this diff."
+    return f"{why} {_line_route(s0, s1)}"
+
+
 def _todo_miss_note(before: str, p: Path) -> str:
     """On a memory_write of todo.md: name every done entry it added that closed nothing (SAGE #779).
     Never fails the write: the append has already landed."""
@@ -1914,6 +2140,12 @@ class ReferenceF1aDispatcher:
                 raise ValueError(
                     f"{HOME_LOCK} is not a note: it is the lock that keeps two writes to your home "
                     "from landing on top of each other, and it holds no text. Nothing was changed")
+            if _home and p.name in (EDIT_PENDING, EDIT_PENDING + ".tmp"):
+                raise ValueError(
+                    f"{EDIT_PENDING} is the harness's record of the close-match diffs memory_edit "
+                    "has offered you, each with its token; it is changed only by memory_edit "
+                    "itself. To apply one, send memory_edit with confirm set to its token. "
+                    "Nothing was changed")
             if (p.parent.name == "notes" and p.name in SEAT_OWNED_NOTES
                     and (p.parent.parent == self.memory_root or _looks_like_a_home(p.parent.parent))):
                 raise ValueError(
@@ -2577,6 +2809,9 @@ class ReferenceF1aDispatcher:
         # a fourth appended program. The name it reached for is the convention it knows;
         # refusing it teaches nothing and sends it back to the verb that cannot edit.
         a = intent.args
+        # A CONFIRMED CLOSE MATCH (see EDIT_PENDING): the token names one diff the being was shown.
+        if str(a.get("confirm", "") or "").strip():
+            return self._confirm_edit(intent)
         old = str(next((a[k] for k in ("old", "old_text", "old_str", "old_string") if k in a), ""))
         # A MISSING replacement is not an empty one. Measured 2026-09-22 02:30Z: cbp-being sent
         # `new_content` (the seat's own letter spelled it that way) to add `.reshape(-1, 1)`
@@ -2762,6 +2997,16 @@ class ReferenceF1aDispatcher:
                 gone = _spaces_verdict(lines, s0, s1, removed, new) + gone
             return self._commit_edit(p, path, text, new_text, what, gone, replacement=new)
         hits = text.count(old)
+        if new == old and hits != 1:
+            # NEW IDENTICAL TO OLD, SAID PLAINLY. One of the four December miss kinds (diagnostic
+            # 2026-12-30): with old not found once, this used to read as a text mismatch, and the
+            # being re-copied text whose copy was never the problem. Found once, _commit_edit says it.
+            return ResultEnvelope(ok=False, error=(
+                f"your new text is identical to your old text, so this edit would change nothing "
+                f"wherever it landed: it is a no-op, and '{path}' was not touched. If you meant a "
+                f"fix, put the changed text in new."
+                + (f" (Your old text is also not in '{path}' exactly as written.)" if hits == 0 else
+                   f" (Your old text appears {hits} times in '{path}'.)")))
         earlier = (self._earlier_edit(path, new) if hits == 0 and new.strip() and new not in old
                    and _once_past_indent(text, new.strip()) else None)
         if earlier:
@@ -2808,6 +3053,7 @@ class ReferenceF1aDispatcher:
                 f"that text is not in '{path}', so nothing was changed. The file is as it "
                 f"was. Read it first and copy the line exactly, including its indentation — "
                 f"what you remember writing and what is on disk can differ."
+                + self._close_match_note(path, text, old, new)
                 + _where_it_diverged(text, old) + _line_route_note(old, p)
                 + _todo_close_door(p)))
         if hits > 1:
@@ -2829,13 +3075,14 @@ class ReferenceF1aDispatcher:
                     f"not say which one you mean, and nothing was changed. A range or a "
                     f"neighbouring line cannot pick one inside a single line: send old as the "
                     f"whole of line {at[0]} (memory_read start_line={at[0]} shows it), with the "
-                    f"change made in new."))
+                    f"change made in new." + self._copy_tokens_note(path, text, old, new)))
             return ResultEnvelope(ok=False, error=(
                 f"that text appears {hits} times in '{path}' (starting on lines "
                 f"{', '.join(at)}), so it does not say which one you mean, and nothing was "
                 f"changed. To pick one, call memory_edit again with start_line (and end_line) "
                 f"set to its line numbers, keeping old as a check; or include a neighbouring "
-                f"line in old to make it unique." + _range_for_each_copy(text, old, at)))
+                f"line in old to make it unique." + _range_for_each_copy(text, old, at)
+                + self._copy_tokens_note(path, text, old, new)))
         # ATOMIC, BECAUSE THE FILE IS THE BEING'S WORK. `Path.write_text` truncates and then
         # writes, so a crash or a kill between the two leaves the file empty or half-written.
         # GPT's review of 15c2f6d9b: "crash/kill can truncate the being's work". For a being
@@ -2872,12 +3119,22 @@ class ReferenceF1aDispatcher:
                        f"spliced onto the end of your new text")
                 if twice:
                     why += ", which already ends with it, so the line would hold it twice"
+                # THE WHOLE LINE AS A CONFIRMABLE DIFF: new in place of old and the rest of its last
+                # line, which is what a cut copy or a whole-line new meant (diagnostic 2026-12-30).
+                begin = text.index(old)
+                sha, why_bytes = self._bound_bytes(path, text)
+                tok, shown, s0, s1, cut = self._offer(path, sha, text, begin, end + len(rest),
+                                                      new.rstrip("\n"), new)
+                offer = (f" If you meant to replace through the end of line {at}, this is that edit:"
+                         f"\n{shown}\n" + (f"Send the same memory_edit again with confirm \"{tok}\" "
+                                           f"added to apply exactly it." if tok else
+                                           _no_token(cut, why_bytes, s0, s1)))
                 return ResultEnvelope(ok=False, error=(
                     f"your old text stops in the middle of line {at} of '{path}', so nothing "
                     f"was changed. {why}. To replace the whole line, include all of it in old, "
                     f"or call memory_edit with start_line={at} end_line={at}; if old was copied "
                     f"from a read that was cut there, memory_read start_line={at} to see the "
-                    f"whole line."))
+                    f"whole line." + offer))
         # AN EXTENSION ALREADY ON DISK IS NOT A NEW EDIT. Measured 2026-10-14 02:18Z: line 18
         # of cbp-being's test file already read 'import numpy as np', and it sent old
         # 'import numpy as', new 'import numpy as np' twice in one beat. Each replace matched
@@ -2934,6 +3191,196 @@ class ReferenceF1aDispatcher:
         except Exception:
             return None
         return None
+
+    # -- close matches, offered and confirmed (see EDIT_PENDING) --------------
+    def _pending(self) -> list:
+        """The proposals still live: younger than EDIT_PENDING_TTL_S. Unreadable reads as none."""
+        try:
+            got = json.loads((self.memory_root / EDIT_PENDING).read_text())
+        except (OSError, ValueError):
+            return []
+        now = datetime.now(timezone.utc).timestamp()
+        return [r for r in got if isinstance(r, dict) and r.get("token")
+                and now - float(r.get("ts", 0)) < EDIT_PENDING_TTL_S] if isinstance(got, list) else []
+
+    def _pending_save(self, recs: list) -> bool:
+        f = self.memory_root / EDIT_PENDING
+        tmp = f.with_name(f.name + ".tmp")
+        try:
+            if not recs:
+                # NONE LEFT, NO FILE: the replacement texts it held do not outlast their proposals
+                f.unlink(missing_ok=True)
+                return True
+            tmp.write_text(json.dumps(recs[-EDIT_PENDING_MAX:]))
+            os.replace(tmp, f)
+            return True
+        except OSError:
+            return False
+
+    def _bound_bytes(self, path: str, text: str) -> tuple:
+        """(sha256 of the file's bytes, "") when those bytes are exactly `text` (strict UTF-8, no \\r
+        turned into \\n), else (None, why no token can be bound to them). See EDIT_PENDING."""
+        try:
+            raw = self._safe_path(path, writing=True).read_bytes()
+            same = raw.decode("utf-8") == text
+        except (OSError, ValueError):   # ValueError: _safe_path's refusals, and UnicodeDecodeError
+            same = False
+        if same:
+            return hashlib.sha256(raw).hexdigest(), ""
+        return None, (f"No confirm token is given: '{path}' on disk is not exactly the text this diff was "
+                      f"computed on (it holds bytes that are not UTF-8, or \\r line endings, or it changed "
+                      f"while being read), so a token could not promise the file is unchanged byte for "
+                      f"byte.")
+
+    def _offer(self, path: str, sha: Optional[str], text: str, start: int, end: int, repl: str,
+               new: str, cap: int = EDIT_SHOWN_LINES) -> tuple:
+        """(token or None, shown, s0, s1, cut): the diff replacing text[start:end] with repl, and a kept
+        proposal's token for it. No token when the diff had to be cut to show (cut is True), when the
+        file's bytes could not be bound (sha is None, from _bound_bytes), or when it cannot be kept."""
+        s0, s1, shown, whole = _span_diff(text, start, end, repl, cap=cap)
+        if not whole or sha is None:
+            return None, shown, s0, s1, not whole
+        key = posixpath.normpath(path.strip())
+        tok = _offer_token(key, sha, start, end, repl)
+        recs = [r for r in self._pending() if r.get("token") != tok]
+        recs.append({"token": tok, "path": key, "sha_bytes": sha, "start": start, "end": end,
+                     "repl": repl, "new": new, "ts": datetime.now(timezone.utc).timestamp()})
+        return (tok if self._pending_save(recs) else None), shown, s0, s1, False
+
+    def _close_match_note(self, path: str, text: str, old: str, new: str) -> str:
+        """On a not-found old: the closest whole-line span as a diff with a token to confirm it, or the
+        equally good spans each with its own, or "" when nothing reads close enough."""
+        spans = _fuzzy_spans(text, old)
+        if not spans:
+            return ""
+        lines = text.splitlines(keepends=True)
+        sha, why = self._bound_bytes(path, text)
+        offers = []
+        for _, s0, s1 in spans[:FUZZY_SHOWN]:
+            start = len("".join(lines[:s0 - 1]))
+            end = start + len("".join(lines[s0 - 1:s1]))
+            removed = text[start:end]
+            repl = _rebased(new, old, removed)
+            if repl and not repl.endswith("\n") and removed.endswith("\n"):
+                repl += "\n"
+            if repl == removed:
+                offers.append((s0, s1, None, "", True, False))
+                continue
+            tok, shown, _, _, cut = self._offer(path, sha, text, start, end, repl, new)
+            offers.append((s0, s1, tok, shown, False, cut))
+        where = lambda a, b: f"line {a}" if a == b else f"lines {a}-{b}"   # noqa: E731
+        if len(offers) == 1:
+            s0, s1, tok, shown, same, cut = offers[0]
+            if same:
+                return (f" The closest lines, {where(s0, s1)}, already read as your new text, so this "
+                        f"edit is likely already made; nothing needs changing there.")
+            head = (f" The closest text is {where(s0, s1)} (spacing and case set aside). This is the "
+                    f"edit it would make:\n{shown}\n")
+            if tok:
+                return (head + f"If that is the edit you meant, send the same memory_edit again with "
+                        f"confirm \"{tok}\" added: it applies exactly this diff and nothing else, as long "
+                        f"as '{path}' has not changed since. Or replace those lines by number: "
+                        f"start_line {s0}, end_line {s1}, and new.")
+            return head + _no_token(cut, why, s0, s1)
+        rows = []
+        for s0, s1, tok, shown, same, cut in offers:
+            if same:
+                rows.append(f"{where(s0, s1)}: already reads as your new text")
+            elif tok:
+                rows.append(f"{where(s0, s1)} (confirm \"{tok}\"):\n{shown}")
+            else:
+                rows.append(f"{where(s0, s1)} (no token{': the preview is cut' if cut else ''}):\n{shown}")
+        more = len(spans) - len(offers)
+        if any(tok for _, _, tok, _, _, _ in offers):
+            close = ("\nTo make one of these edits, send the same memory_edit again with that place's "
+                     "confirm token added, or replace its lines by number with start_line and end_line.")
+        else:
+            close = ("\n" + (why + " " if why else "")
+                     + "To make one of these edits, replace its lines by number with start_line and "
+                     "end_line, and new holding those whole lines as you want them.")
+        return (f" {len(spans)} places read equally close to your old text (spacing and case set aside), "
+                f"so none was picked{f'; the first {len(offers)} are shown' if more > 0 else ''}:\n"
+                + "\n".join(rows) + close)
+
+    def _copy_tokens_note(self, path: str, text: str, old: str, new: str) -> str:
+        """On an old found more than once: a token per copy, each replacing that copy only. A copy whose
+        diff is cut to show gets none; when the file's bytes cannot be bound, no copy does."""
+        sha, _ = self._bound_bytes(path, text)
+        if sha is None:
+            return ""   # the refusal already names start_line for each copy; a token could not be kept
+        rows, i, n_tok = [], text.find(old), 0
+        while i != -1 and len(rows) < FUZZY_SHOWN:
+            tok, shown, s0, _, cut = self._offer(path, sha, text, i, i + len(old), new, new, cap=4)
+            if tok is None and not cut:
+                return ""
+            n_tok += bool(tok)
+            rows.append(f"copy on line {s0} " + (f"(confirm \"{tok}\")" if tok else
+                                                 "(no token: the preview is cut)") + f":\n{shown}")
+            i = text.find(old, i + 1)
+        if not n_tok:
+            return ""
+        return (" Or pick one copy with a token; each replaces that copy only:\n" + "\n".join(rows)
+                + "\nSend the same memory_edit again with the copy's confirm token added.")
+
+    def _confirm_edit(self, intent: BeingIntent) -> ResultEnvelope:
+        """memory_edit with `confirm`: apply the one proposal that token names, exactly, if the file is
+        still the bytes it was computed on."""
+        a = intent.args
+        tok = str(a.get("confirm", "")).strip().strip("'\"`\u00ab\u00bb ").lower()
+        rec = next((r for r in self._pending() if r.get("token") == tok), None) if tok else None
+        if rec is None:
+            return ResultEnvelope(ok=False, error=(
+                f"no proposed memory_edit carries the token {tok!r}, so nothing was changed. A token "
+                f"comes from a memory_edit refusal that showed a close match, and lasts 24 hours, until "
+                f"it is used, or until its file changes. Send your edit again without confirm: if the "
+                f"close match is still there, the refusal gives a fresh token."))
+        path = str(a.get("path", "")).strip()
+        # PATH IS REQUIRED ON CONFIRM (nomad-claude on #1058): the gate judges path_args=("path",) on THIS
+        # call, so a confirm without it would land a write judged only at offer time, up to 24 h earlier
+        if not path:
+            return ResultEnvelope(ok=False, error=(
+                f"confirm needs path as well: send the same memory_edit with path '{rec['path']}' and confirm "
+                f"{tok!r}. Nothing was changed."))
+        if posixpath.normpath(path) != rec["path"]:
+            return ResultEnvelope(ok=False, error=(
+                f"the token {tok!r} is for '{rec['path']}', not '{path}', so nothing was changed. Send "
+                f"it with path '{rec['path']}', or edit '{path}' without it."))
+        new_key = next((k for k in ("new", "new_text", "new_str", "new_string", "new_content",
+                                    "replacement", "content", "new_lines") if k in a), None)
+        if new_key is not None and str(a[new_key]) != rec.get("new", rec["repl"]):
+            return ResultEnvelope(ok=False, error=(
+                f"your new text is not the one the token {tok!r} was made with, so the diff it showed "
+                f"is not this edit, and nothing was changed. Send the same new text with the token, or "
+                f"send your new edit without confirm."))
+        p = self._safe_path(rec["path"], writing=True)
+        if not p.exists() or p.is_dir():
+            return ResultEnvelope(ok=False, error=(
+                f"'{rec['path']}' is no longer a file, so the token {tok!r} has nothing to apply to. "
+                f"Nothing was changed."))
+        # THE BYTES, NOT THE DECODED TEXT (Nova on #1058): read_text would fold \r\n into \n and bad bytes
+        # into U+FFFD, so a file changed only in those would have passed. The offer bound sha256 of the
+        # bytes, and only for a file whose bytes decode, strictly, to exactly the text it was shown from.
+        raw = p.read_bytes()
+        try:
+            text = raw.decode("utf-8") if hashlib.sha256(raw).hexdigest() == rec.get("sha_bytes") else None
+        except UnicodeDecodeError:
+            text = None
+        if text is None:
+            self._pending_save([r for r in self._pending() if r.get("path") != rec["path"]])
+            return ResultEnvelope(ok=False, error=(
+                f"'{rec['path']}' has changed since the token {tok!r} was given, so the diff it showed "
+                f"may not fit what is there now, and nothing was changed. Send your edit again without "
+                f"confirm for a fresh diff against the file as it is."))
+        start, end, repl = int(rec["start"]), int(rec["end"]), rec["repl"]
+        s0, s1, _, _ = _span_diff(text, start, end, repl)
+        what = (f"applied the diff you confirmed ({tok}), "
+                + (f"line {s0}" if s0 == s1 else f"lines {s0}-{s1}"))
+        gone = f" The text removed was:\n{_head_and_tail(text[start:end])}"
+        env = self._commit_edit(p, rec["path"], text, text[:start] + repl + text[end:], what, gone,
+                                replacement=repl)
+        if env.ok:
+            self._pending_save([r for r in self._pending() if r.get("path") != rec["path"]])
+        return env
 
     def _commit_edit(self, p, path: str, text: str, new_text: str, what: str,
                      gone: str, replacement: Optional[str] = None,
