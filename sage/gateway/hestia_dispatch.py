@@ -4259,6 +4259,15 @@ class HestiaF1aDispatcher:
                     f"run: {n!r} resolves outside anything you can reach and will not be copied in"
                     + ("" if i == 0 else ". A data file outside your home must be under a path "
                        "you have been granted; request_scope asks for one")))
+            if os.path.isdir(full):
+                # A DIRECTORY IS NOT A MISSING FILE (2027-01-01 12:13Z): a being named a folder
+                # that exists in its home as `data`, was told "no such file in your home", and
+                # stored "the folder does not exist" as a memory. Say what the thing IS.
+                return ResultEnvelope(ok=False, error=(
+                    f"run: {n} is a folder, and it is there in your home. `data` copies FILES "
+                    "only, one path per file, so a folder is not copied in. Name the files "
+                    "inside it that the script needs (memory_read or search lists them), "
+                    "each as its own source path"))
             if not os.path.isfile(full):
                 # NAME WHERE IT IS. 2026-09-18 07:15Z: told that staged files appear under their
                 # base names, it then PASSED base names as the data arguments — two different
