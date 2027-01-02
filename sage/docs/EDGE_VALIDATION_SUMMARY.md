@@ -1,6 +1,6 @@
 # Edge Validation Summary - SAGE EP System
 
-> **Correction, January 1, 2027.** This January 2026 summary reported hardware-bound identity at "Level 5". On Sprout that label meant only that a TPM device was present: the binding was simulated and no key was created in the TPM. Thor's TrustZone entry has not been confirmed. SAGE seals identity keys in software.
+> **Correction, January 1, 2027.** This January 2026 summary reported hardware-bound identity at "Level 5". On Sprout that label meant only that a TPM device was present: the binding was simulated and no key was created in the TPM. On Thor, Session 160 reported a TEE device and Session 161 recorded a simulated TrustZone binding at Level 5. Neither test established a hardware-held identity key. SAGE seals identity keys in software.
 
 **Hardware**: Jetson Orin Nano 8GB (Sprout)
 **Date Range**: 2026-01-01 to 2026-01-06
@@ -67,7 +67,7 @@ The SAGE Epistemic Proprioception (EP) system has been comprehensively validated
 | Session | Focus | Status | Key Finding |
 |---------|-------|--------|-------------|
 | 160 | LCT Alignment Audit | ✅ | 6 implementations, 33 divergences found |
-| 160 | Hardware Binding | ✅ | Sprout: TPM device detected, binding simulated, no key in TPM. Thor: TrustZone reported, not confirmed (corrected 2027-01-01) |
+| 160 | Hardware Binding | ✅ | Sprout: TPM device detected, binding simulated, no key in TPM. Thor: TEE device reported, no hardware-held key established (corrected 2027-01-01) |
 | 161 | Canonical LCT | ✅ | **MILESTONE: 3 implementations → 1 canonical** |
 
 ### Consciousness Aliveness Verification (Session 162)
@@ -209,7 +209,7 @@ Missing fields (stability, coordination) can be COMPUTED from existing nested SA
 
 ### Canonical LCT Identity (NEW - Session 161)
 - **Unified Implementation**: Replaces 3 divergent LCT modules
-- **Hardware Binding**: reported as Level 5 on both. Sprout: TPM device detected, binding simulated, no key in TPM. Thor: TrustZone not confirmed (corrected 2027-01-01)
+- **Hardware Binding**: reported as Level 5 on both. Sprout: TPM device detected, binding simulated, no key in TPM. Thor: TrustZone binding simulated, no hardware-held key established (corrected 2027-01-01)
 - **Web4 Canonical Format**: `lct:web4:{entity_type}:{hash}`
 - **Cross-Platform**: Works on Thor, Sprout, and Legion
 

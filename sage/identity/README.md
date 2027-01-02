@@ -10,7 +10,7 @@ Identity for SAGE instances. Three layers separate the public manifest, the seal
 |-------|------|----------|--------|
 | **A: Manifest** | `identity.json` | Name, LCT ID, public key fingerprint, anchor type, machine, model | Public. Readable by anyone, peers, dashboards. |
 | **B: Sealed Secret** | `identity.sealed` | Encrypted root secret (identity private key material) | Software-sealed today. Intended: accessible only through the bound hardware anchor. |
-| **C: Attestation Cache** | `identity.attest.json` | Last successful `AttestationEnvelope` from Web4 | Cached proof of hardware verification. Expires based on freshness rules. |
+| **C: Attestation Cache** | `identity.attest.json` | Last successful `AttestationEnvelope` from Web4 | Cached attestation (signed in software today). Expires based on freshness rules. |
 
 ## How It Works
 
