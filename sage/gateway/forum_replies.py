@@ -14,7 +14,7 @@ rest. Nothing is sent anywhere. What a peer wrote stays the peer's words, labell
 
 A reply counts as shown only once a beat has DELIVERED it (NOVA on #481): `for_beat` offers, and the
 heartbeat calls `acknowledge` after the turn that carried it produced a model reply and the beat's
-record was written. A beat killed before then shows the same replies again next time.
+record was written. A beat killed before then, or refused by the preflight, shows the same replies again next time.
 
 Nothing in SAGE moves that checkout, so a reply pushed after the last time some session pulled sat
 unseen (#792, cbp 2026-11-19: 13 commits behind, two replies to cbp-being missing). So each beat also
@@ -243,7 +243,8 @@ def acknowledge(instance: Path, names: List[str]) -> None:
 
 def delivered(turn, killed) -> bool:
     """Whether the beat delivered what its seed carried: the turn given the seed returned at least one
-    model reply, and the beat was not killed. Nothing short of that acknowledges a reply."""
+    model reply, and the beat was not killed. Nothing short of that acknowledges a reply. A refused prompt is an
+    entry in `generates` too, so the heartbeat also asks whether the prompt reached the model (_fr_delivered)."""
     return killed is None and turn is not None and len(getattr(turn, "generates", None) or []) >= 1
 
 

@@ -2592,10 +2592,12 @@ def delivered_excerpt(home, pointer: str, cap: int = INLINE_ASK_CHARS) -> str:
 
 
 def _fr_delivered(turn, killed) -> bool:
-    """forum_replies.delivered, never raising into the record: doubt means not delivered (offered again)."""
+    """forum_replies.delivered, never raising into the record: doubt means not delivered (offered again).
+    And only if the prompt reached the model (SAGE #1064): a seed the preflight refused leaves an entry in
+    `generates` too, so counting entries consumed replies the being never saw."""
     try:
         from sage.gateway.forum_replies import delivered
-        return delivered(turn, killed)
+        return prompt_reached_model(turn) and delivered(turn, killed)
     except Exception:
         return False
 
@@ -6693,6 +6695,13 @@ def main(argv=None) -> int:
     if isinstance(_seed_iv, dict) and _seed_iv.get("still_refused") and attached_images(_looks):
         _looks = withhold_for_room(_looks)
         _look_metas = [m for _, m in _looks]
+        (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
+    # NOR MUST REPLIES THAT WAIT (SAGE #1064). Undelivered replies are offered again, so if they are what tips the
+    # seed over, every later beat would be refused on them too. They wait for a beat with room, and the record says so.
+    if (isinstance(_seed_iv, dict) and _seed_iv.get("still_refused")
+            and (_fr_block := (forum_replies or {}).get("block"))):
+        inbox = inbox.replace("\n\n" + _fr_block, "")
+        forum_replies = {**forum_replies, "block": "", "offered": [], "withheld_for_room": forum_replies["offered"]}
         (seed, posture_turn), _seed_rung, digest, recall, _seed_iv = _fit_all()
     if _seed_rung != conv_rung:
         conv_rung, state_block = _seed_rung, _states[_seed_rung]
