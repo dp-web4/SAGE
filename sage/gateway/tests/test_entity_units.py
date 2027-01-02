@@ -221,7 +221,7 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
         assert f"would remove  {running}" not in offered and current not in offered and previous not in offered
         assert "abcdefabcdef" not in offered and "membot" not in offered
         assert (root / oldest).is_dir() and "dry run: nothing changed" in dry.stdout
-        r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
+        r = _deploy(repo, root, "--prune", "--apply", _switch(root))
         assert r.returncode == 0, r.stderr
         assert not (root / oldest).exists() and not (root / "0123456789ab.partial").exists()
         assert (root / running).is_dir() and (root / current).is_dir() and (root / previous).is_dir()
@@ -229,13 +229,19 @@ def test_prune_removes_only_copies_neither_link_names_nor_a_running_process_uses
     finally:
         user.kill()
         user.wait()
-    gone = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")                       # once nothing runs from it, it goes
+    gone = _deploy(repo, root, "--prune", "--apply", _switch(root))                       # once nothing runs from it, it goes
     assert gone.returncode == 0 and f"removed   {running}" in gone.stdout
     assert _deploy(repo, root, "--rollback").returncode == 0               # previous is still there to go back to
     assert os.readlink(root / "current") == previous and _deploy(repo, root, "--verify").returncode == 0
-    again = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
+    again = _deploy(repo, root, "--prune", "--apply", _switch(root))
     assert again.returncode == 0 and "nothing to prune" in again.stdout
     assert _deploy(repo, root, "--prune", "--verify").returncode == 2      # prune goes alone or with --apply
+
+
+def _switch(root):
+    """The confirmation of the last switch, as the dry run prints it: <copy>#<generation>-<nonce>."""
+    gen, copy, nonce, _ns = (root / ".switch").read_text().split()
+    return f"--confirm-quiescent={copy}#{gen}-{nonce}"
 
 
 def _three_deploys(tmp_path, between=None):
@@ -273,13 +279,13 @@ def test_a_process_started_before_the_last_switch_stops_the_prune_even_holding_n
         dry = _deploy(repo, root, "--prune")
         assert dry.returncode == 0, dry.stderr
         assert f"pid {proc.pid} (python" in dry.stdout and "(--apply would refuse while it runs)" in dry.stdout
-        r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
+        r = _deploy(repo, root, "--prune", "--apply", _switch(root))
         assert r.returncode == 1 and "nothing removed" in r.stderr and f"pid {proc.pid}" in r.stdout
         assert (root / oldest).is_dir()                                    # its copy may be the one it runs
     finally:
         proc.kill()
         proc.wait()
-    r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")                          # gone: today's processes all resolved current
+    r = _deploy(repo, root, "--prune", "--apply", _switch(root))                          # gone: today's processes all resolved current
     assert r.returncode == 0 and f"removed   {oldest}" in r.stdout and "started before" not in r.stdout
     assert (root / current).is_dir() and (root / previous).is_dir()
 
@@ -297,25 +303,76 @@ def test_a_prune_removes_only_on_the_operators_word_because_the_scan_cannot_see_
     try:
         dry = _deploy(repo, root, "--prune")
         assert dry.returncode == 0 and f"pid {hidden[0].pid}" not in dry.stdout   # the scan does not see it
-        assert "current last moved at" in dry.stdout and "--apply --confirm-quiescent" in dry.stdout
+        assert "current last moved at" in dry.stdout and f"--apply {_switch(root)}\n" in dry.stdout
         r = _deploy(repo, root, "--prune", "--apply")                      # so the scan alone never permits removal
         assert r.returncode == 1 and "Nothing removed" in r.stderr and "does not prove" in r.stderr
         assert (root / oldest).is_dir() and not (root / ".prune.log").exists()
     finally:
         hidden[0].kill()
         hidden[0].wait()
-    for wrong in (("--confirm-quiescent",), ("--prune", "--confirm-quiescent"), ("--apply", "--confirm-quiescent")):
+    for wrong in ((_switch(root),), ("--prune", _switch(root)), ("--apply", _switch(root))):
         r = _deploy(repo, root, *wrong)
         assert r.returncode == 2 and "goes only with --prune --apply" in r.stderr, wrong
+    for bare in ("--confirm-quiescent", "--confirm-quiescent="):              # a confirmation names its switch
+        r = _deploy(repo, root, "--prune", "--apply", bare)
+        assert r.returncode == 2 and "names the switch it confirms" in r.stderr, bare
     assert (root / oldest).is_dir()
-    r = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")   # the operator's word, recorded
+    r = _deploy(repo, root, "--prune", "--apply", _switch(root))   # the operator's word, recorded
     assert r.returncode == 0 and f"removed   {oldest}" in r.stdout
     log = (root / ".prune.log").read_text().splitlines()
     assert len(log) == 1 and "confirmed-quiescent-by=" in log[0] and f"removed={oldest}" in log[0]
     assert f"kept={current} {previous}" in log[0]
-    again = _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent")
+    again = _deploy(repo, root, "--prune", "--apply", _switch(root))
     assert again.returncode == 0 and "nothing to prune" in again.stdout
     assert len((root / ".prune.log").read_text().splitlines()) == 1        # nothing removed, nothing logged
+
+
+def test_a_confirmation_holds_only_for_the_switch_it_names_even_when_current_comes_back_to_the_same_copy(tmp_path):
+    # NOVA on #1055 r3: bind the operator's word to the switch. Processes started after one switch may predate the
+    # next, so a word given before `current` moved again is refused, even when it moved back to the same copy.
+    # NOVA on #1062: a time is a bucket, not an identity. Here two switches follow at once, with no sleep, so they
+    # may share any clock reading; the generation and nonce still tell them apart.
+    repo, root, (oldest, previous, current) = _three_deploys(tmp_path)
+    said = _switch(root)
+    for _ in range(2):                                                     # away and straight back, same instant
+        assert _deploy(repo, root, "--rollback").returncode == 0
+    assert os.readlink(root / "current") == current and _switch(root) != said
+    assert _switch(root).split("#")[0] == said.split("#")[0]              # same copy, a later switch
+    r = _deploy(repo, root, "--prune", "--apply", said)
+    assert r.returncode == 1 and "is not the last switch" in r.stderr and "Nothing removed" in r.stderr
+    assert _deploy(repo, root, "--apply").returncode == 0 and os.readlink(root / "current") == current
+    r = _deploy(repo, root, "--prune", "--apply", said)                    # a redeploy of the same copy, too
+    assert r.returncode == 1 and "is not the last switch" in r.stderr
+    assert (root / oldest).is_dir() and not (root / ".prune.log").exists()
+    r = _deploy(repo, root, "--prune", "--apply", _switch(root))
+    assert r.returncode == 0 and f"removed   {oldest}" in r.stdout
+    log = (root / ".prune.log").read_text()
+    assert f"switch={_switch(root).split('=', 1)[1]} " in log
+
+
+def test_no_confirmation_is_taken_while_the_switch_record_is_missing_unfinished_wrong_or_not_a_record(tmp_path):
+    repo, root, (oldest, previous, current) = _three_deploys(tmp_path)
+    rec = root / ".switch"
+    good, said = rec.read_text(), _switch(root)
+    gen, copy, nonce, ns = good.split()
+    for text, why in (
+        (None, "no switch record"),                                        # a tree switched before records
+        (f"pending {int(gen) + 1} {previous} deadbeef\n", "did not finish"),  # a switch that stopped midway
+        (f"{gen} {previous} {nonce} {ns}\n", f"names {previous}, but current is {current}"),
+        ("not a record\n", "is not a switch record"),
+    ):
+        if text is None:
+            rec.unlink()
+        else:
+            rec.write_text(text)
+        for args in (("--prune",), ("--prune", "--apply", said)):
+            r = _deploy(repo, root, *args)
+            assert r.returncode == 1 and why in r.stderr and "nothing is removed" in r.stderr, (text, args)
+        assert (root / oldest).is_dir()
+    rec.write_text(good)
+    assert _deploy(repo, root, "--apply").returncode == 0                  # a switch writes a fresh record
+    assert int(_switch(root).split("#")[1].split("-")[0]) == int(gen) + 1
+    assert _deploy(repo, root, "--prune", "--apply", _switch(root)).returncode == 0 and not (root / oldest).exists()
 
 
 def test_deploy_rollback_and_prune_share_one_lock_and_refuse_while_it_is_held(tmp_path):
@@ -324,14 +381,14 @@ def test_deploy_rollback_and_prune_share_one_lock_and_refuse_while_it_is_held(tm
     _git(repo, "commit", "-q", "-am", "n4")
     with open(root / ".deploy.lock", "a") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)                   # another operation is mid-way
-        for args in (("--apply",), ("--rollback",), ("--prune", "--apply", "--confirm-quiescent")):
+        for args in (("--apply",), ("--rollback",), ("--prune", "--apply", _switch(root))):
             r = _deploy(repo, root, *args)
             assert r.returncode == 1 and "holds" in r.stderr and "nothing changed" in r.stderr, args
         assert os.readlink(root / "current") == current and os.readlink(root / "previous") == previous
         assert (root / oldest).is_dir() and len([d for d in os.listdir(root) if re.fullmatch("[0-9a-f]{12}", d)]) == 3
         assert _deploy(repo, root, "--prune").returncode == 0              # a dry run changes nothing and needs no lock
         assert _deploy(repo, root, "--verify").returncode == 0
-    assert _deploy(repo, root, "--prune", "--apply", "--confirm-quiescent").returncode == 0        # released: each goes through
+    assert _deploy(repo, root, "--prune", "--apply", _switch(root)).returncode == 0        # released: each goes through
     assert not (root / oldest).exists()
     assert _deploy(repo, root, "--apply").returncode == 0 and os.readlink(root / "previous") == current
     assert _deploy(repo, root, "--rollback").returncode == 0 and os.readlink(root / "current") == current

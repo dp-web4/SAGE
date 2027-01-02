@@ -11,7 +11,7 @@
 #   bash sage/gateway/systemd/deploy_code.sh --verify              # compare `current` with its commit
 #   sudo bash sage/gateway/systemd/deploy_code.sh --rollback       # point `current` at the previous deploy
 #   sudo bash sage/gateway/systemd/deploy_code.sh --prune          # lists the copies it would remove
-#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply --confirm-quiescent   # removes them
+#   sudo bash sage/gateway/systemd/deploy_code.sh --prune --apply --confirm-quiescent=<what the dry run printed>
 #
 # Every deploy leaves a whole copy behind. --prune removes every copy that neither `current` nor `previous` points
 # at, and any unfinished one; those two are always kept, so --rollback still works after it.
@@ -21,7 +21,19 @@
 # no process does: a Python process that has finished importing holds no file of its copy open, and one that put a
 # copy on its path through its environment names it nowhere this script looks. So --prune --apply removes nothing
 # unless the operator also says --confirm-quiescent: every process that runs SAGE code was started, or restarted
-# through its unit, after `current` last moved. The dry run prints that moment.
+# through its unit, after `current` last moved, and no copy but `current` and `previous` is still wanted (to go
+# back to, or for any other use). The dry run prints that moment.
+#
+# The confirmation names the switch it is about (NOVA on #1055 revision 3, and on #1062): a time is a bucket, not
+# an identity, so every switch of `current` is recorded in $ROOT/.switch, under the lock, as a generation that
+# only grows and a random nonce: first "pending <gen> <copy> <nonce>" before the link moves, then
+# "<gen> <copy> <nonce> <ns>" once it has, where <ns> is read after the move, so it is never earlier than the
+# moment `current` became visible. The dry run prints <copy>#<gen>-<nonce>, and --confirm-quiescent=<that> is
+# checked against the record after the lock is held. Any later switch, even back to the same copy within the same
+# instant, gives a new generation and nonce, and the old confirmation is refused. So is every prune while the
+# record is missing (a tree last switched before records were kept: the next --apply or --rollback writes one),
+# pending (a switch that did not finish), malformed, not root's, or naming another copy than `current`.
+# The scan's cutoff is <ns>, rounded up to the hundredth: a process started at it counts as started before.
 #
 # The scan is supplemental evidence, and it can only stop a prune, never permit one. It reads each process's
 # executable, working directory, root, open and mapped files, and the words of its command line. A process that
@@ -55,7 +67,10 @@ for a in "$@"; do
     --verify) mode=verify ;;
     --rollback) mode=rollback ;;
     --prune) prune=1 ;;
-    --confirm-quiescent) quiescent=1 ;;
+    --confirm-quiescent=?*) quiescent=${a#--confirm-quiescent=} ;;
+    --confirm-quiescent|--confirm-quiescent=)
+      echo "--confirm-quiescent names the switch it confirms: run --prune and pass the --confirm-quiescent=... it prints" >&2
+      exit 2 ;;
     -*) echo "unknown option $a" >&2; exit 2 ;;
     *) rev=$a ;;
   esac
@@ -66,6 +81,40 @@ done
 take_lock() {
   exec 9>>"$ROOT/.deploy.lock"
   flock -n 9 || { echo "another deploy, rollback or prune holds $ROOT/.deploy.lock: nothing changed, try again when it ends" >&2; exit 1; }
+}
+
+# The switch record, $ROOT/.switch. read_switch sets rec_state (none, pending, bad or ok), rec_gen, rec_copy,
+# rec_nonce and rec_ns. Only ever replaced whole (written beside it, then renamed), and only under the lock.
+read_switch() {
+  local a= b= c= d= x=
+  rec_state=none rec_gen=0 rec_copy= rec_nonce= rec_ns=
+  [ -e "$ROOT/.switch" ] || [ -L "$ROOT/.switch" ] || return 0
+  rec_state=bad
+  [ -f "$ROOT/.switch" ] && [ ! -L "$ROOT/.switch" ] || return 0
+  read -r a b c d x < "$ROOT/.switch" || true
+  [ -z "$x" ] || return 0
+  if [ "$a" = pending ] && [[ "$b" =~ ^[0-9]+$ ]]; then
+    rec_state=pending rec_gen=$b rec_copy=$c
+  elif [[ "$a" =~ ^[0-9]+$ ]] && [[ "$b" =~ ^[0-9a-f]{12}$ ]] && [[ "$c" =~ ^[0-9a-f]{8}$ ]] && [[ "$d" =~ ^[0-9]+$ ]]; then
+    rec_state=ok rec_gen=$a rec_copy=$b rec_nonce=$c rec_ns=$d
+  fi
+}
+write_switch() {
+  printf '%s\n' "$1" > "$ROOT/.switch.new" && chmod 0644 "$ROOT/.switch.new" && mv -T "$ROOT/.switch.new" "$ROOT/.switch"
+}
+# begin_switch <copy> before `current` moves, end_switch after. A switch that stops between the two leaves
+# "pending", and no prune goes ahead on it.
+begin_switch() {
+  local u
+  read_switch
+  sw_gen=$(( rec_gen + 1 ))
+  read -r u < /proc/sys/kernel/random/uuid
+  sw_nonce=${u:0:8}
+  sw_copy=$1
+  write_switch "pending $sw_gen $sw_copy $sw_nonce"
+}
+end_switch() {
+  write_switch "$sw_gen $sw_copy $sw_nonce $(date +%s%N)"
 }
 
 # The copy a path lies in (its name under $ROOT), or nothing. `current` and `previous` count as copies.
@@ -94,8 +143,7 @@ scan() {
   # In hundredths of a second: whole seconds put a process started just after the switch into the switch's second.
   while read -r k v; do [ "$k" != btime ] || btime=$v; done < /proc/stat
   hz=$(getconf CLK_TCK)
-  switched=$(stat -c %.2Y "$ROOT/current")
-  switched=${switched/./}
+  switched=$moved                                           # from the record read under the lock
   stale=
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
@@ -132,21 +180,45 @@ if [ -n "$prune" ]; then
   [ "$mode" = dry ] || [ "$mode" = apply ] || { echo "--prune goes alone, or with --apply" >&2; exit 2; }
   # Without `current` there is no telling which copy is in use, so nothing is offered for removal.
   [ -L "$ROOT/current" ] && [ -d "$ROOT/current/" ] || { echo "no current deploy at $ROOT: nothing is pruned without one" >&2; exit 1; }
-  switched_at=$(date -d "@$(stat -c %Y "$ROOT/current")" '+%F %T')
   if [ "$mode" = apply ]; then
     [ "$(id -u)" = 0 ] || [ -n "${SAGE_CODE_ROOT:-}" ] || { echo "run with sudo"; exit 1; }
     if [ -z "$quiescent" ]; then
       echo "a prune removes copies only on the operator's word that every process running SAGE code was started or" >&2
-      echo "restarted after current last moved ($switched_at). Not seeing a process use a copy does not prove that" >&2
-      echo "none does. Restart them through their units, then add --confirm-quiescent. Nothing removed." >&2
+      echo "restarted after current last moved, and that no copy but current and previous is wanted. Not seeing a" >&2
+      echo "process use a copy does not prove that none does. Restart them through their units, run --prune, and add" >&2
+      echo "the --confirm-quiescent=... it prints. Nothing removed." >&2
       exit 1
     fi
     take_lock
   fi
   [ "$(id -u)" = 0 ] || echo "not root: only $(id -un)'s own processes can be read, so another user's use of a copy is not seen"
   # By where each link ends up, not by how it is written: a link somebody rewrote as a full path still keeps its copy.
-  # Read after the lock is held, so neither link can move between this and the last removal.
+  # Read after the lock is held, so neither link can move between this and the last removal; the switch the
+  # operator confirmed is checked here too.
   cur=$(basename "$(readlink -f "$ROOT/current")")
+  read_switch
+  why=
+  case "$rec_state" in
+    none) why="no switch record at $ROOT/.switch: current was last moved before records were kept. The next --apply or --rollback writes one" ;;
+    pending) why="the last switch ($rec_gen, to $rec_copy) did not finish. Finish it with --apply or --rollback" ;;
+    bad) why="$ROOT/.switch is not a switch record" ;;
+    ok) [ "$rec_copy" = "$cur" ] || why="$ROOT/.switch names $rec_copy, but current is $cur" ;;
+  esac
+  if [ -z "$why" ] && [ "$(id -u)" = 0 ] && [ -z "${SAGE_CODE_ROOT:-}" ] && [ "$(stat -c %u "$ROOT/.switch")" != 0 ]; then
+    why="$ROOT/.switch is not root's"
+  fi
+  if [ -n "$why" ]; then
+    echo "$why. Nothing can be confirmed, so nothing is removed." >&2
+    exit 1
+  fi
+  switch="$cur#$rec_gen-$rec_nonce"
+  moved=$(( (rec_ns + 9999999) / 10000000 ))                # hundredths, rounded up: never before it was visible
+  switched_at=$(date -d "@$(( moved / 100 ))" '+%F %T')
+  if [ "$mode" = apply ] && [ "$quiescent" != "$switch" ]; then
+    echo "--confirm-quiescent=$quiescent is not the last switch: current is $switch (moved $switched_at)." >&2
+    echo "The confirmation speaks of processes started before the switch it names. Confirm this one. Nothing removed." >&2
+    exit 1
+  fi
   prev=
   [ ! -L "$ROOT/previous" ] || prev=$(basename "$(readlink -f "$ROOT/previous")")
   keep=" $cur $prev "
@@ -183,14 +255,15 @@ if [ -n "$prune" ]; then
   done
   echo "kept     $keep"
   if [ -n "${removed:-}" ]; then
-    printf '%s confirmed-quiescent-by=%s current-moved=%s kept=%s removed=%s\n' "$(date '+%F %T %z')" \
-      "${SUDO_USER:-$(id -un)}" "$switched_at" "$(echo $keep)" "$(echo $removed)" >> "$ROOT/.prune.log"
+    printf '%s confirmed-quiescent-by=%s switch=%s current-moved=%s kept=%s removed=%s\n' "$(date '+%F %T %z')" \
+      "${SUDO_USER:-$(id -un)}" "$switch" "$switched_at" "$(echo $keep)" "$(echo $removed)" >> "$ROOT/.prune.log"
   fi
   if [ "$n" = 0 ]; then echo "nothing to prune"
   elif [ "$mode" = dry ]; then
     echo
     echo "dry run: nothing changed. current last moved at $switched_at. Once every process that runs SAGE code was"
-    echo "started or restarted after that, add --apply --confirm-quiescent (as root)."
+    echo "started or restarted after that, and no copy above is still wanted, add (as root):"
+    echo "  --apply --confirm-quiescent=$switch"
   fi
   exit 0
 fi
@@ -231,8 +304,10 @@ if [ "$mode" = rollback ]; then
   take_lock
   prev=$(readlink "$ROOT/previous")
   was=$(readlink "$ROOT/current")
+  begin_switch "$(basename "$prev")"
   ln -sfn "$prev" "$ROOT/current.new" && mv -T "$ROOT/current.new" "$ROOT/current"
   ln -sfn "$was" "$ROOT/previous.new" && mv -T "$ROOT/previous.new" "$ROOT/previous"    # a second rollback returns
+  end_switch
   echo "current -> $prev (previous -> $was)"
   exit 0
 fi
@@ -266,5 +341,7 @@ fi
 if [ -L "$ROOT/current" ] && [ "$(readlink "$ROOT/current")" != "${sha:0:12}" ]; then
   ln -sfn "$(readlink "$ROOT/current")" "$ROOT/previous"
 fi
+begin_switch "${sha:0:12}"
 ln -sfn "${sha:0:12}" "$ROOT/current.new" && mv -T "$ROOT/current.new" "$ROOT/current"
+end_switch
 echo "deployed: $ROOT/current -> ${sha:0:12}"
