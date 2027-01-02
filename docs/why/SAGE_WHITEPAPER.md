@@ -2,6 +2,8 @@
 
 *August 2025 - An exploratory approach to unified intelligence through hierarchical reasoning and temporal sensing*
 
+> **Historical paper, August 2025.** For what is established now, see the [dated research status](../../sage/docs/LATEST_STATUS.md).
+
 ## Abstract
 
 We present SAGE (Situation-Aware Governance Engine), an experimental architecture that replaces programmatic coherence with learned intelligence. By combining proven components—hierarchical reasoning models, affect-gated memory, and multi-model cognition—SAGE explores how artificial systems might develop wisdom through experience rather than following hardcoded rules.

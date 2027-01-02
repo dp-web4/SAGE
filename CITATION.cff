@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
-title: "SAGE: Situation-Aware Governance Engine - Attention Orchestration for Edge AI"
-abstract: "Attention orchestration system for edge devices implementing hierarchical H↔L (Hierarchical-Linear) reasoning patterns. Coordinates specialized intelligences through Iterative Refinement Protocol (IRP), manages resources via trust-weighted attention budgets, and demonstrates cognition continuity through KV-cache persistence. Integrates Web4 society-centric resource pools and validates fractal intelligence patterns proven in ModBatt hardware."
+title: "SAGE: Situation-Aware Governance Engine"
+abstract: "Research environment for persistent local AI: local models situated in a durable identity, memory, sensory input, tools and governed action, studied through what they actually do. Research-stage. SAGE grew out of 2025 work on attention orchestration and iterative refinement (IRP), which the repository keeps as history. To cite a specific state, give the commit hash and its date; sage/docs/LATEST_STATUS.md says what was established when."
 authors:
   - family-names: "Palatov"
     given-names: "Dennis"
@@ -12,33 +12,21 @@ repository-code: "https://github.com/dp-web4/SAGE"
 url: "https://github.com/dp-web4/SAGE"
 keywords:
   - artificial-intelligence
-  - machine-learning
+  - persistent-ai
+  - local-llm
+  - cognitive-architecture
+  - embodied-ai
   - edge-ai
-  - attention-orchestration
-  - hierarchical-reasoning
+  - agent-memory
+  - agent-identity
+  - ai-governance
+  - governed-action
+  - web4
+  - sage
   - iterative-refinement
   - irp-protocol
-  - sage
-  - cognition
-  - kv-cache-persistence
-  - gpu-mailbox
-  - web4
-  - synchronism
-  - trust-tensors
-  - snarc-salience
-  - jetson-orin-nano
-  - pytorch
-  - arc-agi
-  - knowledge-distillation
-  - distributed-intelligence
-  - fractal-architecture
-  - metabolic-states
-  - atp-budget
-  - compression-trust
 license: AGPL-3.0-only
 license-url: "https://github.com/dp-web4/SAGE/blob/main/LICENSE"
-version: "1.0.0"
-date-released: "2025-09-01"
 references:
   - type: software
     title: "Web4: Trust-Native Internet Architecture"

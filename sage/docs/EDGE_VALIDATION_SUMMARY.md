@@ -1,5 +1,7 @@
 # Edge Validation Summary - SAGE EP System
 
+> **Correction, January 1, 2027.** This January 2026 summary reported hardware-bound identity at "Level 5". On Sprout that label meant only that a TPM device was present: the binding was simulated and no key was created in the TPM. Thor's TrustZone entry has not been confirmed. SAGE seals identity keys in software.
+
 **Hardware**: Jetson Orin Nano 8GB (Sprout)
 **Date Range**: 2026-01-01 to 2026-01-06
 **Validated Sessions**: 140-164 + Stress Tests
@@ -65,7 +67,7 @@ The SAGE Epistemic Proprioception (EP) system has been comprehensively validated
 | Session | Focus | Status | Key Finding |
 |---------|-------|--------|-------------|
 | 160 | LCT Alignment Audit | ✅ | 6 implementations, 33 divergences found |
-| 160 | Hardware Binding | ✅ | Sprout=TPM2, Thor=TrustZone (both Level 5) |
+| 160 | Hardware Binding | ✅ | Sprout: TPM device detected, binding simulated, no key in TPM. Thor: TrustZone reported, not confirmed (corrected 2027-01-01) |
 | 161 | Canonical LCT | ✅ | **MILESTONE: 3 implementations → 1 canonical** |
 
 ### Consciousness Aliveness Verification (Session 162)
@@ -91,7 +93,7 @@ The SAGE Epistemic Proprioception (EP) system has been comprehensively validated
 
 | Session | Focus | Status | Key Finding |
 |---------|-------|--------|-------------|
-| 164 | Federation Node Creation | ✅ | 2.9ms per node, Level 5 TPM2 |
+| 164 | Federation Node Creation | ✅ | 2.9ms per node (TPM binding simulated) |
 | 164 | Federation Registry | ✅ | 3 nodes registered, 6.4ms |
 | 164 | Peer Discovery | ✅ | **562,239 ops/sec throughput** |
 | 164 | Full Demo | ✅ | Concept validated on edge |
@@ -207,7 +209,7 @@ Missing fields (stability, coordination) can be COMPUTED from existing nested SA
 
 ### Canonical LCT Identity (NEW - Session 161)
 - **Unified Implementation**: Replaces 3 divergent LCT modules
-- **Hardware Binding**: TPM2 (Sprout) and TrustZone (Thor) both Level 5
+- **Hardware Binding**: reported as Level 5 on both. Sprout: TPM device detected, binding simulated, no key in TPM. Thor: TrustZone not confirmed (corrected 2027-01-01)
 - **Web4 Canonical Format**: `lct:web4:{entity_type}:{hash}`
 - **Cross-Platform**: Works on Thor, Sprout, and Legion
 

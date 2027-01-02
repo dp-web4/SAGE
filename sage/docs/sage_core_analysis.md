@@ -1,5 +1,7 @@
 # SAGE Core Orchestration Analysis
 
+> **Historical analysis, October 2025.** For what is established now, see the [dated research status](LATEST_STATUS.md).
+
 **Date**: October 12, 2025
 **Analysis Type**: Implementation Investigation
 **Status**: Based on actual codebase examination

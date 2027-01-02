@@ -1,3 +1,5 @@
+> **Archived copy, early 2026.** Kept as history. Current status: [LATEST_STATUS.md](../LATEST_STATUS.md).
+
 # LATEST_STATUS Update for 2026-01-23
 
 **This document will be prepended to LATEST_STATUS.md**

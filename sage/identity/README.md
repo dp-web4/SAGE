@@ -1,13 +1,15 @@
 # SAGE Identity Module
 
-Hardware-gated identity for SAGE instances. Three layers separate public manifest, hardware-sealed secrets, and attestation state.
+Identity for SAGE instances. Three layers separate the public manifest, the sealed key, and attestation state.
+
+> **Status, January 1, 2027: software sealing only.** The design below allows hardware anchors (TPM2, FIDO2, Secure Enclave), but none is implemented. `provider.py` seals in software whatever anchor is requested, records `software`, and applies the 0.4 trust ceiling. Read every hardware step below as the intended design.
 
 ## Three-Layer Architecture
 
 | Layer | File | Contents | Access |
 |-------|------|----------|--------|
 | **A: Manifest** | `identity.json` | Name, LCT ID, public key fingerprint, anchor type, machine, model | Public. Readable by anyone, peers, dashboards. |
-| **B: Sealed Secret** | `identity.sealed` | Encrypted root secret (identity private key material) | Hardware-gated. Only accessible via challenge-response from the bound anchor (TPM2, FIDO2, Secure Enclave). |
+| **B: Sealed Secret** | `identity.sealed` | Encrypted root secret (identity private key material) | Software-sealed today. Intended: accessible only through the bound hardware anchor. |
 | **C: Attestation Cache** | `identity.attest.json` | Last successful `AttestationEnvelope` from Web4 | Cached proof of hardware verification. Expires based on freshness rules. |
 
 ## How It Works
@@ -55,12 +57,10 @@ Backwards compatible. If `identity.sealed` does not exist, `IdentityProvider` op
 - No attestation cache generated
 
 ### Adding hardware binding to an existing instance
-1. Generate a key pair and seal the private key to hardware: `python3 -m sage.identity.seal --anchor tpm2 --instance-dir <path>`
-2. Update `identity.json` to set `anchor_type` and `public_key_fingerprint`
-3. On next daemon start, `authorize()` will use hardware unsealing
+Not available yet. An earlier version of this page gave a `sage.identity.seal` command; that module does not exist. Don't set `anchor_type` by hand: it doesn't change how the key is sealed.
 
 ### Future: FIDO2/YubiKey binding
-The anchor verification modules exist in web4 (`web4-core/python/web4/trust/attestation/anchors/fido2.py`) but require the `fido2` Python package and a connected authenticator. The `IdentityProvider` is already anchor-agnostic — adding a new anchor type requires only a new verification module, no changes to `provider.py`.
+The anchor verification modules exist in web4 (`web4-core/python/web4/trust/attestation/anchors/fido2.py`) but require the `fido2` Python package and a connected authenticator. The `IdentityProvider` is already anchor-agnostic — verifying a new anchor type requires only a new verification module. Sealing to one also needs a hardware path in `provider.py`, which does not exist yet.
 
 ## Key Files
 

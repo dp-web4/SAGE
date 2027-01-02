@@ -1,4 +1,5 @@
 {
+  "correction_2027_01_01": "TPM device detected, binding simulated, no key in TPM. Level 5 and the 1.0 ceiling below are labels, not evidence of hardware binding.",
   "test_date": "2026-01-04 12:03:53",
   "hardware": "Jetson Orin Nano 8GB (Sprout)",
   "provider": "TPM2Provider",

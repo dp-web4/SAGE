@@ -1,5 +1,7 @@
 # SAGE/IRP System Documentation
 
+> **Historical index, October 2025.** These documents describe the system as it was understood then. For anything current, start with the [dated research status](LATEST_STATUS.md).
+
 **Created**: October 12, 2025
 **Purpose**: Comprehensive understanding of the SAGE cognition kernel and IRP framework
 
@@ -20,13 +22,16 @@ This documentation was created through parallel investigation by multiple specia
 - **Size**: ~15KB
 - **Time to read**: 15 minutes
 
-#### For Understanding Current State
+#### For Current State
+**[LATEST_STATUS.md](LATEST_STATUS.md)** - what is established, as of the date it carries
+
+#### For the October 2025 Synthesis (historical)
 **[SYSTEM_UNDERSTANDING.md](SYSTEM_UNDERSTANDING.md)** - **The Analysis**
 - Complete synthesis of all findings
 - Mental model of the entire system
 - How SAGE, IRP, and VAE work together
 - Biological and cognition parallels
-- Current status and next steps
+- Status and next steps as of October 2025
 - **Size**: 11KB, ~500 lines
 - **Time to read**: 15-20 minutes
 
