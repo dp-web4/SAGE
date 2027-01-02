@@ -3942,6 +3942,14 @@ def posture_framing_for(cfg: Optional[dict]) -> Optional[str]:
     return v if v in POSTURE_FRAMINGS else None
 
 
+def focus_window_on(cfg: Optional[dict]) -> bool:
+    """instance.json `focus_window`: compose the explore window and the posture turn focus-first
+    (focus_window.py). PER-INSTANCE (RESEARCH_GENERALIZATION_RULE): true or "on" opts in; absent or anything
+    else, that module is not even imported and the beat is what it was."""
+    v = (cfg or {}).get("focus_window")
+    return v is True or str(v).strip().lower() in ("on", "true")
+
+
 def service_notes_for(cfg: Optional[dict]) -> bool:
     """instance.json `service_notes`: whether the beat rewrites the governance daemon's journal tail
     (`notes/hestia-recent.log`) and its systemd unit (`notes/hestia-unit.txt`) into the being's notes
@@ -6420,7 +6428,7 @@ def main(argv=None) -> int:
 
     now = datetime.now(timezone.utc)
     t0 = time.time()
-    digest = fleet_digest(hours, Path(args.forum_dir), [r.strip() for r in args.repos.split(",") if r.strip()])
+    digest = _fleet = fleet_digest(hours, Path(args.forum_dir), [r.strip() for r in args.repos.split(",") if r.strip()])
     # S1 join, raising -> beat: the last session's closing words + buffer tail, attributed
     from sage.gateway.being_join import session_block, ACCOUNT_ASK, parse_account, save_account
     sess_text, sess_meta = session_block(instance)
@@ -6571,7 +6579,46 @@ def main(argv=None) -> int:
 
     _convs.LAST_DIRECTORY.clear()       # SG4: per-rung listings for THIS beat; the record keeps the rung sent
 
+    _harness = harness_revision(workspace)
+    # An experiment is only as reproducible as the code it ran on. Unreviewed live code has
+    # twice cost a day of archaeology; say it every beat it is true, where the operator looks.
+    if (_alarm := harness_alarm(_harness)):
+        print(f"[heartbeat] {_alarm}", file=sys.stderr)
+    _clock = clock_sense(now, instance, args.member, instance_config(instance), since_beat_h=hours)
+
+    # FOCUS-FIRST (opt-in, focus_window.py): this beat's window is chosen block by block, by what the beat needs. Then
+    # there is nothing for the part-wise fitters to cut; the whole-seed preflight below still measures it. A plan that
+    # fails costs the being nothing: the beat is composed as it always was, and the record says why.
+    _focus = _focus_error = None
+    if focus_window_on(instance_config(instance)):
+        try:
+            from sage.gateway import focus_window as _focus_window
+            _focus = _focus_window.plan(
+                hb=sys.modules[__name__], instance=instance, member=args.member, name=name, machine=machine,
+                model=args.model, num_ctx=_num_ctx, cfg=instance_config(instance), act_first=act_first, now=now,
+                last=last, claimed=_claimed, posture=posture(), museum=museum_line, tools=_explore_tools,
+                body=_body_cur, clock=_clock, harness=_harness, services=_services, entrusted=entrusted,
+                scope=scope, scope_snap=scope_snap, scope_record=scope_record, appeals=appeals_text,
+                appeals_record=appeals_record, notices=_inbox_notices, inbox_error=_inbox_peek.get("error"),
+                replies=(forum_replies or {}).get("block") or "", recall=recall, recall_keyed=bool(_q_turns),
+                digest=_fleet, session=sess_text, session_number=sess_meta.get("session"), presence=pres_text)
+            # composed and recorded once here, as sent and with the file pictures taken off: a plan that cannot be is
+            # found while the whole window can still be built instead
+            for _l in (withhold_for_room(_looks), _looks):
+                _focus.compose(frames=_frame_b64s, frame_metas=_frame_metas, looks=_l)
+            json.dumps([_focus.record(), _focus.prompt_parts(0)])
+            recall_query["in_window"] = _focus.shows("recall")
+            _shown_upto, _inbox_shown = _focus.shown_upto, _focus.inbox_shown
+            own_state.last_body = _body_cur
+            digest = recall = inbox = ""
+        except Exception as _e:
+            _focus, _focus_error = None, type(_e).__name__      # the record gets a name, never words of the home
+            print(f"[heartbeat] focus window failed, composing the whole window: {type(_e).__name__}: {_e}",
+                  file=sys.stderr)
+
     def _build_state(per_conv, turn_chars):
+        if _focus is not None:
+            return ""
         return (_state_head + own_state(instance, args.member, entrusted,
                                         per_conv=per_conv, turn_chars=turn_chars,
                                         services=_services, mark_conversations=False,
@@ -6627,14 +6674,12 @@ def main(argv=None) -> int:
                                      fixed_chars=_fixed,
                                      blocks={"digest": digest, "recall": recall}, cpt=_fit_cpt)
     digest, recall = _blocks["digest"], _blocks["recall"]
+    if _focus is not None:          # they had nothing to cut, so they have nothing to report
+        conv_intervention, _fit_iv, conv_rung = None, [], CONV_LADDER[-1]
 
-    _harness = harness_revision(workspace)
-    # An experiment is only as reproducible as the code it ran on. Unreviewed live code has
-    # twice cost a day of archaeology; say it every beat it is true, where the operator looks.
-    if (_alarm := harness_alarm(_harness)):
-        print(f"[heartbeat] {_alarm}", file=sys.stderr)
-    _clock = clock_sense(now, instance, args.member, instance_config(instance), since_beat_h=hours)
     def _compose_seed(state_text, recall_text, digest_text):
+        if _focus is not None:
+            return _focus.compose(frames=_frame_b64s, frame_metas=_frame_metas, looks=_looks)
         return compose(
             act_first, name=name, machine=machine, member=args.member, posture_text=posture(),
             museum=museum_line, frames=_frame_b64s, frame_metas=_frame_metas, tools=_explore_tools,
@@ -6731,6 +6776,8 @@ def main(argv=None) -> int:
         _prompt_parts = prompt_parts(seed=seed, posture_turn=posture_turn, posture=posture(),
                                      state=state_block, recall=recall, inbox=inbox, digest=digest,
                                      museum=museum_line, tool_schema_chars=_schema_chars)
+        if _focus is not None:
+            _prompt_parts = _focus.prompt_parts(_schema_chars)
     except Exception as e:          # a measurement never costs the being its beat
         _prompt_parts = {"error": f"{type(e).__name__}: {e}"[:200]}
 
@@ -7094,6 +7141,9 @@ def main(argv=None) -> int:
     # the record takes seconds, and systemd's SIGKILL at TimeoutStopSec is still the backstop.
     _term_before_record = signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
+    if _focus is not None:
+        _focus.delivered(seed=prompt_reached_model(explore), posture_turn=prompt_reached_model(after))
+
     interventions = []
     # WHAT THE FIT CUT FROM THIS BEAT'S SEED. fit_state and fit_to_window have returned these since
     # 2026-09-13 and their docstrings say the beat records them; nothing did, so a beat refused at
@@ -7228,6 +7278,9 @@ def main(argv=None) -> int:
         "conversation_settled_turns": _settled_turns,
         "tool_descriptions": _tool_desc_mode,
         "prompt_parts": _prompt_parts,
+        # which block was shown, in what form and why: names and counts (focus_window; only where it is on)
+        **({"focus_window": _focus.record()} if _focus is not None else
+           {"focus_window": {"error": _focus_error}} if _focus_error else {}),
         # SG4 uptake rung "listed": the off-window conversation turns this beat's sent state gave a line, and
         # what the selected turn was shown it answers (null when the instance has conversation_directory off)
         "conv_directory": _conv_dir_rec,
@@ -7304,7 +7357,9 @@ def main(argv=None) -> int:
         "ask_turn": _turn(ask_turn) if ask_turn is not None else None,
         "escalations": escalations, "egress": egress, "seat_rearm": seat_rearm,
         "forum_replies": ({**{k: v for k, v in forum_replies.items() if k != "block"},
-                           "delivered": _fr_delivered(explore, killed)}
+                           # a refused seed leaves an entry in `generates`, so the focus window asks for a real send
+                           "delivered": _fr_delivered(explore, killed)
+                           and (_focus is None or prompt_reached_model(explore))}
                           if isinstance(forum_replies, dict) else None),
     }
     # THE LAST THING A BEAT DOES IS MAKE SURE THERE WILL BE ANOTHER ONE (opt-in; Legion since

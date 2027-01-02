@@ -284,6 +284,9 @@ memory
 *.tar.gz
 sage/instances/*/heartbeats.jsonl
 sage/instances/*/heartbeat.log
+sage/instances/*/.focus_seen.json
+sage/instances/*/standing_posture.md
+sage/instances/*/fleet_digest.md
 sage/instances/*/consolidation.log
 
 # Consolidation grafts (sage/memory/consolidation.py): the graft, index and log are committed as

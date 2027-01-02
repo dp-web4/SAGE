@@ -1364,16 +1364,55 @@ def _short(e: dict, cap: int, near: Optional[Dict[str, List[str]]] = None,
     return pre + _cut(q, qn) + arrow + _cut(a, body - qn) + tail
 
 
-def render(instance, scope_snap=None) -> str:
+def note_key(n: dict) -> str:
+    """One seat note, told apart from every other: two seats, or one seat twice, can speak to the same entry."""
+    return "|".join(str(n.get(k, "")) for k in ("id", "by", "conv", "seq", "at"))
+
+
+def notes_shown(notes: Dict[str, List[dict]], told=None) -> Dict[str, dict]:
+    """{entry id: the note printed whole}, at most SEAT_NOTES_SHOWN. The one place this is decided: `render` prints
+    these, and focus_window records exactly these as told.
+
+    `told` None (every caller but the focus window): the newest note of the entries spoken to most recently. With
+    `told`, the keys of the notes already delivered, an untold note takes a slot before any told one, the oldest first,
+    so each arrives within a few beats however many newer ones follow; told notes get the slots left over."""
+    newest = sorted(notes, key=lambda i: str(notes[i][-1].get("at", "")))
+    if told is None:
+        return {i: notes[i][-1] for i in newest[-SEAT_NOTES_SHOWN:]}
+    untold = {i: next((n for n in ns if note_key(n) not in told), None) for i, ns in notes.items()}
+    first = sorted((i for i, n in untold.items() if n), key=lambda i: str(untold[i].get("at", "")))[:SEAT_NOTES_SHOWN]
+    left = SEAT_NOTES_SHOWN - len(first)
+    rest = [i for i in newest if untold[i] is None]
+    return {**{i: untold[i] for i in first}, **{i: notes[i][-1] for i in (rest[-left:] if left else [])}}
+
+
+def has_measured_fact(instance, entries: List[dict], entry_id: str) -> bool:
+    """Whether `render` would put something measured beside this entry: a seat's note, or a fact about a process
+    number, a scope request, an account or the eyes it names. A short line has no room for any of them."""
+    e = next((x for x in entries if x["id"] == entry_id), None)
+    if e is None:
+        return False
+    text = " ".join(str(e.get(k, "")) for k in ("question", "answer", "evidence"))
+    return bool(seat_notes(instance, [e]) or _pid_entries([e])[0] or _scopes_named(text)
+                or any(_accounts_named(instance, text))
+                or _eyes_named(" ".join(str(e.get(k, "")) for k in ("question", "answer"))) and _eye_fact())
+
+
+def render(instance, scope_snap=None, only: Optional[List[str]] = None, told=None) -> str:
     """The beat's block: every settled entry, newest first, within RENDER_CHARS. Empty until there is one.
     `scope_snap` is this beat's hestia read (todo_membot.ScopeSnapshot), for the scope ids entries name.
 
     No entry leaves the block. The newest are shown whole; once the rest would not fit, they are shown as
     id, question and day. Dropping the oldest instead dropped the conclusion settled once and never
-    revisited, which is the one this exists to keep in view (cbp's review of #574)."""
+    revisited, which is the one this exists to keep in view (cbp's review of #574).
+
+    `only` (focus_window): just the entries with these ids, with the notes and measured facts that belong to them.
+    `told`: see notes_shown."""
     entries, _, err = read(instance)
     if err:
         return f"## What you have settled\n({err})"
+    if only is not None:
+        entries = [e for e in entries if e["id"] in only]
     if not entries:
         return ""
     near = _neighbours(entries)
@@ -1397,13 +1436,13 @@ def render(instance, scope_snap=None) -> str:
         # that the head takes before the entries get any; 8 notes on a 30-entry list put the block over
         # RENDER_CHARS, 30 put it at 9784. The newest notes are shown whole; the rest are named, and settle with
         # no arguments shows them.
-        newest_said = sorted(notes, key=lambda i: str(notes[i][-1].get("at", "")))[-SEAT_NOTES_SHOWN:]
+        whole = notes_shown(notes, told)
         for e in reversed(entries):
-            if e["id"] in newest_said:
-                n = notes[e["id"]][-1]
+            if e["id"] in whole:
+                n = whole[e["id"]]
                 head += (f"\n- on {e['id']}: {n['by']} at seq {n['seq']} ({_said_day(n)}): "
                          f"{_flat(n['says'])}")
-        also = [e["id"] for e in reversed(entries) if e["id"] in notes and e["id"] not in newest_said]
+        also = [e["id"] for e in reversed(entries) if e["id"] in notes and e["id"] not in whole]
         if also:
             head += f"\n- also on {', '.join(also)} (settle with no arguments shows them)"
     pid_ids, pid_nums = _pid_entries(entries)
