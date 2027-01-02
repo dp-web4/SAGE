@@ -1146,6 +1146,10 @@ def _assert_every_bind_is_judged_or_plumbing(calls):
     from sage.gateway.being_gate_client import host_user_site
     if host_user_site():
         plumbing.add(host_user_site())
+    # SAGE #915 (PROPOSED, needs the same kind of ruling #701 got): the seat's own start-up hook,
+    # read-only. It is the seat's code, not a being path, so it is plumbing like /usr, not a read.
+    from sage.gateway.being_gate_client import RUN_HOOK_DIR
+    plumbing.add(RUN_HOOK_DIR)
     for src in _line_bind_sources(line):
         if src in plumbing or src.startswith(STAGE_ROOT + "-"):
             continue
